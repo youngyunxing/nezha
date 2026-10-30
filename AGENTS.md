@@ -246,6 +246,7 @@ interface Task {
 - **拖选期 `textarea.disabled = true` 必须保留**，且**只在 `pointerSelecting=true` 期间**激活——扩大到 hover / 选区残留会破坏 IME 第一字符 / focus race。
 - **禁止把 `disabled` 回退成 `textarea.blur()`**——blur 后 textarea 仍 focusable，RAF / xterm 内部回调会把焦点夺回，IME 又能查；`disabled` 才是硬性禁用。社区先例：xterm.js Discussion #5227。
 - **WebGL renderer 加载必须保留 dev console log**——`loadAddon(webglAddon)` silent catch 曾把"WebGL 是否启用"变成黑箱，导致 V1/V2 IME 修复整段成为死代码。任何关键依赖的 silent catch 都必须配 dev-only log。
+- **图集反复重建必须降级到 DOM renderer**——30 秒内第 3 次 `onChangeTextureAtlas` 时 dispose 当前终端的 WebGL addon。长会话实测会出现原始 buffer 完整、屏幕却大量丢字的情况；不能为了保留 WebGL 让损坏画面继续显示，也不要全局关闭其他终端的 WebGL。
 - **document 级 pointer/key handler 调用 `term.textarea.focus()` 前必须有 `pointerSelecting` / `terminalHasSelection` 守卫**（[[feedback_terminal_refocus_must_guard]]）——否则会从分支栏 popover、新任务输入框抢走焦点。
 
 ### 容器尺寸防御（前端 `terminalShared.ts::safeFit` + 后端 `pty.rs::resize_pty`）

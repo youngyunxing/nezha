@@ -6,6 +6,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { IS_MAC_WEBKIT } from "../platform";
 import type { ThemeVariant } from "../types";
 import { terminalLinkHandler } from "./terminalLinkHandler";
+import { recordTextureAtlasChange } from "./webglAtlasFallback";
 import { scrollJumpForKey } from "../shortcuts";
 
 /** 关掉鼠标上报（普通 / button-event / any-event）+ 焦点上报 + 各种编码。
@@ -856,6 +857,7 @@ export function refreshTerminalDisplay(term: Terminal): void {
 export function loadWebglAddon(term: Terminal): WebglAddonHandle {
   let disposed = false;
   let addon: WebglAddon | null = null;
+  let atlasChangeTimes: number[] = [];
 
   const fontFamily =
     typeof term.options.fontFamily === "string" ? term.options.fontFamily : "monospace";
@@ -871,8 +873,19 @@ export function loadWebglAddon(term: Terminal): WebglAddonHandle {
         addon?.dispose();
         addon = null;
       });
-      // 图集重建会让屏幕上已画的字符变乱码 → 一变就重画（见 scheduleViewportRepaint）
-      addon.onChangeTextureAtlas(() => scheduleViewportRepaint(term));
+      addon.onChangeTextureAtlas(() => {
+        const change = recordTextureAtlasChange(atlasChangeTimes, Date.now());
+        atlasChangeTimes = change.times;
+        if (change.shouldFallback) {
+          console.warn(
+            "[terminal] WebGL texture atlas repeatedly rebuilt; falling back to xterm DOM renderer",
+          );
+          addon?.dispose();
+          addon = null;
+          return;
+        }
+        scheduleViewportRepaint(term);
+      });
       term.loadAddon(addon);
       scheduleTextureAtlasRefresh(term);
       void whenFontEventuallyReady(fontFamily, fontSize).then(() => {
