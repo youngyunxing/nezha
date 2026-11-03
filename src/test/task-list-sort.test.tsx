@@ -6,7 +6,7 @@ import { I18nProvider } from "../i18n";
 
 afterEach(cleanup);
 
-const NOW = Date.now();
+const NOW = new Date(2026, 0, 15, 12, 0, 0).getTime();
 
 function task(
   id: string,
