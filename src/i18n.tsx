@@ -315,6 +315,7 @@ const translations: Record<string, string> = {
   "file.searchFailed": "搜索失败：{error}",
   "file.emptyDirectory": "空目录",
   "file.openInSystemFolder": "在系统文件夹中打开",
+  "project.openInFinder": "在 Finder 打开",
   "file.copyFullPath": "复制完整路径",
   "file.copyAtFullPath": "复制 @完整路径",
   "file.newFile": "新建文件",

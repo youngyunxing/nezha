@@ -1,11 +1,13 @@
 import { memo, useEffect, useId, useRef, useState } from "react";
 import type React from "react";
 import * as Popover from "@radix-ui/react-popover";
-import { Check, Palette, Pencil, Trash2, X } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
+import { Check, FolderOpen, Palette, Pencil, Trash2, X } from "lucide-react";
 import type { Project, ProjectAvatarStyle } from "../../types";
 import { ProjectAvatar } from "../ProjectAvatar";
 import { ProjectAppearanceEditor } from "./ProjectAppearanceEditor";
 import { useI18n } from "../../i18n";
+import { useToast } from "../Toast";
 import claudeWaveGif from "../../assets/gif/claude-wave.gif";
 import type { ProjectStatus } from "./activity";
 import type { ProjectRenameError, ProjectRenameResult } from "../../projectName";
@@ -80,6 +82,7 @@ export const RailItem = memo(function RailItem({
   onUpdateAvatar: (projectId: string, avatar: ProjectAvatarStyle | undefined) => void;
 }) {
   const { t } = useI18n();
+  const { showToast } = useToast();
   const errorId = useId();
   const [waving, setWaving] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -110,6 +113,17 @@ export const RailItem = memo(function RailItem({
     }
     setNameError(projectNameErrorMessage(result.error, t));
   }
+
+  async function openInFinder() {
+    onPanelChange(project.id, null);
+    try {
+      await invoke("open_in_system_file_manager", { path: project.path, projectPath: project.path });
+    } catch (error) {
+      console.error("Failed to open project in Finder", error);
+      showToast(t("file.failedOpenSystemFolder", { error: String(error) }));
+    }
+  }
+
   // waveNonce 每次递增(出现新的待确认任务)就触发一次性招手,3.6s 后卸载。
   // 卸载+重新挂载可让 gif 从首帧重播,同时重启 CSS 探头/缩回动画。
   useEffect(() => {
@@ -236,6 +250,15 @@ export const RailItem = memo(function RailItem({
           >
             {panel === "menu" ? (
               <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rail-menu-item"
+                  onClick={() => void openInFinder()}
+                >
+                  <FolderOpen size={13} strokeWidth={2} />
+                  <span>{t("project.openInFinder")}</span>
+                </button>
                 <button
                   type="button"
                   role="menuitem"
