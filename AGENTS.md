@@ -246,7 +246,6 @@ interface Task {
 - **拖选期 `textarea.disabled = true` 必须保留**，且**只在 `pointerSelecting=true` 期间**激活——扩大到 hover / 选区残留会破坏 IME 第一字符 / focus race。
 - **禁止把 `disabled` 回退成 `textarea.blur()`**——blur 后 textarea 仍 focusable，RAF / xterm 内部回调会把焦点夺回，IME 又能查；`disabled` 才是硬性禁用。社区先例：xterm.js Discussion #5227。
 - **WebGL renderer 加载必须保留 dev console log**——`loadAddon(webglAddon)` silent catch 曾把"WebGL 是否启用"变成黑箱，导致 V1/V2 IME 修复整段成为死代码。任何关键依赖的 silent catch 都必须配 dev-only log。
-- **图集反复重建必须降级到 DOM renderer**——30 秒内第 3 次 `onChangeTextureAtlas` 时 dispose 当前终端的 WebGL addon。长会话实测会出现原始 buffer 完整、屏幕却大量丢字的情况；不能为了保留 WebGL 让损坏画面继续显示，也不要全局关闭其他终端的 WebGL。
 - **document 级 pointer/key handler 调用 `term.textarea.focus()` 前必须有 `pointerSelecting` / `terminalHasSelection` 守卫**（[[feedback_terminal_refocus_must_guard]]）——否则会从分支栏 popover、新任务输入框抢走焦点。
 
 ### 容器尺寸防御（前端 `terminalShared.ts::safeFit` + 后端 `pty.rs::resize_pty`）
@@ -257,8 +256,7 @@ interface Task {
   3. `cols < 2 || rows < 2` → 跳过
 - **Why**：`FitAddon` 在 0 尺寸容器上**不返回 NaN**，而是退化到 `Math.max(MINIMUM_COLS=2, Math.floor(0/cell)) = 2`。放过 → `resize_pty` → `SIGWINCH` → Claude Code / Codex 等全屏 TUI 按 `cols=2` 重排，buffer **永久打散成一字一行不可恢复**。
 - **后端 `resize_pty` 必须保留畸形尺寸兜底**——前端三层防御漏掉的话也得在这里挡住，防御纵深不允许只剩前端一层。
-- **空闲缩窄只调整 xterm，禁止调用 `resize_pty` 缩窄 PTY**——`SIGWINCH` 会让 Claude 把中间 scrollback 重写成窄宽度硬换行，放大后无法合并。放大时再同步 PTY；同尺寸请求由后端 `pty_sizes` 去重，避免冗余全屏重画。
-- **缩窄必须等待输出稳定**——基础防抖 800ms，且最近 1.5 秒内有输出时继续推迟；放大保持 150ms 并取消待执行的缩窄。不要回退成「先缩 PTY 再缩 xterm」。
+- **窗口缩放保持原版的单链路实现**——ResizeObserver 50ms 防抖后执行 `safeFit` + `notifyResize`，不再叠加输出等待、方向相关顺序或只缩 xterm 的实验逻辑；同尺寸请求由后端 `pty_sizes` 去重。隐藏终端仍不得决定 PTY 尺寸。
 
 ### 禁止方向 / 禁止复活的死代码
 

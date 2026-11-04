@@ -73,9 +73,6 @@ import {
   initTerminal,
   loadWebglAddon,
   safeFit,
-  isTerminalShrink,
-  terminalResizeDelayMs,
-  terminalResizeOutputDeferMs,
   createSmartWriter,
   attachMacWebKitTerminalGuard,
   attachTerminalScrollbarAutoHide,
@@ -91,31 +88,9 @@ import {
 import { attachMacWebKitShiftInputFix } from "./terminalInputFix";
 import "@xterm/xterm/css/xterm.css";
 
-export async function fitWithResizeOrder(
-  fitAddon: FitAddon,
-  term: Terminal,
-  container: HTMLElement,
-  notifyResize: (cols: number, rows: number) => Promise<void>,
-  isCurrent: () => boolean,
-): Promise<{ cols: number; rows: number } | null> {
-  const proposed = fitAddon.proposeDimensions?.();
-  const validProposal =
-    proposed &&
-    Number.isFinite(proposed.cols) &&
-    Number.isFinite(proposed.rows) &&
-    proposed.cols >= 20 &&
-    proposed.rows >= 5;
-  const shrinking = Boolean(validProposal && isTerminalShrink(term, proposed));
-  const size = safeFit(fitAddon, term, container);
-  // 缩窄只重排 xterm。通知 PTY 会让 Claude 收到 SIGWINCH，把中间历史重写成
-  // 无法恢复的窄宽度硬换行；放大回 PTY 原尺寸时则由后端去重，不再触发重画。
-  if (size && !shrinking && isCurrent()) await notifyResize(size.cols, size.rows);
-  return size;
-}
-
 interface TerminalViewProps {
   onInput: (data: string) => void;
-  onResize: (cols: number, rows: number) => void | Promise<void>;
+  onResize: (cols: number, rows: number) => void;
   onRegisterTerminal: (writeFn: ((data: string, callback?: () => void) => void) | null) => number;
   onReady?: (generation: number) => void;
   themeVariant: ThemeVariant;
@@ -170,9 +145,6 @@ export function TerminalView({
   const onRegisterRef = useRef(onRegisterTerminal);
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
-  /** 最近一次真正告诉 PTY 的尺寸：用来区分"变大"和"变小" */
-  const notifiedSizeRef = useRef<{ cols: number; rows: number } | null>(null);
-
   const onReadyRef = useRef(onReady);
   const onSnapshotRef = useRef(onSnapshot);
   const lastSizeRef = useRef<{ cols: number; rows: number } | null>(null);
@@ -187,11 +159,11 @@ export function TerminalView({
 
   // 仅在 cols/rows 真正变化时回调；否则会触发 resize_pty → SIGWINCH →
   // 下游 TUI（Claude Code / Codex）全屏重绘，导致每次切回都看到一次多余重画。
-  const notifyResize = useCallback((cols: number, rows: number): Promise<void> => {
+  const notifyResize = useCallback((cols: number, rows: number) => {
     const last = lastSizeRef.current;
-    if (last && last.cols === cols && last.rows === rows) return Promise.resolve();
+    if (last && last.cols === cols && last.rows === rows) return;
     lastSizeRef.current = { cols, rows };
-    return Promise.resolve(onResizeRef.current(cols, rows));
+    onResizeRef.current(cols, rows);
   }, []);
 
   const insertDroppedPathText = useCallback((text: string) => {
@@ -242,16 +214,13 @@ export function TerminalView({
     }
 
     const size = safeFit(fitAddon, term, container);
-    if (size) {
-      notifiedSizeRef.current = { cols: size.cols, rows: size.rows };
-      notifyResize(size.cols, size.rows);
-    }
+    if (size) notifyResize(size.cols, size.rows);
 
     // 字体 ready 后真实 cell 宽度可能变化，再 fit 一次让 cols/rows 跟上。
     whenFontsReady.then(() => {
-      void fitWithResizeOrder(fitAddon, term, container, notifyResize, () => !disposed).catch(
-        console.error,
-      );
+      if (disposed) return;
+      const s = safeFit(fitAddon, term, container);
+      if (s) notifyResize(s.cols, s.rows);
     });
 
     const focusTerminal = () => {
@@ -323,11 +292,7 @@ export function TerminalView({
       if (hintFrame !== null) return;
       hintFrame = window.requestAnimationFrame(readSlashHint);
     };
-    let lastOutputAt = 0;
-    const disposeHintOnWrite = term.onWriteParsed(() => {
-      lastOutputAt = Date.now();
-      scheduleHintRead();
-    });
+    const disposeHintOnWrite = term.onWriteParsed(scheduleHintRead);
     // 光标自己动（方向键、Tab 补全）也会改变「光标前那行」，但可能没有新输出
     const disposeHintOnCursor = term.onCursorMove(scheduleHintRead);
 
@@ -363,13 +328,10 @@ export function TerminalView({
     const handleVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
       window.requestAnimationFrame(() => {
-        void fitWithResizeOrder(fitAddon, term, container, notifyResize, () => !disposed)
-          .then(() => {
-            if (disposed) return;
-            refreshTerminalDisplay(term);
-            term.focus();
-          })
-          .catch(console.error);
+        const s = safeFit(fitAddon, term, container);
+        if (s) notifyResize(s.cols, s.rows);
+        refreshTerminalDisplay(term);
+        term.focus();
       });
     };
 
@@ -377,50 +339,17 @@ export function TerminalView({
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
-    let resizeGeneration = 0;
-    const outputAgeMs = () =>
-      lastOutputAt === 0 ? Number.POSITIVE_INFINITY : Date.now() - lastOutputAt;
-    const runScheduledFit = (generation: number) => {
-      resizeTimer = null;
-      if (disposed || generation !== resizeGeneration || !isActiveRef.current) return;
-      const proposed = fitAddon.proposeDimensions?.();
-      const deferMs = proposed
-        ? terminalResizeOutputDeferMs(term, proposed, outputAgeMs())
-        : 0;
-      if (deferMs > 0) {
-        resizeTimer = setTimeout(() => runScheduledFit(generation), deferMs);
-        return;
-      }
-      void fitWithResizeOrder(fitAddon, term, container, notifyResize, () => {
-        return !disposed && generation === resizeGeneration;
-      })
-        .then((size) => {
-          if (size) notifiedSizeRef.current = size;
-        })
-        .catch(console.error);
-    };
     const scheduleFit = () => {
-      // 窗口/面板尺寸变了，光标那一行的像素位置也变了，提示条要跟着挪
       scheduleHintRead();
-      // 只有正在显示的那个终端才能决定 PTY 尺寸：隐藏的后台面板（同项目其它任务、
-      // 被文件查看器盖住的面板）窗口变化时也会收到尺寸回调，别让它们把 PTY 改成奇怪的宽度。
       if (!isActiveRef.current) return;
-
-      const proposed = fitAddon.proposeDimensions?.();
-      const delay = proposed
-        ? Math.max(
-            terminalResizeDelayMs(term, proposed),
-            terminalResizeOutputDeferMs(term, proposed, outputAgeMs()),
-          )
-        : 150;
-      const generation = ++resizeGeneration;
       if (resizeTimer) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => runScheduledFit(generation), delay);
+      resizeTimer = setTimeout(() => {
+        const s = safeFit(fitAddon, term, container);
+        if (s) notifyResize(s.cols, s.rows);
+      }, 50);
     };
     const resizeObserver = new ResizeObserver(scheduleFit);
     resizeObserver.observe(container);
-    // 观察器偶发漏掉整窗缩放（容器尺寸由多层面板间接决定），窗口级事件再兜一次
-    window.addEventListener("resize", scheduleFit);
 
     return () => {
       disposed = true;
@@ -452,7 +381,6 @@ export function TerminalView({
       disposeHintOnCursor.dispose();
       if (resizeTimer) clearTimeout(resizeTimer);
       resizeObserver.disconnect();
-      window.removeEventListener("resize", scheduleFit);
       container.removeEventListener("pointerdown", handlePointerDown as EventListener);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       terminalRef.current = null;
@@ -482,20 +410,11 @@ export function TerminalView({
   useEffect(() => {
     if (!isActive) return;
     window.requestAnimationFrame(() => {
-      const fitAddon = fitAddonRef.current;
-      const term = terminalRef.current;
-      const container = containerRef.current;
-      if (!fitAddon || !term || !container) return;
-      void fitWithResizeOrder(fitAddon, term, container, notifyResize, () => {
-        return terminalRef.current === term;
-      })
-        .then((size) => {
-          if (size) notifiedSizeRef.current = size;
-          if (terminalRef.current !== term) return;
-          refreshTerminalDisplay(term);
-          term.focus();
-        })
-        .catch(console.error);
+      if (!fitAddonRef.current || !terminalRef.current || !containerRef.current) return;
+      const s = safeFit(fitAddonRef.current, terminalRef.current, containerRef.current);
+      if (s) notifyResize(s.cols, s.rows);
+      refreshTerminalDisplay(terminalRef.current);
+      terminalRef.current.focus();
     });
   }, [isActive, notifyResize]);
 

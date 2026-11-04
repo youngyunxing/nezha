@@ -6,7 +6,6 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { IS_MAC_WEBKIT } from "../platform";
 import type { ThemeVariant } from "../types";
 import { terminalLinkHandler } from "./terminalLinkHandler";
-import { recordTextureAtlasChange } from "./webglAtlasFallback";
 import { scrollJumpForKey } from "../shortcuts";
 
 /** 关掉鼠标上报（普通 / button-event / any-event）+ 焦点上报 + 各种编码。
@@ -761,36 +760,6 @@ function refreshTextureAtlas(term: Terminal): void {
   }
 }
 
-/**
- * 图集变了（xterm 塞满后会自动清掉重建）→ 下一帧重画一遍视口。
- *
- * 为什么必须有这个：屏幕上的字是 WebGL 画在 canvas 上的，已经画出去的那些字符
- * 指着**旧图集**的坐标 —— 图集被清掉重建的那一刻，它们就成了乱码，而且**不会自己
- * 恢复**（用户实测：切到别的任务再切回来才好，因为那条路会重刷渲染）。
- * `onChangeTextureAtlas` 就是 xterm 为这件事准备的事件，之前一直没接。
- *
- * 只调 `term.refresh()` 不够：WebGL 的 model dirty-check 会跳过内容未变的格子，
- * 旧 glyph 坐标仍然留在屏幕上。必须清掉 atlas/model 后整屏重画；共享 atlas 的
- * sibling 也一起失效，否则另一个任务仍会显示错位文字。
- *
- * `clearTextureAtlas()` 本身不会触发 `onChangeTextureAtlas`（只有 acquire 新图集
- * 才会），所以这里不会形成事件循环。rAF 去重：一次流式输出里图集可能变好几次，
- * 只重画最后一帧就够。
- */
-const viewportRepaintFrames = new WeakMap<Terminal, number>();
-
-function scheduleViewportRepaint(term: Terminal): void {
-  const ownerWindow = getTerminalOwnerWindow(term);
-  const pending = viewportRepaintFrames.get(term);
-  if (pending !== undefined) ownerWindow.cancelAnimationFrame(pending);
-  const frameId = ownerWindow.requestAnimationFrame(() => {
-    viewportRepaintFrames.delete(term);
-    if (!term.element || term.rows <= 0) return;
-    refreshTextureAtlas(term);
-  });
-  viewportRepaintFrames.set(term, frameId);
-}
-
 function scheduleTextureAtlasRefresh(term: Terminal): void {
   const ownerWindow = getTerminalOwnerWindow(term);
   const state = cancelScheduledTextureAtlasRefresh(term);
@@ -857,7 +826,6 @@ export function refreshTerminalDisplay(term: Terminal): void {
 export function loadWebglAddon(term: Terminal): WebglAddonHandle {
   let disposed = false;
   let addon: WebglAddon | null = null;
-  let atlasChangeTimes: number[] = [];
 
   const fontFamily =
     typeof term.options.fontFamily === "string" ? term.options.fontFamily : "monospace";
@@ -872,19 +840,6 @@ export function loadWebglAddon(term: Terminal): WebglAddonHandle {
         console.warn("[terminal] WebGL context lost; falling back to xterm DOM renderer");
         addon?.dispose();
         addon = null;
-      });
-      addon.onChangeTextureAtlas(() => {
-        const change = recordTextureAtlasChange(atlasChangeTimes, Date.now());
-        atlasChangeTimes = change.times;
-        if (change.shouldFallback) {
-          console.warn(
-            "[terminal] WebGL texture atlas repeatedly rebuilt; falling back to xterm DOM renderer",
-          );
-          addon?.dispose();
-          addon = null;
-          return;
-        }
-        scheduleViewportRepaint(term);
       });
       term.loadAddon(addon);
       scheduleTextureAtlasRefresh(term);
@@ -908,37 +863,6 @@ export function loadWebglAddon(term: Terminal): WebglAddonHandle {
       addon = null;
     },
   };
-}
-
-export function isTerminalShrink(
-  current: { cols: number; rows: number },
-  next: { cols: number; rows: number },
-): boolean {
-  return next.cols < current.cols || next.rows < current.rows;
-}
-
-export function terminalResizeDelayMs(
-  current: { cols: number; rows: number },
-  next: { cols: number; rows: number },
-): number {
-  // 快速缩小再放大时直接取消缩窄，避免输出落在 xterm 的过渡宽度下。
-  return isTerminalShrink(current, next) ? 800 : 150;
-}
-
-const TERMINAL_RESIZE_OUTPUT_QUIET_MS = 1500;
-
-export function terminalResizeOutputDeferMs(
-  current: { cols: number; rows: number },
-  next: { cols: number; rows: number },
-  outputAgeMs: number,
-): number {
-  if (
-    !isTerminalShrink(current, next) ||
-    outputAgeMs >= TERMINAL_RESIZE_OUTPUT_QUIET_MS
-  ) {
-    return 0;
-  }
-  return Math.max(0, TERMINAL_RESIZE_OUTPUT_QUIET_MS - Math.max(0, outputAgeMs));
 }
 
 /**

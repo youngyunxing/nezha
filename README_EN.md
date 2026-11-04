@@ -6,7 +6,7 @@
 
 ## About this fork
 
-This repository is a fork of [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha), also distributed under GPL-3.0. It adds Kimi session support and preserves terminal history during window resizing: shrinking an idle session only reflows xterm without notifying the PTY, so expanding the window restores the middle of the scrollback as well as its top and bottom.
+This repository is a fork of [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha), also distributed under GPL-3.0. It adds Kimi session support and keeps the upstream terminal resize path, synchronizing xterm and the PTY without custom redraw logic.
 
 <p align="center">
 A lightweight cross-platform IDE purpose-built for AI coding.
