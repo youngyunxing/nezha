@@ -102,7 +102,6 @@ export function ProjectPage({
   onUpdateProjectAvatar,
   onDeleteProject,
   onRenameProject,
-  onResumeProject,
   themeVariant,
   onToggleTheme,
   terminalFontSize,
@@ -189,7 +188,6 @@ export function ProjectPage({
   onUpdateProjectAvatar: (projectId: string, avatar: ProjectAvatarStyle | undefined) => void;
   onDeleteProject: (projectId: string) => void;
   onRenameProject: (projectId: string, name: string) => Promise<ProjectRenameResult>;
-  onResumeProject: (project: Project) => void;
   themeVariant: ThemeVariant;
   onToggleTheme: () => void;
   terminalFontSize: TerminalFontSize;
@@ -378,7 +376,6 @@ export function ProjectPage({
         onUpdateProjectAvatar={onUpdateProjectAvatar}
         onDelete={onDeleteProject}
         onRenameProject={onRenameProject}
-        onResumeProject={onResumeProject}
         themeVariant={themeVariant}
         onToggleTheme={onToggleTheme}
         terminalFontSize={terminalFontSize}
