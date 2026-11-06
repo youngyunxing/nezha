@@ -1,9 +1,9 @@
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -51,7 +51,6 @@ fn has_task_session(app: &AppHandle, task_id: &str, is_codex: bool) -> bool {
     } else {
         tm.claude_sessions.lock().contains_key(task_id)
     }
-
 }
 
 /// 任务结束后，等待会话注册完成，最长等待 500ms。
@@ -86,7 +85,11 @@ fn finalize_task_exit(
     exit_ok: bool,
     exit_code: Option<u32>,
 ) {
-    let is_cancelled = app.state::<TaskManager>().cancelled_tasks.lock().remove(task_id);
+    let is_cancelled = app
+        .state::<TaskManager>()
+        .cancelled_tasks
+        .lock()
+        .remove(task_id);
 
     let had_agent_session;
     {
@@ -270,7 +273,6 @@ fn setup_env(cmd: &mut CommandBuilder) {
     cmd.env("COLORTERM", "truecolor");
 }
 
-
 /// 注入 Nezha hook 守卫所需的环境变量。
 /// hook 脚本依靠 NEZHA_TASK_ID + NEZHA_EVENT_DIR 同时存在才工作,
 /// 用户在 Nezha 之外手动跑 agent 时这些变量缺失,脚本立即 exit 0。
@@ -340,18 +342,65 @@ fn flush_pty_batch(sink: &OutputSink, batch: &mut String) {
     send_pty_chunk(sink, std::mem::take(batch));
 }
 
+const PTY_DIAGNOSTIC_LIMIT: usize = 16 * 1024 * 1024;
+
+fn pty_diagnostic_dir() -> Option<std::path::PathBuf> {
+    let dir = crate::platform::home_dir()?
+        .join(".nezha")
+        .join("diagnostics")
+        .join("pty");
+    dir.join("enabled").is_file().then_some(dir)
+}
+
+fn open_pty_diagnostic(task_id: &str) -> Option<fs::File> {
+    let dir = pty_diagnostic_dir()?;
+    fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!("{task_id}.raw"));
+    if fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+        let _ = fs::rename(&path, dir.join(format!("{task_id}.previous.raw")));
+    }
+    fs::File::create(path).ok()
+}
+
+fn record_pty_resize(task_id: &str, current: Option<(u16, u16)>, next: (u16, u16), applied: bool) {
+    let Some(dir) = pty_diagnostic_dir() else {
+        return;
+    };
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("{task_id}.events.log")))
+    else {
+        return;
+    };
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let _ = writeln!(
+        file,
+        "{timestamp} current={current:?} next={next:?} applied={applied}"
+    );
+}
+
 /// 在后台线程中读取 PTY 输出，按 sink 把数据投递给前端。
 ///
 /// - `sink`：`OutputSink::Channel`（直投单一前端订阅者）
 /// - `session_tx`：可选 channel，用于将原始文本转发给 session watcher
 /// - `on_finish`：PTY 关闭后执行的可选清理回调
 fn spawn_pty_reader(
+    task_id: &str,
     sink: OutputSink,
     emit_mode: PtyEmitMode,
     reader: Box<dyn Read + Send>,
     session_tx: Option<std::sync::mpsc::Sender<String>>,
     on_finish: Option<Box<dyn FnOnce() + Send>>,
 ) {
+    let mut diagnostic = open_pty_diagnostic(task_id);
+    let mut diagnostic_bytes = 0usize;
     tokio::task::spawn_blocking(move || {
         let mut reader = reader;
         let mut buf = [0u8; PTY_READ_BUFFER_SIZE];
@@ -391,6 +440,13 @@ fn spawn_pty_reader(
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    if let Some(file) = diagnostic.as_mut() {
+                        let remaining = PTY_DIAGNOSTIC_LIMIT.saturating_sub(diagnostic_bytes);
+                        let count = remaining.min(n);
+                        if count > 0 && file.write_all(&buf[..count]).is_ok() {
+                            diagnostic_bytes += count;
+                        }
+                    }
                     let mut combined = std::mem::take(&mut leftover);
                     combined.extend_from_slice(&buf[..n]);
 
@@ -450,7 +506,11 @@ fn spawn_exit_monitor(app: AppHandle, task_id: String, project_path: String, is_
 
         if let Some(status) = exit_status {
             let exit_ok = status.success();
-            let exit_code = if exit_ok { None } else { Some(status.exit_code()) };
+            let exit_code = if exit_ok {
+                None
+            } else {
+                Some(status.exit_code())
+            };
             // 等待会话注册完成
             wait_for_session(&app, &task_id, is_codex);
             finalize_task_exit(&app, &task_id, &project_path, is_codex, exit_ok, exit_code);
@@ -556,16 +616,14 @@ fn spawn_fork_task_process(
         });
 
     let mut command = if is_codex {
-        let mut command =
-            build_codex_cmd(&agent_bin, permission_mode);
+        let mut command = build_codex_cmd(&agent_bin, permission_mode);
         if use_hooks {
             command.arg("--dangerously-bypass-hook-trust");
         }
         append_fork_session_args(&mut command, true, source_session_id);
         command
     } else {
-        let mut command =
-            build_claude_cmd(&agent_bin, permission_mode);
+        let mut command = build_claude_cmd(&agent_bin, permission_mode);
         append_fork_session_args(&mut command, false, source_session_id);
         if claude_pass_settings {
             if let Ok(path) = crate::hooks::nezha_claude_settings_path() {
@@ -684,10 +742,16 @@ mod fork_command_tests {
 
         let leaked: Vec<&str> = crate::platform::SESSION_SCOPED_AGENT_ENV
             .iter()
-            .filter(|key| out.to_lowercase().contains(&format!("{}=", key.to_lowercase())))
+            .filter(|key| {
+                out.to_lowercase()
+                    .contains(&format!("{}=", key.to_lowercase()))
+            })
             .copied()
             .collect();
-        assert!(leaked.is_empty(), "PTY 子进程仍带着会话身份变量: {leaked:?}");
+        assert!(
+            leaked.is_empty(),
+            "PTY 子进程仍带着会话身份变量: {leaked:?}"
+        );
         // 证明确实是「在继承来的环境上裁剪」，而不是把环境整个清空。
         assert!(out.contains("PATH="), "子进程应当仍有继承下来的环境");
     }
@@ -783,14 +847,22 @@ pub async fn run_task(
     let prompt_with_images = if image_paths.is_empty() {
         base_prompt
     } else {
-        format!("{}\n\n[Attached images]\n{}", base_prompt, image_paths.join("\n"))
+        format!(
+            "{}\n\n[Attached images]\n{}",
+            base_prompt,
+            image_paths.join("\n")
+        )
     };
 
     // 将文本附件路径追加到提示词
     let final_prompt = if text_paths.is_empty() {
         prompt_with_images
     } else {
-        format!("{}\n\n[Attached text files — read these for full context]\n{}", prompt_with_images, text_paths.join("\n"))
+        format!(
+            "{}\n\n[Attached text files — read these for full context]\n{}",
+            prompt_with_images,
+            text_paths.join("\n")
+        )
     };
 
     let launch = crate::app_settings::get_agent_launch_spec(&agent);
@@ -919,7 +991,11 @@ pub async fn run_task(
     // kimi 没有预置 id 的入口：装了 hook 就靠 SessionStart 的 payload 立刻拿到会话 id
     // （见 event_watcher::handle_session_start），只有 hook 不可用时才退回轮询索引。
     if agent == "kimi" && !use_hooks {
-        crate::session::spawn_kimi_session_watcher(app.clone(), task_id.clone(), project_path.clone());
+        crate::session::spawn_kimi_session_watcher(
+            app.clone(),
+            task_id.clone(),
+            project_path.clone(),
+        );
     }
 
     crate::event_watcher::note_status(&task_id, "idle");
@@ -954,6 +1030,7 @@ pub async fn run_task(
         Some(session_tx)
     };
     spawn_pty_reader(
+        &task_id,
         OutputSink::Channel(on_output),
         PtyEmitMode::Batched {
             flush_interval: PTY_EMIT_FLUSH_INTERVAL,
@@ -1005,12 +1082,7 @@ pub async fn cancel_task(
 pub async fn get_active_task_ids(
     task_manager: State<'_, TaskManager>,
 ) -> Result<Vec<String>, String> {
-    Ok(task_manager
-        .child_handles
-        .lock()
-        .keys()
-        .cloned()
-        .collect())
+    Ok(task_manager.child_handles.lock().keys().cloned().collect())
 }
 
 #[tauri::command]
@@ -1188,6 +1260,7 @@ pub async fn resume_task(
         );
     }
     spawn_pty_reader(
+        &task_id,
         OutputSink::Channel(on_output),
         PtyEmitMode::Batched {
             flush_interval: PTY_EMIT_FLUSH_INTERVAL,
@@ -1274,6 +1347,7 @@ pub async fn fork_task(
         Some(session_tx)
     };
     spawn_pty_reader(
+        &task_id,
         OutputSink::Channel(on_output),
         PtyEmitMode::Batched {
             flush_interval: PTY_EMIT_FLUSH_INTERVAL,
@@ -1296,7 +1370,9 @@ pub async fn send_input(
 ) -> Result<(), String> {
     let mut writers = task_manager.pty_writers.lock();
     if let Some(writer) = writers.get_mut(&task_id) {
-        writer.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+        writer
+            .write_all(data.as_bytes())
+            .map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -1323,7 +1399,9 @@ pub async fn resize_pty(
     if let Some(master) = masters.get(&task_id) {
         let next = (cols, rows);
         let current = task_manager.pty_sizes.lock().get(&task_id).copied();
-        if !should_apply_pty_resize(current, next) {
+        let applied = should_apply_pty_resize(current, next);
+        record_pty_resize(&task_id, current, next, applied);
+        if !applied {
             return Ok(());
         }
         master
