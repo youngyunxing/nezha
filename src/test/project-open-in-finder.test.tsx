@@ -13,6 +13,7 @@ const project = {
   path: "/workspace/nezha",
   lastOpenedAt: 1,
 };
+const onResume = vi.fn();
 
 function Harness() {
   const [panel, setPanel] = useState<RailItemPanel | null>(null);
@@ -35,15 +36,17 @@ function Harness() {
         onUpdateAvatar={vi.fn()}
         onDelete={vi.fn()}
         onRename={vi.fn().mockResolvedValue({ ok: true })}
+        onResume={onResume}
       />
     </I18nProvider>
   );
 }
 
-describe("项目右键菜单：在 Finder 打开", () => {
+describe("项目右键菜单", () => {
   beforeEach(() => {
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockResolvedValue(undefined);
+    onResume.mockReset();
     (globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = class {
       observe() {}
       unobserve() {}
@@ -62,6 +65,15 @@ describe("项目右键菜单：在 Finder 打开", () => {
         projectPath: project.path,
       });
     });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+  });
+
+  it("恢复会话时把项目交给恢复流程并关闭菜单", async () => {
+    render(<Harness />);
+    fireEvent.contextMenu(screen.getByRole("button", { name: project.name }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "恢复会话" }));
+
+    expect(onResume).toHaveBeenCalledWith(project);
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 });

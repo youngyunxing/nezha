@@ -50,6 +50,7 @@ export function ProjectDrawer({
   onUpdateProjectAvatar,
   onDelete,
   onRenameProject,
+  onResumeProject,
   themeVariant,
   onToggleTheme,
   terminalFontSize,
@@ -76,6 +77,7 @@ export function ProjectDrawer({
   onUpdateProjectAvatar: (projectId: string, avatar: ProjectAvatarStyle | undefined) => void;
   onDelete: (projectId: string) => void;
   onRenameProject: (projectId: string, name: string) => Promise<ProjectRenameResult>;
+  onResumeProject: (project: Project) => void;
   themeVariant: ThemeVariant;
   onToggleTheme: () => void;
   terminalFontSize: TerminalFontSize;
@@ -429,6 +431,7 @@ export function ProjectDrawer({
               onUpdateAvatar={onUpdateProjectAvatar}
               onDelete={onDelete}
               onRename={onRenameProject}
+              onResume={onResumeProject}
             />
           );
         })}

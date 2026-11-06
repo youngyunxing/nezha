@@ -1511,6 +1511,44 @@ function App() {
     handleResumeTask(taskId);
   }
 
+  function handleResumeProject(project: Project) {
+    const view = deriveProjectView(project.id);
+    handleProjectClick(project);
+    if (view.localSession) {
+      handleResumeLocalSession(project, view.localSession);
+      return;
+    }
+
+    const projectTasks = tasks.filter(
+      (task) => task.projectId === project.id && isVisibleTask(task),
+    );
+    const byRecency = (a: Task, b: Task) =>
+      (b.updatedAt ?? b.createdAt) - (a.updatedAt ?? a.createdAt);
+    const selected = projectTasks.find((task) => task.id === view.selectedTaskId);
+    const task =
+      selected && (selected.agent === "shell" || taskSessionId(selected))
+        ? selected
+        : [...projectTasks]
+            .sort(byRecency)
+            .find((candidate) => candidate.agent === "shell" || taskSessionId(candidate));
+    if (!task) {
+      showToast(t("running.resumeUnavailable"), "warning");
+      return;
+    }
+
+    updateProjectView(project.id, {
+      selectedTaskId: task.id,
+      isNewTask: false,
+      localSession: null,
+    });
+    if (isActiveTaskStatus(task.status) && task.status !== "interrupted") return;
+    if (task.status === "interrupted" && task.processAlive) {
+      handleReconnectTask(task.id);
+    } else {
+      handleResumeTask(task.id);
+    }
+  }
+
   function cleanupTaskWorktree(task: Task, projectPath: string) {
     if (!task.worktreePath || !task.worktreeBranch || task.worktreeDiscarded) return;
     invoke("remove_task_worktree", {
@@ -1961,6 +1999,7 @@ function App() {
               onUpdateProjectAvatar={handleUpdateProjectAvatar}
               onDeleteProject={handleDeleteProject}
               onRenameProject={handleRenameProject}
+              onResumeProject={handleResumeProject}
               themeVariant={themeVariant}
               onToggleTheme={handleToggleTheme}
               terminalFontSize={terminalFontSize}
@@ -2006,6 +2045,7 @@ function App() {
             onUpdateProjectAvatar={noop}
             onDelete={noop}
             onRenameProject={async () => ({ ok: false, error: "save_failed" })}
+            onResumeProject={noop}
             themeVariant={themeVariant}
             onToggleTheme={handleToggleTheme}
             terminalFontSize={terminalFontSize}

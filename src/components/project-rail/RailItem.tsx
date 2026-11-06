@@ -2,7 +2,7 @@ import { memo, useEffect, useId, useRef, useState } from "react";
 import type React from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { invoke } from "@tauri-apps/api/core";
-import { Check, FolderOpen, Palette, Pencil, Trash2, X } from "lucide-react";
+import { Check, FolderOpen, Palette, Pencil, RotateCcw, Trash2, X } from "lucide-react";
 import type { Project, ProjectAvatarStyle } from "../../types";
 import { ProjectAvatar } from "../ProjectAvatar";
 import { ProjectAppearanceEditor } from "./ProjectAppearanceEditor";
@@ -63,6 +63,7 @@ export const RailItem = memo(function RailItem({
   onUpdateAvatar,
   onDelete,
   onRename,
+  onResume,
 }: {
   project: Project;
   isActive: boolean;
@@ -79,6 +80,7 @@ export const RailItem = memo(function RailItem({
   onPanelChange: (projectId: string, panel: RailItemPanel | null) => void;
   onDelete: (projectId: string) => void;
   onRename: (projectId: string, name: string) => Promise<ProjectRenameResult>;
+  onResume: (project: Project) => void;
   onUpdateAvatar: (projectId: string, avatar: ProjectAvatarStyle | undefined) => void;
 }) {
   const { t } = useI18n();
@@ -250,6 +252,18 @@ export const RailItem = memo(function RailItem({
           >
             {panel === "menu" ? (
               <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rail-menu-item"
+                  onClick={() => {
+                    onPanelChange(project.id, null);
+                    onResume(project);
+                  }}
+                >
+                  <RotateCcw size={13} strokeWidth={2} />
+                  <span>{t("localSession.resumeSession")}</span>
+                </button>
                 <button
                   type="button"
                   role="menuitem"
