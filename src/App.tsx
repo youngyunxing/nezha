@@ -43,6 +43,7 @@ import { isHideWindowShortcut } from "./shortcuts";
 import { ProjectAppearanceProvider } from "./hooks/useProjectAppearance";
 import { normalizeProjectAvatar } from "./projectAvatar";
 import { useTerminalManager } from "./hooks/useTerminalManager";
+import { shouldFinishTaskOnEscape } from "./taskEscape";
 import { loadAttentionSeen, saveAttentionSeen, type AttentionSeenMap } from "./attentionSeen";
 import { buildProjectActivityMap } from "./components/project-rail/activity";
 import { loadTaskPresets, saveTaskPresets, type TaskPreset } from "./taskPresets";
@@ -1842,6 +1843,14 @@ function App() {
     });
   }
 
+  function handleTerminalInput(taskId: string, data: string) {
+    const task = tasks.find((item) => item.id === taskId);
+    if (task && shouldFinishTaskOnEscape(data, task.status)) {
+      updateTaskStatus(taskId, "awaiting_review");
+    }
+    tm.handleInput(taskId, data);
+  }
+
   function updateTaskSession(
     taskId: string,
     sessionId: string,
@@ -1950,7 +1959,7 @@ function App() {
               onRunPreset={(preset, repoPath) => handleRunPreset(project, preset, repoPath)}
               onAddPreset={() => setPresetDialog({ mode: "add" })}
               onEditPresets={(presetId) => setPresetDialog({ mode: "edit", focusId: presetId })}
-              onInput={tm.handleInput}
+              onInput={handleTerminalInput}
               onResize={tm.handleResize}
               onRegisterTerminal={tm.handleRegisterTerminal}
               onTerminalReady={handleTerminalReady}
