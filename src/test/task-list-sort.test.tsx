@@ -30,14 +30,14 @@ function task(
 }
 
 /** 渲染一批任务，返回列表里的文字顺序（用来断言排序）。 */
-function renderOrder(tasks: Task[]) {
+function renderOrder(tasks: Task[], selectedId: string | null = null) {
   const { container } = render(
     <I18nProvider>
       <TaskList
         tasks={tasks}
         taskDisplayWindow="all"
         query=""
-        selectedId={null}
+        selectedId={selectedId}
         isNewTask={false}
         localSessions={[]}
         selectedLocalSessionId={null}
@@ -121,11 +121,59 @@ describe("拖动排序与「展示范围」共存", () => {
     expect(at("刚来的新任务")).toBeLessThan(at("手排过的任务"));
   });
 
-  it("两边都排过时按手排位次，时间不参与", () => {
+  it("活跃任务按最近活跃时间上浮，旧手排位次不挡住它", () => {
     const { at } = renderOrder([
-      task("second", "位次第二", "running", NOW, 1),
-      task("first", "位次第一", "running", NOW - 600_000, 0),
+      task("first", "位次第一但较早", "running", NOW - 600_000, 0),
+      task("second", "位次第二但刚活跃", "running", NOW, 1),
+    ]);
+    expect(at("位次第二但刚活跃")).toBeLessThan(at("位次第一但较早"));
+  });
+
+  it("已结束任务仍按手排位次，时间不参与", () => {
+    const { at } = renderOrder([
+      task("second", "位次第二", "done", NOW, 1),
+      task("first", "位次第一", "done", NOW - 600_000, 0),
     ]);
     expect(at("位次第一")).toBeLessThan(at("位次第二"));
+  });
+});
+
+describe("后台运行状态", () => {
+  it("只有未选中且真实运行的任务显示后台运行，恢复待命仍显示空闲待命", () => {
+    const { text } = renderOrder([
+      task("pending", "启动任务", "pending", NOW),
+      task("running", "运行任务", "running", NOW - 1000),
+      task("idle", "待命任务", "idle", NOW - 2000),
+    ]);
+    expect(text.match(/后台运行/g)).toHaveLength(1);
+    expect(text).toContain("启动中");
+    expect(text).toContain("空闲待命");
+  });
+
+  it("当前选中的运行任务仍显示正在处理", () => {
+    const { text } = renderOrder(
+      [task("running", "前台任务", "running", NOW)],
+      "running",
+    );
+    expect(text).toContain("正在处理");
+    expect(text).not.toContain("后台运行");
+  });
+
+  it("等待处理和待恢复不弱化成后台运行", () => {
+    const { text } = renderOrder([
+      task("wait1", "等待任务", "input_required", NOW),
+      task("review", "回复任务", "awaiting_review", NOW - 1000),
+      task("interrupted", "中断任务", "interrupted", NOW - 2000),
+    ]);
+    expect(text).not.toContain("后台运行");
+  });
+
+  it("后台运行仍属于活跃任务，排在已结束任务之前", () => {
+    const { at, text } = renderOrder([
+      task("done", "已经结束", "done", NOW),
+      task("background", "后台任务", "running", NOW - 60_000),
+    ]);
+    expect(text).toContain("后台运行");
+    expect(at("后台任务")).toBeLessThan(at("已经结束"));
   });
 });

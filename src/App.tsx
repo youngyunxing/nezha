@@ -45,7 +45,10 @@ import { normalizeProjectAvatar } from "./projectAvatar";
 import { useTerminalManager } from "./hooks/useTerminalManager";
 import { shouldFinishTaskOnEscape } from "./taskEscape";
 import { loadAttentionSeen, saveAttentionSeen, type AttentionSeenMap } from "./attentionSeen";
-import { buildProjectActivityMap } from "./components/project-rail/activity";
+import {
+  buildProjectActivityMap,
+  sortProjectsByActivity,
+} from "./components/project-rail/activity";
 import { loadTaskPresets, saveTaskPresets, type TaskPreset } from "./taskPresets";
 import { TaskPresetAddDialog, TaskPresetEditDialog } from "./components/new-task/TaskPresetDialog";
 import {
@@ -1900,10 +1903,8 @@ function App() {
     startResume();
   }
 
-  // rail 顺序直接由 projects 数组承载;拖拽通过 handleCommitProjectOrder 改变这个数组。
-  // 老版本在这里 sort 是为了给 backend 写入的"任意"顺序提供一个稳定视觉,
-  // 现在改由 init 时一次性迁移 + 用户拖拽决定。
-  const railProjects = projects;
+  // 活跃项目只在展示层上浮；原始 projects 仍承载用户拖拽顺序，状态变化不会写盘重排。
+  const railProjects = useMemo(() => sortProjectsByActivity(projects, tasks), [projects, tasks]);
   const mountedProjects = useMemo(
     () =>
       mountedProjectIds

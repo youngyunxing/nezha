@@ -1,5 +1,5 @@
 import { isVisibleTask } from "../../taskDeletion";
-import type { Task } from "../../types";
+import { isActiveTaskStatus, type Project, type Task } from "../../types";
 import { isUnreadAttention, type AttentionSeenMap } from "../../attentionSeen";
 
 export type ProjectStatus = "attention" | "running" | null;
@@ -41,11 +41,32 @@ export function buildProjectActivityMap(
     } else if (task.status === "interrupted") {
       if (isUnreadAttention(task, seen)) activity.status = "attention";
     } else if (
-        (task.status === "running" || task.status === "pending" || task.status === "idle") &&
-        activity.status === null
-      ) {
+      (task.status === "running" || task.status === "pending" || task.status === "idle") &&
+      activity.status === null
+    ) {
       activity.status = "running";
     }
   }
   return activityByProjectId;
+}
+
+export function sortProjectsByActivity(projects: Project[], tasks: Task[]): Project[] {
+  const lastActiveAtByProjectId = new Map<string, number>();
+  for (const task of tasks) {
+    if (!isVisibleTask(task) || !isActiveTaskStatus(task.status)) continue;
+    const activeAt = task.updatedAt ?? task.createdAt;
+    lastActiveAtByProjectId.set(
+      task.projectId,
+      Math.max(activeAt, lastActiveAtByProjectId.get(task.projectId) ?? 0),
+    );
+  }
+
+  return [...projects].sort((a, b) => {
+    const aActiveAt = lastActiveAtByProjectId.get(a.id);
+    const bActiveAt = lastActiveAtByProjectId.get(b.id);
+    if (aActiveAt === undefined && bActiveAt === undefined) return 0;
+    if (aActiveAt === undefined) return 1;
+    if (bActiveAt === undefined) return -1;
+    return bActiveAt - aActiveAt;
+  });
 }

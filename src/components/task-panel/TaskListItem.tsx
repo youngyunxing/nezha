@@ -8,21 +8,26 @@ import s from "../../styles";
 import claudeLogo from "../../assets/claude.svg";
 import chatgptLogo from "../../assets/chatgpt.svg";
 
-function statusLabelKey(status: Task["status"], agent: Task["agent"], alive = false): string {
-  switch (status) {
+function isBackgroundTask(task: Task, selected: boolean): boolean {
+  return !selected && task.status === "running";
+}
+
+function statusLabelKey(task: Task, selected: boolean): string {
+  if (isBackgroundTask(task, selected)) return "status.background";
+  switch (task.status) {
     case "pending":
       return "status.pending";
     case "running":
       return "status.running";
     case "idle":
       // 纯终端只是「开着」，不是「在干活」
-      return agent === "shell" ? "status.idleShell" : "status.idle";
+      return task.agent === "shell" ? "status.idleShell" : "status.idle";
     case "input_required":
       return "status.inputRequired";
     case "awaiting_review":
       return "status.awaitingReview";
     case "interrupted":
-      return alive ? "status.interruptedAlive" : "status.interrupted";
+      return task.processAlive ? "status.interruptedAlive" : "status.interrupted";
     case "done":
       return "status.done";
     case "failed":
@@ -33,14 +38,15 @@ function statusLabelKey(status: Task["status"], agent: Task["agent"], alive = fa
 }
 
 /** 悬停解释：这个状态是什么意思、我需要做什么。不常见的状态不给解释。 */
-function statusHintKey(status: Task["status"], agent: Task["agent"]): string | undefined {
-  switch (status) {
+function statusHintKey(task: Task, selected: boolean): string | undefined {
+  if (isBackgroundTask(task, selected)) return "status.hint.background";
+  switch (task.status) {
     case "pending":
       return "status.hint.pending";
     case "running":
       return "status.hint.running";
     case "idle":
-      return agent === "shell" ? "status.hint.idleShell" : "status.hint.idle";
+      return task.agent === "shell" ? "status.hint.idleShell" : "status.hint.idle";
     case "input_required":
       return "status.hint.inputRequired";
     case "awaiting_review":
@@ -82,7 +88,7 @@ export const TaskListItem = memo(
       renameInputRef.current?.select();
     }, [renaming]);
     const displayTitle = task.name ?? task.prompt;
-    const hintKey = statusHintKey(task.status, task.agent);
+    const hintKey = statusHintKey(task, selected);
 
     const submitRename = (value: string) => {
       if (renameDoneRef.current) return;
@@ -135,7 +141,7 @@ export const TaskListItem = memo(
             </div>
           )}
           <div style={s.taskCardSub} title={hintKey ? t(hintKey) : undefined}>
-            {t(statusLabelKey(task.status, task.agent, task.processAlive))}
+            {t(statusLabelKey(task, selected))}
             {task.status === "done" &&
               task.worktreePath &&
               task.baseBranch &&

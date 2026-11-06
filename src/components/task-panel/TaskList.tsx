@@ -222,7 +222,7 @@ export function TaskList({
   }, [localSessions, query, matchedPaths]);
 
   // 排序规则抽在 taskSort.ts（纯函数，可单测）：等你/待恢复 > 正常 > 结束态；
-  // 同档内没排过的按新旧分顶部/底部两档，排过的按手排位次 —— 详见该文件头部注释。
+  // 普通活跃任务按最近状态变更倒序，其余档保留手排规则 —— 详见该文件头部注释。
   const sorted = useMemo(() => sortTasks(filtered), [filtered]);
 
   const { todayTs, cutoffTs } = useMemo(() => {

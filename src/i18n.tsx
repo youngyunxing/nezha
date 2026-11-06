@@ -123,6 +123,7 @@ const translations: Record<string, string> = {
   // 「正在干活」这回事，进程活着就是随时可用。
   "status.idle": "空闲待命",
   "status.idleShell": "终端就绪",
+  "status.background": "后台运行",
   "status.inputRequired": "等你确认",
   "status.awaitingReview": "有新回复",
   // 鼠标悬停在状态上时的解释：它是什么状态、你该干什么
@@ -130,6 +131,7 @@ const translations: Record<string, string> = {
   "status.hint.running": "大模型正在干活，等它说完这一轮",
   "status.hint.idle": "会话已就绪、没在干活 —— 点进去给它派活就行",
   "status.hint.idleShell": "终端会话开着，点进去直接用",
+  "status.hint.background": "会话仍在后台运行；点回这个任务可继续查看和输入",
   "status.hint.inputRequired": "它被权限请求或提问卡住了，去终端里确认或回答才能继续",
   "status.hint.awaitingReview": "它刚说完这一轮，去看、去回都行 —— 看过就回到「空闲待命」",
   "status.interrupted": "中断待恢复",

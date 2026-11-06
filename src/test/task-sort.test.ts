@@ -39,11 +39,11 @@ describe("sortTasks", () => {
 
   it("全序：旧比较器的非传递用例（A 排过最新、B 没排过居中、C 排过最旧）有确定结果", () => {
     // 旧比较器：A<B（B 比 A 旧）、B<C（B 比 C 新）、C<A（位次 0<1）——循环。
-    // 新规则：分界线是排过的里最旧的（C），B 比它新 → B 进顶部档；排过的按位次 C、A。
+    // 结束档：分界线是排过的里最旧的（C），B 比它新 → B 进顶部档；排过的按位次 C、A。
     const sorted = sortTasks([
-      task("A", "running", NOW, 1),
-      task("B", "running", NOW - 300_000),
-      task("C", "running", NOW - 600_000, 0),
+      task("A", "done", NOW, 1),
+      task("B", "done", NOW - 300_000),
+      task("C", "done", NOW - 600_000, 0),
     ]);
     expect(ids(sorted)).toEqual(["B", "C", "A"]);
   });
@@ -56,18 +56,18 @@ describe("sortTasks", () => {
     expect(ids(sorted)).toEqual(["new", "ordered"]);
   });
 
-  it("比手排最旧还旧的没排过任务沉到手排结果下面", () => {
+  it("普通活跃任务按最近活跃时间上浮，不受旧手排位次限制", () => {
     const sorted = sortTasks([
-      task("old", "running", NOW - 900_000),
-      task("ordered", "running", NOW - 600_000, 0),
+      task("old", "running", NOW - 900_000, 0),
+      task("new", "running", NOW, 1),
     ]);
-    expect(ids(sorted)).toEqual(["ordered", "old"]);
+    expect(ids(sorted)).toEqual(["new", "old"]);
   });
 
-  it("两边都排过时按位次，时间不参与", () => {
+  it("已结束任务保留手排位次，时间不参与", () => {
     const sorted = sortTasks([
-      task("second", "running", NOW, 1),
-      task("first", "running", NOW - 600_000, 0),
+      task("second", "done", NOW, 1),
+      task("first", "done", NOW - 600_000, 0),
     ]);
     expect(ids(sorted)).toEqual(["first", "second"]);
   });

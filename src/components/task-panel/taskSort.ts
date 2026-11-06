@@ -5,7 +5,7 @@ import type { Task } from "../../types";
 //（A 排过且最新、B 没排过居中、C 排过且最旧：A<B 因 B 旧，B<C 因 B 新，C<A 因位次小），
 // 不同引擎 / 不同数组长度下排序结果会乱跳。
 //
-// 修法是分档（tier），同档内部的比较各自是全序：
+// 普通活跃任务先按最近状态变更倒序，不让旧的手动位次压住新活动。其余大档内部再分 tier：
 //   tier 0：没排过、但比「排过的里最旧那条」还新 → 顶部，按时间倒序（新活别沉底）
 //   tier 1：排过的 → 按手排位次升序
 //   tier 2：没排过、比排过的最旧那条还旧 → 底部，按时间倒序（展示范围窗口外的旧任务
@@ -57,6 +57,10 @@ export function sortTasks(tasks: Task[]): Task[] {
   return [...tasks].sort((a, b) => {
     const rankDiff = rank(a) - rank(b);
     if (rankDiff !== 0) return rankDiff;
+    if (rank(a) === 1) {
+      const activityDiff = recencyKey(b) - recencyKey(a);
+      if (activityDiff !== 0) return activityDiff;
+    }
     const tierDiff = tierOf(a) - tierOf(b);
     if (tierDiff !== 0) return tierDiff;
     // 同档：排过的按位次，没排过的按时间倒序
