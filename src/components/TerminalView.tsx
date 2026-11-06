@@ -86,6 +86,7 @@ import {
   shouldDropShellMouseInput,
 } from "./terminalShared";
 import { attachMacWebKitShiftInputFix } from "./terminalInputFix";
+import { focusTerminalFromPointer } from "./terminalFocus";
 import "@xterm/xterm/css/xterm.css";
 
 interface TerminalViewProps {
@@ -325,6 +326,11 @@ export function TerminalView({
         focusTerminal();
       }
     };
+    const handleClick = (e: MouseEvent) => {
+      if (e.button === 0) {
+        void focusTerminalFromPointer(term).catch(console.error);
+      }
+    };
     const handleVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
       window.requestAnimationFrame(() => {
@@ -336,6 +342,7 @@ export function TerminalView({
     };
 
     container.addEventListener("pointerdown", handlePointerDown as EventListener);
+    container.addEventListener("click", handleClick);
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -382,6 +389,7 @@ export function TerminalView({
       if (resizeTimer) clearTimeout(resizeTimer);
       resizeObserver.disconnect();
       container.removeEventListener("pointerdown", handlePointerDown as EventListener);
+      container.removeEventListener("click", handleClick);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       terminalRef.current = null;
       term.dispose();
