@@ -9,6 +9,7 @@ import {
   TASK_DRAG_AUTOSCROLL_EDGE_PX,
   TASK_DRAG_AUTOSCROLL_STEP_PX,
   TASK_DRAG_THRESHOLD_PX,
+  canDragTaskRow,
   clampDropToRun,
   dropIndexAtOffset,
   reorderRunIds,
@@ -485,7 +486,7 @@ export function TaskList({
       const target = event.target as HTMLElement | null;
       // 改名输入框、按钮上的按下不参与拖动
       if (target?.closest("input, textarea, button, a")) return;
-      if (rowsRef.current[rowIndex]?.type !== "task") return;
+      if (!canDragTaskRow(rowsRef.current, rowIndex)) return;
       const rowTop = offsetsRef.current[rowIndex] ?? 0;
       dragRef.current = {
         draggedIndex: rowIndex,
@@ -546,7 +547,7 @@ export function TaskList({
                 return (
                   <div
                     key={row.key}
-                    data-draggable={row.type === "task" ? "true" : undefined}
+                    data-draggable={canDragTaskRow(rows, rowIndex) ? "true" : undefined}
                     data-dragging={isDragged ? "true" : undefined}
                     style={{
                       position: "absolute",

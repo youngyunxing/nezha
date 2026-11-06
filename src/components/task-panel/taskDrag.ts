@@ -1,4 +1,5 @@
 import type { Task } from "../../types";
+import { TASK_RANK_ACTIVE, taskRank } from "./taskSort";
 
 /** 手指/指针挪多少像素才算拖拽（低了会把点击吞掉，高了会觉得"拖不动"）—— 与项目栏一致。 */
 export const TASK_DRAG_THRESHOLD_PX = 6;
@@ -23,16 +24,31 @@ export function dropIndexAtOffset(offsets: readonly number[], y: number): number
   return rowCount;
 }
 
-/** 拖动只在「同一段连续任务行」里生效（那段就是列表里的一个分组）。
+/** 拖动只在「同一段、同一档的连续任务行」里生效（那段就是列表里的一个分组）。
+ *  状态档之间不互通：跨档的手排位次本来就不生效（见 taskSort 的 rank），拖过去也留不住。
  *  返回被拖行所在的那段范围 [start, end]（含两端）。 */
 export function taskRunRange(rows: readonly DragRow[], index: number): { start: number; end: number } {
   // 只有任务行能拖；组头 / 本地会话行给个空段（调用方据此判断"这行拖不动"）
   if (rows[index]?.type !== "task") return { start: index, end: index };
+  const rankAt = (row: DragRow | undefined): number | null =>
+    row?.type === "task" && row.task ? taskRank(row.task) : null;
+  const rank = rankAt(rows[index]);
+
   let start = index;
-  while (start > 0 && rows[start - 1]?.type === "task") start -= 1;
+  while (start > 0 && rankAt(rows[start - 1]) === rank) start -= 1;
   let end = index;
-  while (end + 1 < rows.length && rows[end + 1]?.type === "task") end += 1;
+  while (end + 1 < rows.length && rankAt(rows[end + 1]) === rank) end += 1;
   return { start, end };
+}
+
+/** 这一行能不能拖：活跃档（running / idle / pending）顺序由最近活动时间决定，
+ *  手工位次在那一档不生效，所以干脆不给拖 —— 免得拖了写进 order 却纹丝不动。 */
+export function canDragTaskRow(rows: readonly DragRow[], index: number): boolean {
+  const row = rows[index];
+  if (row?.type !== "task" || !row.task) return false;
+  if (taskRank(row.task) === TASK_RANK_ACTIVE) return false;
+  const run = taskRunRange(rows, index);
+  return run.end > run.start;
 }
 
 /** 把落点夹回本段：组与组之间不互通（分组是按状态/时间算出来的，拖进去也留不住）。 */

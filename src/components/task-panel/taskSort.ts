@@ -10,6 +10,8 @@ import type { Task } from "../../types";
 //   tier 1：排过的 → 按手排位次升序
 //   tier 2：没排过、比排过的最旧那条还旧 → 底部，按时间倒序（展示范围窗口外的旧任务
 //           切到「所有任务」时不该压到手排结果上面）
+// 活跃档里 order 只在时间完全相同时才起作用，等于没有 —— 所以那一档不给拖，
+// 判据见 taskDrag.canDragTaskRow（拖了会写盘却不生效，是更糟的谎）。
 
 function sortKey(task: Task): number {
   return task.updatedAt ?? task.createdAt;
@@ -28,13 +30,23 @@ function isFinished(task: Task): boolean {
 }
 
 /** 大档：等你/待恢复 = 0，正常 = 1，结束态沉底 = 2 */
-function rank(task: Task): number {
-  return needsAttention(task) ? 0 : isFinished(task) ? 2 : 1;
+export const TASK_RANK_ATTENTION = 0;
+export const TASK_RANK_ACTIVE = 1;
+export const TASK_RANK_FINISHED = 2;
+
+export function taskRank(task: Task): number {
+  return needsAttention(task)
+    ? TASK_RANK_ATTENTION
+    : isFinished(task)
+      ? TASK_RANK_FINISHED
+      : TASK_RANK_ACTIVE;
 }
 
 /** 「没排过」的任务拿什么跟排过的比新旧：等你/待恢复那档本来就按 attentionRequestedAt 排 */
 function recencyKey(task: Task): number {
-  return rank(task) === 0 ? (task.attentionRequestedAt ?? sortKey(task)) : sortKey(task);
+  return taskRank(task) === TASK_RANK_ATTENTION
+    ? (task.attentionRequestedAt ?? sortKey(task))
+    : sortKey(task);
 }
 
 export function sortTasks(tasks: Task[]): Task[] {
@@ -42,7 +54,7 @@ export function sortTasks(tasks: Task[]): Task[] {
   const minOrderedRecency = new Map<number, number>();
   for (const task of tasks) {
     if (task.order === undefined) continue;
-    const r = rank(task);
+    const r = taskRank(task);
     const recency = recencyKey(task);
     const prev = minOrderedRecency.get(r);
     if (prev === undefined || recency < prev) minOrderedRecency.set(r, recency);
@@ -50,14 +62,14 @@ export function sortTasks(tasks: Task[]): Task[] {
 
   const tierOf = (task: Task): number => {
     if (task.order !== undefined) return 1;
-    const boundary = minOrderedRecency.get(rank(task)) ?? Number.NEGATIVE_INFINITY;
+    const boundary = minOrderedRecency.get(taskRank(task)) ?? Number.NEGATIVE_INFINITY;
     return recencyKey(task) > boundary ? 0 : 2;
   };
 
   return [...tasks].sort((a, b) => {
-    const rankDiff = rank(a) - rank(b);
+    const rankDiff = taskRank(a) - taskRank(b);
     if (rankDiff !== 0) return rankDiff;
-    if (rank(a) === 1) {
+    if (taskRank(a) === TASK_RANK_ACTIVE) {
       const activityDiff = recencyKey(b) - recencyKey(a);
       if (activityDiff !== 0) return activityDiff;
     }

@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Task } from "../types";
+import type { Task, TaskStatus } from "../types";
 import { TaskList } from "../components/task-panel/TaskList";
 import { I18nProvider } from "../i18n";
 
@@ -14,7 +14,10 @@ afterEach(() => {
   invokeMock.mockReset();
 });
 
-function task(id: string, name: string): Task {
+/** 同一批任务共用一个时间戳：否则「活跃/结束」档内部按时间倒序会把预期行序打乱。 */
+const NOW = Date.now();
+
+function task(id: string, name: string, status: TaskStatus = "done"): Task {
   return {
     id,
     projectId: "p1",
@@ -22,9 +25,9 @@ function task(id: string, name: string): Task {
     prompt: name,
     agent: "claude",
     permissionMode: "full_access",
-    status: "running",
-    createdAt: Date.now(),
-    updatedAt: Date.now(),
+    status,
+    createdAt: NOW,
+    updatedAt: NOW,
   };
 }
 
@@ -112,5 +115,31 @@ describe("任务列表拖动排序", () => {
     fireEvent.pointerUp(window, { clientY: 100 });
     fireEvent.click(screen.getByText("任务一"));
     expect(onSelectTask).not.toHaveBeenCalled();
+  });
+
+  it("活跃档（running / idle / pending）不给拖：拖了也留不住，就别写脏 order", () => {
+    const { onReorderTasks } = renderList([
+      task("t1", "任务一", "running"),
+      task("t2", "任务二", "idle"),
+      task("t3", "任务三", "pending"),
+    ]);
+    // 没有 data-draggable 标记（光标也不显示抓手）
+    expect(screen.getByText("任务一").closest("[data-draggable]")).toBeNull();
+
+    fireEvent.pointerDown(screen.getByText("任务一"), { button: 0, clientY: 30 });
+    fireEvent.pointerMove(window, { clientY: 150 });
+    fireEvent.pointerUp(window, { clientY: 150 });
+    expect(onReorderTasks).not.toHaveBeenCalled();
+  });
+
+  it("等你档（input_required / awaiting_review）仍可按手排位次拖", () => {
+    const { onReorderTasks } = renderList([
+      task("t1", "任务一", "input_required"),
+      task("t2", "任务二", "awaiting_review"),
+    ]);
+    fireEvent.pointerDown(rowOf("任务一"), { button: 0, clientY: 30 });
+    fireEvent.pointerMove(window, { clientY: 100 });
+    fireEvent.pointerUp(window, { clientY: 100 });
+    expect(onReorderTasks).toHaveBeenCalledWith(["t2", "t1"]);
   });
 });
