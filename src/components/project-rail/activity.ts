@@ -50,7 +50,9 @@ export function buildProjectActivityMap(
   return activityByProjectId;
 }
 
-export function sortProjectsByActivity(projects: Project[], tasks: Task[]): Project[] {
+/** 有活跃任务的项目，按最近活跃时间倒序的 id 列表（没有活跃任务的项目不在里面）。
+ *  这串就是「上浮」的判定依据：它变了才需要重排项目顺序。 */
+export function activeProjectOrder(projects: Project[], tasks: Task[]): string[] {
   const lastActiveAtByProjectId = new Map<string, number>();
   for (const task of tasks) {
     if (!isVisibleTask(task) || !isActiveTaskStatus(task.status)) continue;
@@ -61,12 +63,29 @@ export function sortProjectsByActivity(projects: Project[], tasks: Task[]): Proj
     );
   }
 
-  return [...projects].sort((a, b) => {
-    const aActiveAt = lastActiveAtByProjectId.get(a.id);
-    const bActiveAt = lastActiveAtByProjectId.get(b.id);
-    if (aActiveAt === undefined && bActiveAt === undefined) return 0;
-    if (aActiveAt === undefined) return 1;
-    if (bActiveAt === undefined) return -1;
-    return bActiveAt - aActiveAt;
-  });
+  return projects
+    .filter((project) => lastActiveAtByProjectId.has(project.id))
+    .sort((a, b) => (lastActiveAtByProjectId.get(b.id) ?? 0) - (lastActiveAtByProjectId.get(a.id) ?? 0))
+    .map((project) => project.id);
+}
+
+/** 把活跃项目搬到最前面（活跃度降序），其余项目保持当前相对顺序。
+ *
+ *  上浮和拖拽都是**事件**：活跃集合一变就调它一次并写盘，用户拖拽也直接写盘 ——
+ *  谁后发生谁生效。不做成渲染期排序，否则拖出来的顺序会在下一帧被活跃度盖回去。
+ *  已结束的活跃项目不会被主动下沉：留在上浮到的位置，自然形成「最近活跃优先」。 */
+export function moveActiveProjectsToTop(projects: Project[], tasks: Task[]): Project[] {
+  const activeIds = activeProjectOrder(projects, tasks);
+  if (activeIds.length === 0) return projects;
+
+  const projectById = new Map(projects.map((project) => [project.id, project] as const));
+  const activeSet = new Set(activeIds);
+  const next = [
+    ...activeIds.map((id) => projectById.get(id)).filter((p): p is Project => !!p),
+    ...projects.filter((project) => !activeSet.has(project.id)),
+  ];
+
+  // 顺序没变就返回原数组，调用方据此跳过写盘
+  if (next.every((project, index) => project === projects[index])) return projects;
+  return next;
 }

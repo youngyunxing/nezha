@@ -46,8 +46,9 @@ import { useTerminalManager } from "./hooks/useTerminalManager";
 import { shouldFinishTaskOnEscape } from "./taskEscape";
 import { loadAttentionSeen, saveAttentionSeen, type AttentionSeenMap } from "./attentionSeen";
 import {
+  activeProjectOrder,
   buildProjectActivityMap,
-  sortProjectsByActivity,
+  moveActiveProjectsToTop,
 } from "./components/project-rail/activity";
 import { loadTaskPresets, saveTaskPresets, type TaskPreset } from "./taskPresets";
 import { TaskPresetAddDialog, TaskPresetEditDialog } from "./components/new-task/TaskPresetDialog";
@@ -1903,8 +1904,25 @@ function App() {
     startResume();
   }
 
-  // 活跃项目只在展示层上浮；原始 projects 仍承载用户拖拽顺序，状态变化不会写盘重排。
-  const railProjects = useMemo(() => sortProjectsByActivity(projects, tasks), [projects, tasks]);
+  // 活跃项目「上浮」是一次事件，不是渲染期排序：活跃集合 / 活跃次序一变，就把活跃项目
+  // 按活跃度搬到最前面并写盘；用户拖拽也直接改这个数组并写盘。谁后发生谁生效 ——
+  // 拖完的顺位不会被下一次渲染拽回去，直到又有新的活跃变化把它顶上来。
+  const projectActivityOrderRef = useRef<string | null>(null);
+  useEffect(() => {
+    const signature = activeProjectOrder(projects, tasks).join(",");
+    if (signature === projectActivityOrderRef.current) return;
+    projectActivityOrderRef.current = signature;
+    if (!signature) return;
+    setProjects((prev) => {
+      const next = moveActiveProjectsToTop(prev, tasks);
+      if (next === prev) return prev;
+      persistProjects(next, showToast, formatSaveProjectsError);
+      return next;
+    });
+  }, [projects, tasks, showToast, formatSaveProjectsError]);
+
+  // 顺序全部由 projects 数组承载：上浮写它、拖拽也写它，展示层不再另外排序。
+  const railProjects = projects;
   const mountedProjects = useMemo(
     () =>
       mountedProjectIds

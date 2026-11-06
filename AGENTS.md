@@ -71,6 +71,10 @@ ErrorBoundary  (全局兜底)
 > **复用小组件**（被多处引用）：`StatusIcon` / `IconButton` / `ProjectAvatar`。
 >
 > **已拆出的子目录**（`src/components/<dir>/`）：`app-settings/` · `task-panel/` · `new-task/` · `file-explorer/` · `file-viewer/` · `git-diff/` · `git-view/` · `project-rail/`——这些目录里是已经从主组件拆出来的子部件，新增功能优先继续往这些子目录加，不要回灌到根目录大文件里。
+>
+> **顺序的两条铁律**（都别改回「渲染期排序」）：
+> - **项目栏**顺序只有一个来源 = `projects` 数组。活跃项目上浮是**事件**：活跃集合/次序一变，`App` 里的 effect 调 `moveActiveProjectsToTop` 把它搬到最前并落盘；用户拖拽也直接改这个数组。谁后发生谁生效，所以拖出来的顺位不会被下一帧盖回去。
+> - **任务列表**里活跃档（running / idle / pending）由最近活动时间决定，`order` 在那儿不生效 —— 因此那一档不给拖（`taskDrag.canDragTaskRow`）。拖了会写盘却不生效，比不给拖更糟。
 
 状态从 `App.tsx` 通过 props 向下传递；异步更新通过 Tauri 通道/事件向上传递：
 - **agent 任务输出** — 通过 `tauri::ipc::Channel<String>`（前端 `new Channel<string>()`）由 `run_task` / `resume_task` 的 `onOutput` 参数传入，绕过事件总线的全局广播，直投 `useTerminalManager` 的批量写入流程
