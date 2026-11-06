@@ -26,6 +26,7 @@ export function TaskPanel({
   onSelectTask,
   onDeleteTask,
   onRestoreTask,
+  onResumeTask,
   onToggleTaskStar,
   onRenameTask,
   onReorderTasks,
@@ -55,6 +56,7 @@ export function TaskPanel({
   onDeleteTask: (id: string) => void;
   /** 「历史」组里恢复一条被删掉的任务 */
   onRestoreTask: (id: string) => void;
+  onResumeTask: (id: string) => void;
   onToggleTaskStar: (id: string) => void;
   /** 列表右键菜单的「重命名」 */
   onRenameTask: (id: string, name: string) => void;
@@ -197,6 +199,7 @@ export function TaskPanel({
         onSelectTask={onSelectTask}
         onDeleteTask={onDeleteTask}
         onRestoreTask={onRestoreTask}
+        onResumeTask={onResumeTask}
         onToggleTaskStar={onToggleTaskStar}
         onRenameTask={onRenameTask}
         onReorderTasks={onReorderTasks}

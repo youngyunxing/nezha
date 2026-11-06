@@ -128,6 +128,7 @@ describe("任务右键菜单", () => {
       onRename: vi.fn(),
       onToggleStar: vi.fn(),
       onDelete: vi.fn(),
+      onResume: vi.fn(),
     };
     render(
       <I18nProvider>
@@ -147,6 +148,17 @@ describe("任务右键菜单", () => {
 
     fireEvent.click(screen.getByText("删除"));
     expect(handlers.onDelete).toHaveBeenCalledTimes(1);
+  });
+
+  it("结束的任务显示「恢复会话」，并只恢复当前任务", () => {
+    const handlers = renderMenu(makeTask({ status: "done", claudeSessionId: "session-1" }));
+    fireEvent.click(screen.getByText("恢复会话"));
+    expect(handlers.onResume).toHaveBeenCalledTimes(1);
+  });
+
+  it("正在运行的任务不显示「恢复会话」", () => {
+    renderMenu(makeTask({ status: "running", claudeSessionId: "session-1" }));
+    expect(screen.queryByText("恢复会话")).toBeNull();
   });
 
   it("归档那套已经拆掉：菜单里没有「归档 / 恢复」", () => {

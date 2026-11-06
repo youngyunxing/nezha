@@ -408,6 +408,7 @@ export function ProjectPage({
         onSelectTask={handleSelectTask}
         onDeleteTask={onDeleteTask}
         onRestoreTask={onRestoreTask}
+        onResumeTask={onResumeTask}
         onToggleTaskStar={onToggleTaskStar}
         onRenameTask={onRenameTask}
         onReorderTasks={onReorderTasks}
@@ -674,6 +675,10 @@ export function ProjectPage({
           }}
           onDelete={() => {
             onDeleteTask(selectedTask.id);
+            setSessionTabMenu(null);
+          }}
+          onResume={() => {
+            onResumeTask(selectedTask.id);
             setSessionTabMenu(null);
           }}
           colorPicker={

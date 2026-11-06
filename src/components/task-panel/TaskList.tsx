@@ -63,6 +63,7 @@ export function TaskList({
   onSelectTask,
   onDeleteTask,
   onRestoreTask,
+  onResumeTask,
   onToggleTaskStar,
   onRenameTask,
   onReorderTasks,
@@ -84,6 +85,7 @@ export function TaskList({
   onDeleteTask: (id: string) => void;
   /** 「历史」组里恢复一条被删掉的任务（把 deleted 标记抹掉） */
   onRestoreTask: (id: string) => void;
+  onResumeTask: (id: string) => void;
   onToggleTaskStar: (id: string) => void;
   onRenameTask: (id: string, name: string) => void;
   /** 拖动排序：按显示顺序回传这一组任务的 id */
@@ -680,6 +682,10 @@ export function TaskList({
         }}
         onDelete={() => {
           onDeleteTask(ctxMenu.task.id);
+          setCtxMenu(null);
+        }}
+        onResume={() => {
+          onResumeTask(ctxMenu.task.id);
           setCtxMenu(null);
         }}
         onRestore={() => {

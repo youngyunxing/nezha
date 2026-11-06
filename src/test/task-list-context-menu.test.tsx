@@ -40,6 +40,7 @@ function renderList(
     onSelectTask: vi.fn(),
     onDeleteTask: vi.fn(),
     onRestoreTask: vi.fn(),
+    onResumeTask: vi.fn(),
     onToggleTaskStar: vi.fn(),
     onRenameTask: vi.fn(),
     onRenamingTaskIdChange: vi.fn(),

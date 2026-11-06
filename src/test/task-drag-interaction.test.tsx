@@ -46,6 +46,7 @@ function renderList(tasks: Task[]) {
         onSelectTask={onSelectTask}
         onDeleteTask={vi.fn()}
         onRestoreTask={vi.fn()}
+        onResumeTask={vi.fn()}
         onToggleTaskStar={vi.fn()}
         onRenameTask={vi.fn()}
         onReorderTasks={onReorderTasks}
