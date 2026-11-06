@@ -30,6 +30,14 @@ export interface TaskScreenContext {
   projectId: string;
   /** 任务是否还在跑（有活进程）。不在跑时屏幕内容以磁盘快照为准。 */
   live: boolean;
+  kind: "shell" | "agent";
+}
+
+export function shouldReplayTaskScreen(
+  context: TaskScreenContext,
+  hasBufferedOutput: boolean,
+): boolean {
+  return context.kind === "shell" && !context.live && !hasBufferedOutput;
 }
 
 interface TerminalWriteState {
@@ -353,15 +361,12 @@ export function useTerminalManager(options?: {
       const state = resetTerminalWriteState(taskId);
       if (fn) {
         terminalWriteRefs.current[taskId] = fn;
-        // 进程已经不在了才回放落盘屏幕（比如打开一个早就结束、没有会话可重画的终端）。
-        // 判据不能用「还没有实时输出」：CLI/shell 启动有几十毫秒空窗，注册正好落在空窗里
-        // 就会先把旧记录铺上，随后被 agent 自己重画的历史盖成两份。跑着的任务里，
-        // 纯终端的旧内容由 seedTaskScreen 预塞进缓冲区、agent 的 TUI 自己会在 --resume
-        // 时重画历史，都不需要这里再回放。
+        // 只有纯 shell 在进程结束后回放落盘屏幕。agent 一律由自己的 TUI 输出历史，
+        // 不能在启动状态尚未切到 running 时再叠一份 Nezha 保存的记录。
         const context = resolveTaskContextRef.current?.(taskId);
         const buffered = taskBufferRef.current[taskId];
         const hasBufferedOutput = !!buffered && buffered.chunks.length > 0;
-        if (context && !context.live && !hasBufferedOutput) {
+        if (context && shouldReplayTaskScreen(context, hasBufferedOutput)) {
           loadScreenRecord(taskId, context)
             .then((screen) => {
               if (screen && terminalWriteRefs.current[taskId] === fn) fn(screen);

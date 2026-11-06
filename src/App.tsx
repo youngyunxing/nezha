@@ -328,7 +328,11 @@ function App() {
     resolveTaskContext: (taskId) => {
       const task = tasksRef.current.find((t) => t.id === taskId);
       if (!task) return null;
-      return { projectId: task.projectId, live: isActiveTaskStatus(task.status) };
+      return {
+        projectId: task.projectId,
+        live: isActiveTaskStatus(task.status),
+        kind: task.agent === "shell" ? "shell" : "agent",
+      };
     },
   });
   const pendingResumeStartsRef = useRef<Record<string, () => void>>({});
@@ -1233,7 +1237,7 @@ function App() {
    *  agent 任务不塞：TUI 启动会自己重画历史，塞了反而重复。 */
   async function seedScreenBeforeRestore(task: Task) {
     if (task.agent !== "shell") return;
-    await tm.seedTaskScreen(task.id, { projectId: task.projectId, live: false });
+    await tm.seedTaskScreen(task.id, { projectId: task.projectId, live: false, kind: "shell" });
   }
 
   /** 「有新回复」是未读状态：你看到了就落回「空闲待命」，列表里不再一直挂着它。
