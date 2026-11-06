@@ -1852,7 +1852,7 @@ function App() {
 
   function handleTerminalInput(taskId: string, data: string) {
     const task = tasks.find((item) => item.id === taskId);
-    if (task && shouldFinishTaskOnEscape(data, task.status)) {
+    if (task && shouldFinishTaskOnEscape(data, task.status, task.agent)) {
       updateTaskStatus(taskId, "awaiting_review");
     }
     tm.handleInput(taskId, data);
