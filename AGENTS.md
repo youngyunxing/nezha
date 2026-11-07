@@ -75,6 +75,8 @@ ErrorBoundary  (全局兜底)
 > **顺序的两条铁律**（都别改回「渲染期排序」）：
 > - **项目栏**顺序只有一个来源 = `projects` 数组。活跃项目上浮是**事件**：活跃集合/次序一变，`App` 里的 effect 调 `moveActiveProjectsToTop` 把它搬到最前并落盘；用户拖拽也直接改这个数组。谁后发生谁生效，所以拖出来的顺位不会被下一帧盖回去。
 > - **任务列表**里活跃档（running / idle / pending）由最近活动时间决定，`order` 在那儿不生效 —— 因此那一档不给拖（`taskDrag.canDragTaskRow`）。拖了会写盘却不生效，比不给拖更糟。
+>
+> **终端尺寸不能「量一次就发」**：容器布局会在一两帧内闪出一个窄宽度再弹回（实测 156→151→156，间隔 44~86ms），每抖一次就是一次 SIGINT→SIGWINCH，Claude Code / Codex 收到就整屏重画，旧帧留在回滚区 → 同一段回复显示两三遍。所有非启动路径的 fit 必须走 `createFitStabilizer`（连量两次一致才发，见 `test/terminal-resize-stabilizer.test.ts`）；只有挂载和字体就绪那两次可以直接发，那是启动尺寸。
 
 状态从 `App.tsx` 通过 props 向下传递；异步更新通过 Tauri 通道/事件向上传递：
 - **agent 任务输出** — 通过 `tauri::ipc::Channel<String>`（前端 `new Channel<string>()`）由 `run_task` / `resume_task` 的 `onOutput` 参数传入，绕过事件总线的全局广播，直投 `useTerminalManager` 的批量写入流程

@@ -927,6 +927,48 @@ export function restoreScrollAnchor(term: Terminal, anchor: ScrollAnchor): void 
   }
 }
 
+/** 终端尺寸抖动闸门：容器布局会在一两帧内闪出一个窄一点的宽度，随即弹回
+ *  （实测 156 列 → 151 列 → 156 列，间隔 44~86ms）。每抖一次都是一次 SIGWINCH，
+ *  下游 TUI（Claude Code / Codex）收到就整屏重画一遍 —— 旧帧留在回滚区，
+ *  用户看到同一段回复出现两三遍。所以「量一次就发」不行：要连量两次一致才发。
+ *
+ *  真实拖动窗口不受影响：每次 request 都会重排定时器，等手停下来再确认一次。 */
+export interface FitSize {
+  cols: number;
+  rows: number;
+}
+
+export function createFitStabilizer(options: {
+  /** 两次测量之间要等的确认间隔（毫秒）。 */
+  confirmMs: number;
+  /** 量当前尺寸（通常会顺带 fit 一下）。 */
+  measure: () => FitSize | null;
+  apply: (size: FitSize) => void;
+}): { request: () => void; cancel: () => void } {
+  let pending: ReturnType<typeof setTimeout> | null = null;
+
+  const cancel = () => {
+    if (pending === null) return;
+    clearTimeout(pending);
+    pending = null;
+  };
+
+  const request = () => {
+    cancel();
+    const first = options.measure();
+    if (!first) return;
+    pending = setTimeout(() => {
+      pending = null;
+      const again = options.measure();
+      // 两次不一致 = 这一瞬间的布局在抖，丢掉；真正的尺寸变化会再来一次 request
+      if (!again || again.cols !== first.cols || again.rows !== first.rows) return;
+      options.apply(again);
+    }, options.confirmMs);
+  };
+
+  return { request, cancel };
+}
+
 export function safeFit(
   fitAddon: FitAddon,
   term: Terminal,

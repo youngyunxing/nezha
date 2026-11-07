@@ -36,6 +36,9 @@ const scrollJumpStyle: CSSProperties = {
   zIndex: 6,
 };
 
+/** 尺寸抖动闸门的确认间隔：布局瞬态的实测间隔是 44~86ms，取 120ms 兜住。 */
+const RESIZE_CONFIRM_MS = 120;
+
 const scrollJumpBtnStyle: CSSProperties = {
   width: 22,
   height: 20,
@@ -73,6 +76,7 @@ import {
   initTerminal,
   loadWebglAddon,
   safeFit,
+  createFitStabilizer,
   createSmartWriter,
   attachMacWebKitTerminalGuard,
   attachTerminalScrollbarAutoHide,
@@ -217,6 +221,16 @@ export function TerminalView({
     const size = safeFit(fitAddon, term, container);
     if (size) notifyResize(size.cols, size.rows);
 
+    // 尺寸抖动闸门：布局会在一两帧内闪出一个窄宽度再弹回（实测 156→151→156，间隔
+    // 44~86ms），每抖一次就是一次 SIGWINCH，下游 TUI 收到就整屏重画，旧帧留在回滚区
+    // → 同一段回复显示两三遍。这里连量两次一致才真的发给 PTY。
+    // 挂载 / 字体就绪这两次 fit 不走闸门：那是启动尺寸，晚 120ms 发会让 TUI 先按旧尺寸画一屏。
+    const fitStabilizer = createFitStabilizer({
+      confirmMs: RESIZE_CONFIRM_MS,
+      measure: () => safeFit(fitAddon, term, container),
+      apply: (next) => notifyResize(next.cols, next.rows),
+    });
+
     // 字体 ready 后真实 cell 宽度可能变化，再 fit 一次让 cols/rows 跟上。
     whenFontsReady.then(() => {
       if (disposed) return;
@@ -334,8 +348,7 @@ export function TerminalView({
     const handleVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
       window.requestAnimationFrame(() => {
-        const s = safeFit(fitAddon, term, container);
-        if (s) notifyResize(s.cols, s.rows);
+        fitStabilizer.request();
         refreshTerminalDisplay(term);
         term.focus();
       });
@@ -345,15 +358,12 @@ export function TerminalView({
     container.addEventListener("click", handleClick);
     document.addEventListener("visibilitychange", handleVisibilityChange);
 
-    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     const scheduleFit = () => {
       scheduleHintRead();
       if (!isActiveRef.current) return;
-      if (resizeTimer) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => {
-        const s = safeFit(fitAddon, term, container);
-        if (s) notifyResize(s.cols, s.rows);
-      }, 50);
+      // 连续触发的 fit 由闸门自己去重：每次 request 都会重排确认定时器，
+      // 等布局停下来、连量两次一致，才把尺寸发出去。
+      fitStabilizer.request();
     };
     const resizeObserver = new ResizeObserver(scheduleFit);
     resizeObserver.observe(container);
@@ -362,7 +372,7 @@ export function TerminalView({
       disposed = true;
       // 未触发的 fit/缩容定时器要清掉：否则卸载后还会 invoke resize_pty，
       // 给已经换过面板的任务发一个过期尺寸
-      if (resizeTimer) clearTimeout(resizeTimer);
+      fitStabilizer.cancel();
       // 必须最先 unregister:后续任一 dispose 调用抛错会中断 cleanup,
       // 让 term 永久滞留 activeTerminals,下次 sibling 广播命中 zombie。
       unregisterActiveTerminal(term);
@@ -386,7 +396,6 @@ export function TerminalView({
       if (hintFrame !== null) cancelAnimationFrame(hintFrame);
       disposeHintOnWrite.dispose();
       disposeHintOnCursor.dispose();
-      if (resizeTimer) clearTimeout(resizeTimer);
       resizeObserver.disconnect();
       container.removeEventListener("pointerdown", handlePointerDown as EventListener);
       container.removeEventListener("click", handleClick);
