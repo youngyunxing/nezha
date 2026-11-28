@@ -374,7 +374,10 @@ fn build_codex_block(_node_path: &str, script: &str) -> String {
         // Codex 的 `command` 只能是字符串(无 args 数组),在 Windows 上经
         // `cmd.exe /C` 执行、Unix 经 `/bin/sh -lc` 执行;裸 `node "<script>"`
         // 两边都成立。toml_quote 负责把内层的 `"` 与路径反斜杠转义成合法 TOML。
-        out.push_str(&format!("command = {}\n", toml_quote(&hook_command(script))));
+        out.push_str(&format!(
+            "command = {}\n",
+            toml_quote(&hook_command(script))
+        ));
         out.push('\n');
     }
     out.push_str(CODEX_END);
@@ -915,12 +918,8 @@ mod tests {
     fn claude_settings_value_escapes_windows_paths() {
         // 命令是裸 node + 双引号脚本路径;序列化后脚本路径的反斜杠必须被正确转义,
         // 保证 Windows 路径是合法 JSON。
-        let v = build_claude_settings_value(
-            r"C:\node.exe",
-            r"C:\hooks\nezha-hook.mjs",
-            true,
-            false,
-        );
+        let v =
+            build_claude_settings_value(r"C:\node.exe", r"C:\hooks\nezha-hook.mjs", true, false);
         let raw = serde_json::to_string(&v).unwrap();
         assert!(raw.contains(r"C:\\hooks\\nezha-hook.mjs"));
         // 回环解析得到原始命令
@@ -1094,5 +1093,120 @@ mod kimi_block_tests {
     fn kimi_events_include_session_start() {
         assert!(KIMI_EVENTS.contains(&"SessionStart"));
         assert!(KIMI_EVENTS.contains(&"Stop"));
+    }
+}
+
+#[cfg(test)]
+mod hook_script_tests {
+    use super::HOOK_SCRIPT;
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Fixture {
+        dir: PathBuf,
+        script: PathBuf,
+        events: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("nezha-hook-{name}-{}-{nonce}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let script = dir.join("nezha-hook.mjs");
+            fs::write(&script, HOOK_SCRIPT).unwrap();
+            let events = dir.join("events").join("events.jsonl");
+            Self {
+                dir,
+                script,
+                events,
+            }
+        }
+
+        fn run(&self, owner: &str, payload: Value) {
+            let mut child = Command::new("node")
+                .arg(&self.script)
+                .env("NEZHA_TASK_ID", "task-1")
+                .env("NEZHA_EVENT_DIR", self.events.parent().unwrap())
+                .env("NEZHA_AGENT", owner)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+        }
+
+        fn events(&self) -> Vec<Value> {
+            fs::read_to_string(&self.events)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn nested_claude_start_cannot_replace_kimi_session() {
+        let fixture = Fixture::new("nested-claude");
+        fixture.run(
+            "kimi",
+            json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "1a545ec9-6528-4fb6-ba9b-83b097325667",
+                "transcript_path": "/tmp/claude.jsonl"
+            }),
+        );
+        assert!(!fixture.events.exists());
+
+        fixture.run(
+            "kimi",
+            json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "session_574983a4-a249-4efe-bba1-e984be1ac5a7"
+            }),
+        );
+        let events = fixture.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["agent"], "kimi");
+        assert_eq!(
+            events[0]["session_id"],
+            "session_574983a4-a249-4efe-bba1-e984be1ac5a7"
+        );
+    }
+
+    #[test]
+    fn shell_task_still_accepts_any_agent() {
+        let fixture = Fixture::new("shell-agent");
+        fixture.run(
+            "shell",
+            json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "1a545ec9-6528-4fb6-ba9b-83b097325667",
+                "transcript_path": "/tmp/claude.jsonl"
+            }),
+        );
+        let events = fixture.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["agent"], "claude");
     }
 }

@@ -22,15 +22,15 @@ const pick = (payload, ...keys) => {
   return "";
 };
 
-// 纯终端任务里手敲的可能是 claude / codex / kimi 任一家，而 NEZHA_AGENT 只有 "shell"。
-// 按 payload 形状认人：codex 用 event_name/conversation_id；kimi 的 session_id 带 session_ 前缀
-// （claude 是裸 uuid）；都不像就按 claude 算。
+// 子 agent 会继承父任务的 NEZHA_* 环境变量，所以先按 payload 认人，不能只信 NEZHA_AGENT。
+// 例如 Kimi 调用 Claude 时，Claude 的裸 UUID 绝不能覆盖 Kimi 的 session_<uuid> 绑定。
 const agentFromPayload = (payload) => {
   const env = process.env.NEZHA_AGENT || "";
-  if (env && env !== "shell") return env;
-  if (payload.event_name || payload.conversation_id) return "codex";
+  if (payload.event_name || payload.conversation_id || payload.rollout_path) return "codex";
   const sid = typeof payload.session_id === "string" ? payload.session_id : "";
   if (sid.startsWith("session_")) return "kimi";
+  if (env === "kimi" && sid) return "claude";
+  if (env && env !== "shell") return env;
   return "claude";
 };
 
@@ -44,11 +44,16 @@ function finish() {
   done = true;
   try {
     const payload = raw ? JSON.parse(raw) : {};
+    const agent = agentFromPayload(payload);
+    const ownerAgent = process.env.NEZHA_AGENT || "";
+    if (ownerAgent && ownerAgent !== "shell" && agent !== ownerAgent) {
+      process.exit(0);
+    }
     const line =
       JSON.stringify({
         ts: Date.now(),
         task_id: taskId,
-        agent: agentFromPayload(payload),
+        agent,
         event: pick(payload, "hook_event_name", "event_name", "hookEventName", "event"),
         session_id:
           pick(payload, "session_id", "conversation_id", "sessionId", "conversationId") ||

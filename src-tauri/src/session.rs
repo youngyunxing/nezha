@@ -3006,9 +3006,23 @@ pub(crate) fn spawn_kimi_status_watcher(app: AppHandle, task_id: String, wire_pa
     });
 }
 
+/// kimi 的会话 id 就是 `session_<uuid>` 目录名。恢复前同时校验形状和路径边界，
+/// 避免 Claude 的裸 UUID（或带路径分隔符的脏数据）被喂给 `kimi --session`。
+fn is_kimi_session_id(session_id: &str) -> bool {
+    let mut components = Path::new(session_id).components();
+    session_id
+        .strip_prefix("session_")
+        .is_some_and(|suffix| !suffix.is_empty())
+        && matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
+}
+
 /// 用 session_id（= 会话目录名）反查它的 wire.jsonl，不依赖 session_index.jsonl
 /// —— 那个索引会被裁剪，而目录名本身就是 id。
 pub(crate) fn kimi_wire_path_by_id(session_id: &str) -> Option<PathBuf> {
+    if !is_kimi_session_id(session_id) {
+        return None;
+    }
     let root = kimi_sessions_root()?;
     for wd in fs::read_dir(&root).ok()?.flatten() {
         let dir = wd.path().join(session_id);
@@ -3039,6 +3053,36 @@ pub(crate) fn kimi_wire_path_for(session_id: &str) -> Option<PathBuf> {
         return wire.is_file().then_some(wire);
     }
     None
+}
+
+/// 恢复前的单一入口：先拒绝其他 agent 的 id，再按目录反查（索引可能已被裁剪），
+/// 最后才回落到索引。找不到就明确失败，不让 CLI 启动后才以「Session not found」退出。
+pub(crate) fn kimi_resume_wire_path(session_id: &str) -> Result<PathBuf, String> {
+    if !is_kimi_session_id(session_id) {
+        return Err(format!(
+            "Kimi 会话 ID 无效：{session_id}（应为 session_<uuid>，请检查是否混入了其他 agent 的会话记录）"
+        ));
+    }
+    kimi_wire_path_by_id(session_id)
+        .or_else(|| kimi_wire_path_for(session_id))
+        .ok_or_else(|| format!("Kimi 会话不存在或已被清理：{session_id}"))
+}
+
+#[cfg(test)]
+mod kimi_resume_tests {
+    use super::is_kimi_session_id;
+
+    #[test]
+    fn accepts_only_single_session_prefixed_directory_names() {
+        assert!(is_kimi_session_id(
+            "session_574983a4-a249-4efe-bba1-e984be1ac5a7"
+        ));
+        assert!(!is_kimi_session_id("1a545ec9-6528-4fb6-ba9b-83b097325667"));
+        assert!(!is_kimi_session_id("session_"));
+        assert!(!is_kimi_session_id("session_foo/agents/main"));
+        assert!(!is_kimi_session_id("../session_foo"));
+        assert!(!is_kimi_session_id("/tmp/session_foo"));
+    }
 }
 
 #[cfg(test)]

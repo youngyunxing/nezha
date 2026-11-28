@@ -1125,6 +1125,14 @@ pub async fn resume_task(
 ) -> Result<(), String> {
     task_manager.cancelled_tasks.lock().remove(&task_id);
 
+    // kimi 的会话 id 可能被嵌套 agent 的 hook 污染。先验证并解析 wire 路径，
+    // 再创建 PTY，避免把 Claude 的裸 UUID 交给 `kimi --session` 后整进程退出。
+    let kimi_resume_wire = if agent == "kimi" {
+        Some(crate::session::kimi_resume_wire_path(&session_id)?)
+    } else {
+        None
+    };
+
     let size = PtySize {
         rows: rows.unwrap_or(50),
         cols: cols.unwrap_or(220),
@@ -1240,12 +1248,10 @@ pub async fn resume_task(
 
     let is_codex = agent == "codex";
 
-    // kimi：没有 hook，状态靠 wire.jsonl 的增量推。恢复时 session_id 已知，
-    // 反查 wire 路径后启动状态监视。
-    if agent == "kimi" {
-        if let Some(wire) = crate::session::kimi_wire_path_for(&session_id) {
-            crate::session::spawn_kimi_status_watcher(app.clone(), task_id.clone(), wire);
-        }
+    // kimi：没有 hook，状态靠 wire.jsonl 的增量推。恢复入口已经按会话目录
+    // 反查并校验过 wire 路径，索引被裁剪也不影响状态监视。
+    if let Some(wire) = kimi_resume_wire {
+        crate::session::spawn_kimi_status_watcher(app.clone(), task_id.clone(), wire);
     }
 
     // resume 时 session_id 已知，直接查找文件并开始监视(hook 可信时跳过)
