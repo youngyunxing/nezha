@@ -50,9 +50,10 @@ export function buildProjectActivityMap(
   return activityByProjectId;
 }
 
-/** 有活跃任务的项目，按最近活跃时间倒序的 id 列表（没有活跃任务的项目不在里面）。
- *  这串就是「上浮」的判定依据：它变了才需要重排项目顺序。 */
-export function activeProjectOrder(projects: Project[], tasks: Task[]): string[] {
+export type ProjectActivityStamp = readonly [projectId: string, activeAt: number];
+
+/** 各活跃项目及其最近活跃时间，按时间倒序。 */
+export function activeProjectActivity(projects: Project[], tasks: Task[]): ProjectActivityStamp[] {
   const lastActiveAtByProjectId = new Map<string, number>();
   for (const task of tasks) {
     if (!isVisibleTask(task) || !isActiveTaskStatus(task.status)) continue;
@@ -66,7 +67,26 @@ export function activeProjectOrder(projects: Project[], tasks: Task[]): string[]
   return projects
     .filter((project) => lastActiveAtByProjectId.has(project.id))
     .sort((a, b) => (lastActiveAtByProjectId.get(b.id) ?? 0) - (lastActiveAtByProjectId.get(a.id) ?? 0))
-    .map((project) => project.id);
+    .map((project) => [project.id, lastActiveAtByProjectId.get(project.id) ?? 0] as const);
+}
+
+/** 有活跃任务的项目，按最近活跃时间倒序的 id 列表（没有活跃任务的项目不在里面）。 */
+export function activeProjectOrder(projects: Project[], tasks: Task[]): string[] {
+  return activeProjectActivity(projects, tasks).map(([projectId]) => projectId);
+}
+
+/** 是否出现了值得上浮的新活动。
+ *
+ *  只看 id 次序会漏掉「最活跃项目又运行了一轮」：次序没变，但用户若刚拖过项目栏，
+ *  这次新活动仍应把它重新顶上去。反过来，任务结束 / 删除导致活跃时间不变或倒退时
+ *  不算新活动，不能借此让另一个较旧的项目反超。 */
+export function hasNewProjectActivity(
+  previous: ReadonlyMap<string, number> | null,
+  current: ProjectActivityStamp[],
+): boolean {
+  return current.some(
+    ([projectId, activeAt]) => activeAt > (previous?.get(projectId) ?? Number.NEGATIVE_INFINITY),
+  );
 }
 
 /** 把活跃项目搬到最前面（活跃度降序），其余项目保持当前相对顺序。

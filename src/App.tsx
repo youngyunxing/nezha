@@ -46,8 +46,9 @@ import { useTerminalManager } from "./hooks/useTerminalManager";
 import { shouldFinishTaskOnEscape } from "./taskEscape";
 import { loadAttentionSeen, saveAttentionSeen, type AttentionSeenMap } from "./attentionSeen";
 import {
-  activeProjectOrder,
+  activeProjectActivity,
   buildProjectActivityMap,
+  hasNewProjectActivity,
   moveActiveProjectsToTop,
 } from "./components/project-rail/activity";
 import { loadTaskPresets, saveTaskPresets, type TaskPreset } from "./taskPresets";
@@ -1904,15 +1905,16 @@ function App() {
     startResume();
   }
 
-  // 活跃项目「上浮」是一次事件，不是渲染期排序：活跃集合 / 活跃次序一变，就把活跃项目
+  // 活跃项目「上浮」是一次事件，不是渲染期排序：出现新活动 / 活跃时间变新时，才把活跃项目
   // 按活跃度搬到最前面并写盘；用户拖拽也直接改这个数组并写盘。谁后发生谁生效 ——
-  // 拖完的顺位不会被下一次渲染拽回去，直到又有新的活跃变化把它顶上来。
-  const projectActivityOrderRef = useRef<string | null>(null);
+  // 拖完的顺位不会被下一次渲染拽回去，直到这个项目又有新活动。单纯结束或删除活跃任务
+  // 不算新活动，不能让另一个较旧的项目趁机反超。
+  const projectActivityRef = useRef<ReadonlyMap<string, number> | null>(null);
   useEffect(() => {
-    const signature = activeProjectOrder(projects, tasks).join(",");
-    if (signature === projectActivityOrderRef.current) return;
-    projectActivityOrderRef.current = signature;
-    if (!signature) return;
+    const activity = activeProjectActivity(projects, tasks);
+    const shouldFloat = hasNewProjectActivity(projectActivityRef.current, activity);
+    projectActivityRef.current = new Map(activity);
+    if (!shouldFloat) return;
     setProjects((prev) => {
       const next = moveActiveProjectsToTop(prev, tasks);
       if (next === prev) return prev;

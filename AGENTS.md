@@ -73,7 +73,7 @@ ErrorBoundary  (全局兜底)
 > **已拆出的子目录**（`src/components/<dir>/`）：`app-settings/` · `task-panel/` · `new-task/` · `file-explorer/` · `file-viewer/` · `git-diff/` · `git-view/` · `project-rail/`——这些目录里是已经从主组件拆出来的子部件，新增功能优先继续往这些子目录加，不要回灌到根目录大文件里。
 >
 > **顺序的两条铁律**（都别改回「渲染期排序」）：
-> - **项目栏**顺序只有一个来源 = `projects` 数组。活跃项目上浮是**事件**：活跃集合/次序一变，`App` 里的 effect 调 `moveActiveProjectsToTop` 把它搬到最前并落盘；用户拖拽也直接改这个数组。谁后发生谁生效，所以拖出来的顺位不会被下一帧盖回去。
+> - **项目栏**顺序只有一个来源 = `projects` 数组。活跃项目上浮是**事件**：出现新活跃项目或活跃时间变新时，`App` 里的 effect 调 `moveActiveProjectsToTop` 把它搬到最前并落盘；单纯结束/删除导致活跃集合缩小或时间回落不重排。用户拖拽也直接改这个数组。谁后发生谁生效，所以拖出来的顺位不会被下一帧盖回去。
 > - **任务列表**里活跃档（running / idle / pending）由最近活动时间决定，`order` 在那儿不生效 —— 因此那一档不给拖（`taskDrag.canDragTaskRow`）。拖了会写盘却不生效，比不给拖更糟。
 >
 > **终端尺寸不能「量一次就发」**：容器布局会在一两帧内闪出一个窄宽度再弹回（实测 156→151→156，间隔 44~86ms），每抖一次就是一次 SIGINT→SIGWINCH，Claude Code / Codex 收到就整屏重画，旧帧留在回滚区 → 同一段回复显示两三遍。所有非启动路径的 fit 必须走 `createFitStabilizer`（连量两次一致才发，见 `test/terminal-resize-stabilizer.test.ts`）；只有挂载和字体就绪那两次可以直接发，那是启动尺寸。

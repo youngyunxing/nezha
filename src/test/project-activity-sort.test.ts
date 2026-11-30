@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  activeProjectActivity,
   activeProjectOrder,
+  hasNewProjectActivity,
   moveActiveProjectsToTop,
 } from "../components/project-rail/activity";
 import type { Project, Task, TaskStatus } from "../types";
@@ -121,5 +123,70 @@ describe("活跃项目上浮", () => {
     ]);
     expect(before).toEqual(["p1", "p2"]);
     expect(after).toEqual(["p2", "p1"]);
+  });
+
+  it("最活跃项目再次活动时，即使 id 次序不变也算新活动", () => {
+    const projects = [project("p2"), project("p1")]; // 用户刚把 p2 拖到前面
+    const beforeTasks = [
+      task("t1", "p1", "running", 2000),
+      task("t2", "p2", "running", 1000),
+    ];
+    const before = activeProjectActivity(projects, beforeTasks);
+    const previous = new Map(before);
+    expect(activeProjectOrder(projects, beforeTasks)).toEqual(["p1", "p2"]);
+
+    const afterTasks = [
+      task("t1", "p1", "awaiting_review", 3000),
+      task("t2", "p2", "running", 1000),
+    ];
+    const after = activeProjectActivity(projects, afterTasks);
+    expect(after.map(([id]) => id)).toEqual(before.map(([id]) => id));
+    expect(hasNewProjectActivity(previous, after)).toBe(true);
+    expect(ids(moveActiveProjectsToTop(projects, afterTasks))).toEqual(["p1", "p2"]);
+  });
+
+  it("活跃任务结束或删除不算新活动，较旧项目不会趁机反超", () => {
+    const projects = [project("p1"), project("p2")];
+    const before = activeProjectActivity(projects, [
+      task("t1", "p1", "running", 3000),
+      task("t2", "p2", "running", 2000),
+    ]);
+    const previous = new Map(before);
+
+    const afterFinish = activeProjectActivity(projects, [
+      task("t1", "p1", "done", 4000),
+      task("t2", "p2", "running", 2000),
+    ]);
+    expect(hasNewProjectActivity(previous, afterFinish)).toBe(false);
+    expect(ids(projects)).toEqual(["p1", "p2"]);
+
+    const afterDelete = activeProjectActivity(projects, [
+      task("t1", "p1", "running", 3000, true),
+      task("t2", "p2", "running", 2000),
+    ]);
+    expect(hasNewProjectActivity(previous, afterDelete)).toBe(false);
+  });
+
+  it("同项目最新活跃任务结束后，活跃时间回落也不触发重排", () => {
+    const projects = [project("p1"), project("p2")];
+    const before = activeProjectActivity(projects, [
+      task("t1", "p1", "running", 3000),
+      task("t1-old", "p1", "idle", 1000),
+      task("t2", "p2", "running", 2000),
+    ]);
+    const after = activeProjectActivity(projects, [
+      task("t1", "p1", "done", 4000),
+      task("t1-old", "p1", "idle", 1000),
+      task("t2", "p2", "running", 2000),
+    ]);
+    expect(after).toEqual([["p2", 2000], ["p1", 1000]]);
+    expect(hasNewProjectActivity(new Map(before), after)).toBe(false);
+  });
+
+  it("仅项目数组被手动拖动、活动时间没变时不重新上浮", () => {
+    const tasks = [task("t1", "p1", "running", 2000)];
+    const before = activeProjectActivity([project("p1"), project("p2")], tasks);
+    const after = activeProjectActivity([project("p2"), project("p1")], tasks);
+    expect(hasNewProjectActivity(new Map(before), after)).toBe(false);
   });
 });
