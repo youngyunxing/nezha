@@ -131,6 +131,88 @@ xattr -rd com.apple.quarantine /Applications/nezha.app
   <img src="docs/images/eyecare.png" alt="Eye Care" width="30%" />
 </p>
 
+## 开发与构建
+
+本仓库是 macOS（Apple Silicon）优先的个人 fork，上游以 GPL-3.0 分发。Windows、Linux 和移动端支持已移除。`main` 是主线，版本分支按版本号命名，完成后合回 `main`。
+
+当前工程规范见 [`AGENTS.md`](./AGENTS.md)，任务状态见 [`docs/状态机.md`](./docs/状态机.md)，Hook 细节见 [`knowledge/references/agent-hooks-support.md`](./knowledge/references/agent-hooks-support.md)。
+
+### 分支与发版
+
+- 版本号需要同步修改四处：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
+- 发版流程：推送版本分支 → 快进合并 `main` → 创建 annotated tag → 用签名 DMG 执行 `gh release create <tag>`。
+- 发布说明沿用 `v1.1.0` / `v1.2.0` 的格式，不添加“已知限制”段落。
+
+### 签名打包
+
+必须带 `FORK-tools/tauri.signing.json` 构建。直接运行 `pnpm tauri build` 会产出 ad-hoc 签名包，cdhash 每次变化，导致完全磁盘访问、屏幕录制等 TCC 授权失效。
+
+`dist/assets` 有 1500+ 个文件，标准 `beforeBuildCommand` 可能被批量删除保护拦住。将前端产物构建到临时目录，并合并两个 Tauri 配置：
+
+```bash
+pnpm exec tsc
+pnpm exec vite build --outDir /tmp/nezha-signed-dist --emptyOutDir
+pnpm tauri build \
+  --config FORK-tools/tauri.signing.json \
+  --config '{"build":{"beforeBuildCommand":"","frontendDist":"/tmp/nezha-signed-dist"}}'
+```
+
+签名配置只保存在本地忽略文件中，不要提交到公开的 `tauri.conf.json`。Tauri 不读取 `.env` 里的 `APPLE_SIGNING_IDENTITY`，显式 `--config` 才是可靠方式。更换签名证书后需要重新授权一次。
+
+验证签名：
+
+```bash
+app=src-tauri/target/release/bundle/macos/NeZha.app
+codesign --verify --deep --strict "$app"
+codesign -dv --verbose=4 "$app" 2>&1 | grep -E 'Identifier=|Authority=|TeamIdentifier=|flags='
+codesign -d -r- "$app" 2>&1
+codesign --verify --verbose=2 src-tauri/target/release/bundle/dmg/NeZha_*.dmg
+```
+
+期望看到 `Apple Development` 证书、对应 Team ID、`flags=0x10000(runtime)`，并且 designated requirement 基于 bundle id + 证书，而不是 cdhash。
+
+替换已安装应用前先退出进程，不要直接 `rm -rf`：
+
+```bash
+osascript -e 'tell application id "com.hanshutx.nezha" to quit'
+pgrep -fl '^/Applications/NeZha.app/Contents/MacOS/nezha'   # 必须为空
+mv /Applications/NeZha.app /tmp/NeZha-prev.app
+ditto src-tauri/target/release/bundle/macos/NeZha.app /Applications/NeZha.app
+codesign --verify --deep --strict /Applications/NeZha.app
+cmp src-tauri/target/release/bundle/macos/NeZha.app/Contents/MacOS/nezha \
+    /Applications/NeZha.app/Contents/MacOS/nezha
+open -a /Applications/NeZha.app
+```
+
+启动确认正常后，用 `/usr/bin/trash /tmp/NeZha-prev.app` 清理临时副本。
+
+### 常见构建问题
+
+- **esbuild 构建脚本未批准**：`pnpm-workspace.yaml` 被有意忽略。新环境需要确认 `allowBuilds.esbuild: true`，否则 `pnpm tauri build` 会在 Rust 编译前退出。
+- **不要使用现成的 `.icns`**：项目位于 `~/Downloads` 时，tauri-bundler 复制 `.icns` 会返回 `EPERM`。`tauri.conf.json` 使用 `icons/icon.png`，保持从 PNG 打包。
+- **DMG 挂载残留**：`bundle_dmg.sh` 失败会留下挂载的临时镜像，后续构建只报无细节的错误。用 `ls /Volumes/ | grep -i dmg` 查找，再 `hdiutil detach` 卸载。
+
+### Kimi 约束
+
+Kimi 的启动、恢复、会话绑定、回放和 token 统计均已支持，但有几条硬约束：
+
+- 启动使用 `kimi --auto`，恢复使用 `kimi --session <id> --auto`，并且必须在原工作目录执行。
+- Kimi 会话 id 恒为 `session_<uuid>`（会话目录名），不是 Claude 的裸 UUID；起进程前要校验格式和目录是否存在。
+- 优先使用 Kimi hook（`SessionStart` 携带 `session_id`），不要依赖会被裁剪的 `session_index.jsonl`；`wire.jsonl` 通过会话目录反查，而不是索引。
+- 注入 `~/.kimi-code/config.toml` 后必须保证 TOML 合法；不要添加 `matcher`，Kimi 会把它当作正则。
+- 回放从 `turn.prompt` 取用户消息，从 `context.append_loop_event` 累积内容直到 `step.end`；Ctrl-C 可能没有 `step.end`，EOF 时要 flush 尾部。
+- 统计 token 时跳过 `usageScope == "session"` 的累计值；TPS 直接读 `step.end` 的 `llmFirstTokenLatencyMs` 与 `llmStreamDurationMs`。
+- 跨 agent 的 hook 事件不能覆盖父任务的 Kimi 会话，必须先按 payload 识别 agent。
+- 暂不支持 Kimi 作为 fork 来源/目标、流转目标或上下文压缩。
+
+### 未完成事项
+
+- **公共右键菜单组件（#234）**：任务列表菜单已存在，但增加第三个入口前应先抽出公共组件。
+- **主题导入（#175）**：基于现有 CSS 变量和四套内置主题，支持带校验的 JSON / CSS 主题导入。
+- **Pi 接入**：覆盖启动、权限、会话绑定、恢复、回放、token、图标和各处入口。
+- **自定义动画**：将项目栏写死的挥手 GIF 换成可配置的图片 / 精灵表动画。
+- **模块化**：将 Kimi、快捷指令、流转、屏幕历史等做成设置中可开关、按需加载的模块。
+
 ## 🙏 鸣谢
 
 Nezha 的诞生离不开以下优秀的开源项目，向它们致敬：

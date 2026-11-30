@@ -9,7 +9,7 @@
 | Claude Code | `CLAUDE.md` | 只有一行 `@AGENTS.md`，避免两套规范漂移 |
 | 任务状态与列表分组 | `docs/状态机.md` | 状态语义、触发条件和流转 |
 | Hook 链路开发 / 排查 | `knowledge/references/agent-hooks-support.md` | 事件、payload、版本门槛与映射 |
-| 本机打包、签名、发版 | `FORK.md` | 个人本地笔记（gitignored），不随仓库分发 |
+| 本机构建、签名、发版、未完成事项 | `README.md` 的「开发与构建」 | 人类入口，含构建与发布说明 |
 
 规则只写在对应文档里，不在多处复制；改架构或行为时先更新权威文档，再改代码。
 
@@ -79,7 +79,7 @@ ErrorBoundary  (全局兜底)
             └── GitHistory → GitDiffViewer     — 提交日志、提交差异查看器
 ```
 
-> **参考资料**：`knowledge/references/agent-hooks-support.md` 记录了 Claude Code / Codex 的 hook 事件、payload 字段与配置方式的对照，改 hook 链路前先读它。分支与打包约定见本地 `FORK.md`（个人笔记，未随仓库分发）。
+> **参考资料**：`knowledge/references/agent-hooks-support.md` 记录了 Claude Code / Codex 的 hook 事件、payload 字段与配置方式的对照，改 hook 链路前先读它。分支、签名打包与发版约定见 `README.md` 的「开发与构建」。
 >
 > **复用小组件**（被多处引用）：`StatusIcon` / `IconButton` / `ProjectAvatar`。
 >
@@ -386,4 +386,4 @@ interface Task {
 - **Codex**：`<project-path>/.codex/sessions/*.jsonl`
 - **Kimi**：`~/.kimi-code/sessions/wd_<name>_<hash>/session_<uuid>/agents/<agent>/wire.jsonl`
 
-会话通过项目路径、提示词文本和创建时间戳与任务进行匹配。兜底方案是从智能体退出时打印的终端输出中提取会话 ID。这是 UI 在无需直接 API 集成的情况下，将已启动进程与其会话日志关联起来的实现方式。Kimi 的会话 id / 路径校验与 wire 解析约束见 `FORK.md`。
+会话通过项目路径、提示词文本和创建时间戳与任务进行匹配。兜底方案是从智能体退出时打印的终端输出中提取会话 ID。这是 UI 在无需直接 API 集成的情况下，将已启动进程与其会话日志关联起来的实现方式。Kimi 的会话 id / 路径校验与 wire 解析约束见 `README.md` 的「开发与构建」。
