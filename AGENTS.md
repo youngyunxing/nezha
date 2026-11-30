@@ -1,8 +1,21 @@
 # Nezha — AGENTS.md
 
+## 文档入口
+
+| 读者 / 场景 | 首先读 | 说明 |
+|---|---|---|
+| 产品介绍、安装、功能 | `README.md` / `README_EN.md` | 对外文档 |
+| WorkBuddy / Codex / 通用 agent | `AGENTS.md` | 当前工程规范与架构的唯一入口；WorkBuddy 会自动注入 |
+| Claude Code | `CLAUDE.md` | 只有一行 `@AGENTS.md`，避免两套规范漂移 |
+| 任务状态与列表分组 | `docs/状态机.md` | 状态语义、触发条件和流转 |
+| Hook 链路开发 / 排查 | `knowledge/references/agent-hooks-support.md` | 事件、payload、版本门槛与映射 |
+| 本机打包、签名、发版 | `FORK.md` | 个人本地笔记（gitignored），不随仓库分发 |
+
+规则只写在对应文档里，不在多处复制；改架构或行为时先更新权威文档，再改代码。
+
 ## 项目概述
 
-Nezha 是一款面向 AI 编程智能体（Claude Code、Codex）的桌面任务管理器，提供多项目工作区、实时终端输出、会话自动发现、权限感知执行、Git 集成和用量分析等核心功能。
+Nezha 是一款面向 AI 编程智能体（Claude Code、Codex、Kimi）的桌面任务管理器，提供多项目工作区、实时终端输出、会话自动发现、权限感知执行、Git 集成和用量分析等核心功能。
 
 **技术栈：** React 19 + TypeScript + Vite（前端） · Tauri 2 + Rust（桌面壳） · xterm.js（终端） · Shiki（语法高亮）
 
@@ -91,7 +104,7 @@ ErrorBoundary  (全局兜底)
 | 模块 | 职责 |
 |--------|---------------|
 | `pty.rs` | 任务 / Shell 的 PTY 创建/读写、生命周期（`run_task` / `resume_task` / `cancel_task` / `complete_task` / `send_input` / `resize_pty` / `open_shell` / `kill_shell` / `reset_task_process` / `get_active_task_ids`） |
-| `session.rs` | Claude & Codex 的会话文件监听；终端输出兜底提取；`read_session_messages` / `export_session_markdown` |
+| `session.rs` | Claude、Codex、Kimi 的会话文件监听；终端输出兜底提取；`read_session_messages` / `export_session_markdown` |
 | `storage.rs` | 基于文件的持久化（`load_projects` / `save_projects` / `load_project_tasks` / `save_project_tasks`） |
 | `fs.rs` | 文件系统命令（`read_dir_entries` / `read_file_content` / `read_image_preview` / `write_file_content` / `create_file` / `create_directory` / `delete_path` / `list_project_files` / `search_project_files` / `open_in_system_file_manager`），gitignore 标灰走进程内 `ignore` crate 匹配 |
 | `fs_watcher.rs` | 文件树的 fs 事件监听（`watch_dir` / `unwatch_dir`）：按「项目根 + 可见展开目录」挂**非递归** watch，防抖合并后按目录 emit `fs-changed`；watcher 不可用时前端回退固定间隔轮询。**禁止改成对项目根递归 watch**——Linux inotify 会给 node_modules 数万子目录各挂一个 watch 撞 `max_user_watches` 上限 |
@@ -371,5 +384,6 @@ interface Task {
 后端监听智能体创建的新会话文件：
 - **Claude Code**：`~/.claude/projects/<encoded-path>/*.jsonl`
 - **Codex**：`<project-path>/.codex/sessions/*.jsonl`
+- **Kimi**：`~/.kimi-code/sessions/wd_<name>_<hash>/session_<uuid>/agents/<agent>/wire.jsonl`
 
-会话通过项目路径、提示词文本和创建时间戳与任务进行匹配。兜底方案是从智能体退出时打印的终端输出中提取会话 ID。这是 UI 在无需直接 API 集成的情况下，将已启动进程与其会话日志关联起来的实现方式。
+会话通过项目路径、提示词文本和创建时间戳与任务进行匹配。兜底方案是从智能体退出时打印的终端输出中提取会话 ID。这是 UI 在无需直接 API 集成的情况下，将已启动进程与其会话日志关联起来的实现方式。Kimi 的会话 id / 路径校验与 wire 解析约束见 `FORK.md`。
