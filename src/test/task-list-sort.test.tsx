@@ -102,6 +102,18 @@ describe("任务列表排序：结束态沉底", () => {
   });
 });
 
+describe("恢复会话与已完成任务的分组", () => {
+  it("旧 idle 会话仍在今天的已完成任务上方", () => {
+    const { at, text } = renderOrder([
+      task("done", "今天完成的", "done", NOW),
+      task("restored", "几天前恢复的会话", "idle", NOW - 10 * 24 * 60 * 60 * 1000),
+    ]);
+    expect(text).toContain("活跃");
+    expect(at("几天前恢复的会话")).toBeGreaterThanOrEqual(0);
+    expect(at("几天前恢复的会话")).toBeLessThan(at("今天完成的"));
+  });
+});
+
 describe("拖动排序与「展示范围」共存", () => {
   it("窗口外那些更旧的任务，切到「所有任务」后不会压到手排结果上面", () => {
     // 场景：用户在某个分组里拖过顺序（order 0）；另一个更旧的任务之前被展示范围挡住、

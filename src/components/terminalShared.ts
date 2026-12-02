@@ -725,38 +725,35 @@ export function unregisterActiveTerminal(term: Terminal): void {
   activeTerminals.delete(term);
 }
 
-function refreshSiblingTerminals(except: Terminal): void {
-  for (const sibling of activeTerminals) {
-    // sibling.element 同时识别 not-yet-opened (无 element) 与已 detach 的 disposed
-    // sibling;rows getter 在某些 dispose 中途状态会抛 TypeError,不能放在 try 外。
-    if (sibling === except || !sibling.element) continue;
-    try {
-      // 关键:调 clearTextureAtlas 而非 refresh。
-      // WebglRenderer._updateModel 有 dirty-skip,sibling 的 model.cells 跟 buffer
-      // 一致时整屏 continue 跳过,glyph 仍引用清空前的 atlas 坐标 → 乱码残留。
-      // clearTextureAtlas 内部走 _clearModel(true) 强制清空 model,绕开 dirty-skip。
-      sibling.clearTextureAtlas();
-    } catch {
-      /* sibling 在 dispose 中途的 race / DOM renderer 无 atlas */
-    }
-  }
-}
-
 /**
- * 字体或字号变更后丢掉 WebGL atlas 让新尺寸的 glyph 重新光栅化。无 WebGL
- * 时 (`clearTextureAtlas` 不存在或抛出) 静默忽略。
+ * 所有仍挂载的终端都可能共享同一张 WebGL atlas（字体 / 主题 / DPR 相同）。
+ * 必须分两阶段处理：先清完全部 atlas/model，再统一整屏重画。
+ *
+ * 不能按「清 A → 画 A → 清 B → 画 B」串行：清 B 会再次擦掉 A 刚重建的 glyph，
+ * A 的缓存坐标又失效。0.19 的 TextureAtlas.clearTexture() 也不会设置
+ * _requestClearModel，因此只 clear 不 refresh 同样会留下乱码（xterm.js #6014）。
  */
 function refreshTextureAtlas(term: Terminal): void {
-  try {
-    term.clearTextureAtlas();
-    if (term.rows > 0) {
-      term.refresh(0, term.rows - 1);
+  const terminals = new Set(activeTerminals);
+  terminals.add(term);
+  const mounted = [...terminals].filter((candidate) => candidate.element);
+
+  // Phase 1：全部清空。element 在 try 外读取是安全的；rows 可能正在 dispose，放到 try 内。
+  for (const candidate of mounted) {
+    try {
+      candidate.clearTextureAtlas();
+    } catch {
+      /* DOM renderer / WebGL context 半失效 / dispose 竞态 */
     }
-    // 只在自己 clear 成功后才广播:DOM renderer / 已 dispose 路径下自己没改变
-    // atlas 状态,sibling 没有刷新的理由,广播只会引发无意义闪烁。
-    refreshSiblingTerminals(term);
-  } catch {
-    /* DOM renderer 没有 atlas / term 已 dispose */
+  }
+
+  // Phase 2：全部基于最终 atlas 重建，不能只画触发刷新那一个。
+  for (const candidate of mounted) {
+    try {
+      if (candidate.rows > 0) candidate.refresh(0, candidate.rows - 1);
+    } catch {
+      /* dispose 竞态 */
+    }
   }
 }
 
@@ -783,10 +780,13 @@ function scheduleTextureAtlasRefresh(term: Terminal): void {
   state.frameIds.push(firstFrame);
 }
 
+// 同一窗口的图集变化可能从多个共享 atlas 的终端同时上报。整窗只排一帧，
+// 避免 N 个终端各做一次「全清 + 全画」造成 N² 次重绘和可见闪烁。
+const displayRefreshFrames = new WeakMap<Window, number>();
+
 /**
- * `display:none → 重新可见` 路径用：xterm WebGL canvas 在 layout tree 移除
- * 期间 atlas/render 缓存可能进入坏状态（切回项目时肉眼可见乱码，改尺寸后
- * 恢复正常），等一帧 layout 稳定后清一次缓存即可。
+ * `display:none → 重新可见`、atlas 自动重建、WebGL context loss 共用：
+ * 等一帧 layout 稳定后，全清一次共享 atlas，再让所有终端整屏重画。
  *
  * 不复用 scheduleTextureAtlasRefresh —— 那个 6 个延迟节点是字体异步加载
  * 兜底，切回时字体早就 ready，跑 6 次只会让用户看到 6 次闪烁。
@@ -794,13 +794,13 @@ function scheduleTextureAtlasRefresh(term: Terminal): void {
 export function refreshTerminalDisplay(term: Terminal): void {
   const ownerWindow = getTerminalOwnerWindow(term);
   const state = cancelScheduledTextureAtlasRefresh(term);
-  const generation = state.generation + 1;
-  state.generation = generation;
+  state.generation += 1;
+  if (displayRefreshFrames.has(ownerWindow)) return;
   const frameId = ownerWindow.requestAnimationFrame(() => {
-    if (state.generation !== generation || !term.element) return;
+    displayRefreshFrames.delete(ownerWindow);
     refreshTextureAtlas(term);
   });
-  state.frameIds.push(frameId);
+  displayRefreshFrames.set(ownerWindow, frameId);
 }
 
 /**
@@ -840,6 +840,15 @@ export function loadWebglAddon(term: Terminal): WebglAddonHandle {
         console.warn("[terminal] WebGL context lost; falling back to xterm DOM renderer");
         addon?.dispose();
         addon = null;
+        // dispose 会把 renderer 换回 DOM，但已经显示的 canvas 不会自动恢复；
+        // 下一帧按 buffer 整屏重画，避免黑屏 / 旧帧残留。
+        refreshTerminalDisplay(term);
+      });
+      // Claude Code 长输出会触发 atlas 自动换页 / 合并 / 重建。已画出的 cell
+      // 仍指向旧纹理坐标，必须立刻让所有共享者重画；只监听切任务 / 改字体不够。
+      // clearTextureAtlas 不触发 onChangeTextureAtlas，因此这里不会形成事件循环。
+      addon.onChangeTextureAtlas(() => {
+        if (!disposed) refreshTerminalDisplay(term);
       });
       term.loadAddon(addon);
       scheduleTextureAtlasRefresh(term);
@@ -969,9 +978,8 @@ export function createFitStabilizer(options: {
   return { request, cancel };
 }
 
-export function safeFit(
+export function proposeSafeFit(
   fitAddon: FitAddon,
-  term: Terminal,
   container?: HTMLElement,
 ): { cols: number; rows: number } | null {
   if (container) {
@@ -985,6 +993,20 @@ export function safeFit(
     // 画了首屏（用户看到的是"最上面很窄"，之后要等下一次尺寸变化才重排）。
     if (dims.cols < MIN_TRUSTED_COLS || dims.rows < MIN_TRUSTED_ROWS) return null;
     if (dims.cols < 2 || dims.rows < 2) return null;
+    return dims;
+  } catch {
+    return null;
+  }
+}
+
+export function safeFit(
+  fitAddon: FitAddon,
+  term: Terminal,
+  container?: HTMLElement,
+): { cols: number; rows: number } | null {
+  const dims = proposeSafeFit(fitAddon, container);
+  if (!dims) return null;
+  try {
     // fit 会重排 scrollback：先记视口位置，fit 完按 marker 的新位置滚回去
     const anchor = captureScrollAnchor(term);
     fitAddon.fit();
@@ -996,42 +1018,29 @@ export function safeFit(
 }
 
 /**
- * 更新终端字体大小并重新 fit，返回新的 { cols, rows } 或 null。
+ * 只更新字体设置；网格 fit 由调用方走尺寸闸门，避免设置字体时直接触发 SIGWINCH。
  */
-export function applyTerminalFontSize(
-  term: Terminal,
-  fitAddon: FitAddon,
-  fontSize: number,
-  container?: HTMLElement,
-): { cols: number; rows: number } | null {
-  if (term.options.fontSize === fontSize) return null;
+export function applyTerminalFontSize(term: Terminal, fontSize: number): void {
+  if (term.options.fontSize === fontSize) return;
   term.options.fontSize = fontSize;
-  const result = safeFit(fitAddon, term, container);
   scheduleTextureAtlasRefresh(term);
-  return result;
 }
 
 export interface FontFamilyApplyResult {
-  /** 同步 fit 的结果。新字体未加载时是 fallback 字体的尺寸，先反馈给用户。 */
-  immediate: { cols: number; rows: number } | null;
-  /** 字体 ready 后重测并 fit 的结果。CJK 等宽字体首次加载需要这一步纠正 cols/rows。 */
-  whenSettled: Promise<{ cols: number; rows: number } | null>;
+  /** 字体 ready 后通知调用方重新测量；CJK 等宽字体首次加载需要这一步纠正 cols/rows。 */
+  whenSettled: Promise<void>;
 }
 
 export function applyTerminalFontFamily(
   term: Terminal,
-  fitAddon: FitAddon,
   fontFamily: string,
-  container?: HTMLElement,
 ): FontFamilyApplyResult | null {
   if (term.options.fontFamily === fontFamily) return null;
   term.options.fontFamily = fontFamily;
   const fontSize = typeof term.options.fontSize === "number" ? term.options.fontSize : 12;
-  const immediate = safeFit(fitAddon, term, container);
   const whenSettled = waitForFontReady(fontFamily, fontSize).then(() => {
     refreshCharSizeAfterFontReady(term, fontFamily);
     scheduleTextureAtlasRefresh(term);
-    return safeFit(fitAddon, term, container);
   });
-  return { immediate, whenSettled };
+  return { whenSettled };
 }

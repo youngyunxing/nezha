@@ -40,6 +40,17 @@ describe("启动对账：进程已不在的活跃任务落成「待恢复」", (
     expect(changedProjectIds.has("p1")).toBe(true);
   });
 
+  it("归一化不改 updatedAt，保住中断前的相对先后", () => {
+    const { tasks } = normalizeInterruptedTasksOnStartup(
+      [
+        task("older", { status: "running", updatedAt: 100 }),
+        task("newer", { status: "running", updatedAt: 200 }),
+      ],
+      new Set(),
+    );
+    expect(tasks.map((t) => t.updatedAt)).toEqual([100, 200]);
+  });
+
   it("进程还在的落 interrupted + processAlive（点重连，不抢着重开一个）", () => {
     const { tasks } = normalizeInterruptedTasksOnStartup(
       [task("a", { status: "running" })],

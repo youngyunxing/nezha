@@ -85,11 +85,14 @@ ErrorBoundary  (全局兜底)
 >
 > **已拆出的子目录**（`src/components/<dir>/`）：`app-settings/` · `task-panel/` · `new-task/` · `file-explorer/` · `file-viewer/` · `git-diff/` · `git-view/` · `project-rail/`——这些目录里是已经从主组件拆出来的子部件，新增功能优先继续往这些子目录加，不要回灌到根目录大文件里。
 >
-> **顺序的两条铁律**（都别改回「渲染期排序」）：
+> **顺序铁律**（都别改回「渲染期排序」）：
 > - **项目栏**顺序只有一个来源 = `projects` 数组。活跃项目上浮是**事件**：出现新活跃项目或活跃时间变新时，`App` 里的 effect 调 `moveActiveProjectsToTop` 把它搬到最前并落盘；单纯结束/删除导致活跃集合缩小或时间回落不重排。用户拖拽也直接改这个数组。谁后发生谁生效，所以拖出来的顺位不会被下一帧盖回去。
-> - **任务列表**里活跃档（running / idle / pending）由最近活动时间决定，`order` 在那儿不生效 —— 因此那一档不给拖（`taskDrag.canDragTaskRow`）。拖了会写盘却不生效，比不给拖更糟。
+> - **任务列表**里活跃档（running / idle / pending）由最近活动时间决定，`order` 在那儿不生效 —— 因此那一档不给拖（`taskDrag.canDragTaskRow`）。拖了会写盘却不生效，比不给拖更糟。活跃任务统一进「活跃」组，**不能**按 `updatedAt` 落进「今天 / 较早」；否则恢复出来的旧会话会被整组压在今天的已完成任务下面。已完成才按日期分组沉底。
+> - **启动自动恢复不算新活动**：串行恢复时后端每起来一个就发 idle，若顺手把 `updatedAt` 盖成 now，后恢复的会依次顶到最前，列表和项目栏顺序都会反过来。恢复阶段用 `applyTaskStatusChange(..., { preserveActivityTime: true })` 只改状态、不碰活跃时间；用户真正输入 / 手动恢复 / 重开后释放。回归见 `test/task-status.test.ts`。
 >
-> **终端尺寸不能「量一次就发」**：容器布局会在一两帧内闪出一个窄宽度再弹回（实测 156→151→156，间隔 44~86ms），每抖一次就是一次 SIGINT→SIGWINCH，Claude Code / Codex 收到就整屏重画，旧帧留在回滚区 → 同一段回复显示两三遍。所有非启动路径的 fit 必须走 `createFitStabilizer`（连量两次一致才发，见 `test/terminal-resize-stabilizer.test.ts`）；只有挂载和字体就绪那两次可以直接发，那是启动尺寸。
+> **终端尺寸不能「量一次就发」**：容器布局会闪出一个窄宽度再弹回（实测切任务 156→151→156，两次 apply 只隔 76ms；过渡可持续约 200ms），每抖一次就是一次 SIGINT→SIGWINCH，Claude Code / Codex 收到就整屏重画，旧帧留在回滚区 → 同一段回复显示两三遍。所有非启动路径（含切任务、字体变化、后台挂载）的 fit 必须走 `createFitStabilizer`，确认窗口 1000ms；确认前只能用 `proposeSafeFit` 测量，不能先 `fit` 改网格。后台 `visibility:hidden` 的 RunningView 仍有 rect，禁止给它发 resize；只有前台挂载 / 字体就绪可直接发启动尺寸。回归见 `test/terminal-resize-stabilizer.test.ts`。
+>
+> **WebGL atlas 必须两阶段刷新**：`@xterm/addon-webgl 0.19` 的多终端共享字形图，先清完全部 atlas/model，再统一整屏重画；禁止逐个「清一个、画一个」，也不能只 clear sibling。`onChangeTextureAtlas` 与 context-loss 后的重画必须保留，否则 Claude Code 长输出会缺笔画 / 错位。整窗 rAF 合并，回归见 `test/terminal-webgl-atlas.test.ts`。
 
 状态从 `App.tsx` 通过 props 向下传递；异步更新通过 Tauri 通道/事件向上传递：
 - **agent 任务输出** — 通过 `tauri::ipc::Channel<String>`（前端 `new Channel<string>()`）由 `run_task` / `resume_task` 的 `onOutput` 参数传入，绕过事件总线的全局广播，直投 `useTerminalManager` 的批量写入流程

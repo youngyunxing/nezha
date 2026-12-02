@@ -34,11 +34,13 @@ export function normalizeInterruptedTasksOnStartup(
 
     if (!hasLiveChild && task.status === "interrupted" && !task.processAlive) return task;
     changedProjectIds.add(task.projectId);
+    // 不改 updatedAt：这只是启动时把上次没清理的状态归一化成 interrupted，不是新活动。
+    // 若统一盖成 now，所有待恢复任务的时间完全相同，崩溃前的先后次序就丢了；自动恢复
+    // 过程中还会被后续 idle 事件放大成「谁后恢复谁在最上面」。
     return {
       ...task,
       status: "interrupted" as TaskStatus,
       processAlive: hasLiveChild,
-      updatedAt: interruptedAt,
       attentionRequestedAt: task.attentionRequestedAt ?? interruptedAt,
     };
   });

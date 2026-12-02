@@ -123,6 +123,8 @@ describe("任务列表右键菜单与改名", () => {
     const old = makeTask({
       id: "old1",
       prompt: "很久以前的任务",
+      // 展示范围只收「已完成」的旧任务；活跃任务无论多旧都留在列表里。
+      status: "done",
       createdAt: Date.now() - 40 * 24 * 60 * 60 * 1000,
       updatedAt: Date.now() - 40 * 24 * 60 * 60 * 1000,
     });
@@ -132,6 +134,19 @@ describe("任务列表右键菜单与改名", () => {
 
     fireEvent.click(screen.getByText("显示全部"));
     expect(handlers.onTaskDisplayWindowChange).toHaveBeenCalledWith("all");
+  });
+
+  it("恢复出来的活跃会话再旧也不被展示范围藏起来", () => {
+    const old = makeTask({
+      id: "idle1",
+      prompt: "很久以前恢复的空闲会话",
+      status: "idle",
+      createdAt: Date.now() - 40 * 24 * 60 * 60 * 1000,
+      updatedAt: Date.now() - 40 * 24 * 60 * 60 * 1000,
+    });
+    renderList({ tasks: [old], taskDisplayWindow: 3 });
+    expect(screen.getByText("很久以前恢复的空闲会话")).toBeTruthy();
+    expect(screen.queryByText(/还有 1 个更早的任务/)).toBeNull();
   });
 
   it("显示范围是「所有任务」时不出现那行提示", () => {

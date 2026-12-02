@@ -36,8 +36,9 @@ const scrollJumpStyle: CSSProperties = {
   zIndex: 6,
 };
 
-/** 尺寸抖动闸门的确认间隔：布局瞬态的实测间隔是 44~86ms，取 120ms 兜住。 */
-const RESIZE_CONFIRM_MS = 120;
+/** 尺寸抖动闸门统一等 1 秒：宁可让真实缩放稍晚生效，也尽量不把布局中间态
+ *  发给 PTY。挂载与首次字体就绪仍是启动尺寸，不走这段延迟。 */
+const RESIZE_CONFIRM_MS = 1000;
 
 const scrollJumpBtnStyle: CSSProperties = {
   width: 22,
@@ -76,6 +77,7 @@ import {
   initTerminal,
   loadWebglAddon,
   safeFit,
+  proposeSafeFit,
   createFitStabilizer,
   createSmartWriter,
   attachMacWebKitTerminalGuard,
@@ -152,6 +154,7 @@ export function TerminalView({
   isActiveRef.current = isActive;
   const onReadyRef = useRef(onReady);
   const onSnapshotRef = useRef(onSnapshot);
+  const fitStabilizerRef = useRef<{ request: () => void; cancel: () => void } | null>(null);
   const lastSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const shiftEnterNewlineRef = useRef<boolean>(DEFAULT_SHIFT_ENTER_NEWLINE);
   onReadyRef.current = onReady;
@@ -218,22 +221,32 @@ export function TerminalView({
       term.write(TERMINAL_INPUT_MODE_RESET);
     }
 
-    const size = safeFit(fitAddon, term, container);
-    if (size) notifyResize(size.cols, size.rows);
+    // 只有前台终端可以占用 PTY 尺寸。后台 RunningView 是 visibility:hidden，
+    // getBoundingClientRect() 仍有宽高，不能只靠 rect 判断；否则挂载后台任务就会
+    // 把当前面板尺寸写给它的 PTY，切任务时又改回去，制造成对 SIGWINCH。
+    if (isActiveRef.current) {
+      const size = safeFit(fitAddon, term, container);
+      if (size) notifyResize(size.cols, size.rows);
+    }
 
     // 尺寸抖动闸门：布局会在一两帧内闪出一个窄宽度再弹回（实测 156→151→156，间隔
     // 44~86ms），每抖一次就是一次 SIGWINCH，下游 TUI 收到就整屏重画，旧帧留在回滚区
-    // → 同一段回复显示两三遍。这里连量两次一致才真的发给 PTY。
-    // 挂载 / 字体就绪这两次 fit 不走闸门：那是启动尺寸，晚 120ms 发会让 TUI 先按旧尺寸画一屏。
+    // → 同一段回复显示两三遍。确认前只 propose，不 fit；fit 本身会改 xterm 网格并
+    // 再触发 ResizeObserver，旧实现等于在防抖之前已经把瞬态尺寸应用出去了。
     const fitStabilizer = createFitStabilizer({
       confirmMs: RESIZE_CONFIRM_MS,
-      measure: () => safeFit(fitAddon, term, container),
-      apply: (next) => notifyResize(next.cols, next.rows),
+      measure: () => (isActiveRef.current ? proposeSafeFit(fitAddon, container) : null),
+      apply: () => {
+        if (!isActiveRef.current) return;
+        const applied = safeFit(fitAddon, term, container);
+        if (applied) notifyResize(applied.cols, applied.rows);
+      },
     });
+    fitStabilizerRef.current = fitStabilizer;
 
     // 字体 ready 后真实 cell 宽度可能变化，再 fit 一次让 cols/rows 跟上。
     whenFontsReady.then(() => {
-      if (disposed) return;
+      if (disposed || !isActiveRef.current) return;
       const s = safeFit(fitAddon, term, container);
       if (s) notifyResize(s.cols, s.rows);
     });
@@ -255,8 +268,10 @@ export function TerminalView({
     };
 
     window.requestAnimationFrame(() => {
-      const s = safeFit(fitAddon, term, container);
-      if (s) notifyResize(s.cols, s.rows);
+      if (isActiveRef.current) {
+        const s = safeFit(fitAddon, term, container);
+        if (s) notifyResize(s.cols, s.rows);
+      }
       if (initialSnapshot) {
         term.write(initialSnapshot, () => {
           if (initialData) {
@@ -346,8 +361,9 @@ export function TerminalView({
       }
     };
     const handleVisibilityChange = () => {
-      if (document.visibilityState !== "visible") return;
+      if (document.visibilityState !== "visible" || !isActiveRef.current) return;
       window.requestAnimationFrame(() => {
+        if (!isActiveRef.current) return;
         fitStabilizer.request();
         refreshTerminalDisplay(term);
         term.focus();
@@ -373,6 +389,7 @@ export function TerminalView({
       // 未触发的 fit/缩容定时器要清掉：否则卸载后还会 invoke resize_pty，
       // 给已经换过面板的任务发一个过期尺寸
       fitStabilizer.cancel();
+      fitStabilizerRef.current = null;
       // 必须最先 unregister:后续任一 dispose 调用抛错会中断 cleanup,
       // 让 term 永久滞留 activeTerminals,下次 sibling 广播命中 zombie。
       unregisterActiveTerminal(term);
@@ -425,15 +442,20 @@ export function TerminalView({
   }, []);
 
   useEffect(() => {
-    if (!isActive) return;
+    const stabilizer = fitStabilizerRef.current;
+    if (!isActive) {
+      // 切走时尚未确认的尺寸作废；不能等定时器到期后把旧面板尺寸发给 PTY。
+      stabilizer?.cancel();
+      return;
+    }
     window.requestAnimationFrame(() => {
-      if (!fitAddonRef.current || !terminalRef.current || !containerRef.current) return;
-      const s = safeFit(fitAddonRef.current, terminalRef.current, containerRef.current);
-      if (s) notifyResize(s.cols, s.rows);
+      if (!isActiveRef.current || !terminalRef.current) return;
+      // 切任务同样可能遇到 156→151→156 的布局瞬态，不能绕过闸门直接 fit。
+      stabilizer?.request();
       refreshTerminalDisplay(terminalRef.current);
       terminalRef.current.focus();
     });
-  }, [isActive, notifyResize]);
+  }, [isActive]);
 
   useEffect(() => {
     if (terminalRef.current) {
@@ -455,35 +477,25 @@ export function TerminalView({
   }, [themeVariant, isActive]);
 
   useEffect(() => {
-    if (!terminalRef.current || !fitAddonRef.current || !containerRef.current) return;
-    const size = applyTerminalFontSize(
-      terminalRef.current,
-      fitAddonRef.current,
-      terminalFontSize,
-      containerRef.current,
-    );
-    if (size) notifyResize(size.cols, size.rows);
-  }, [terminalFontSize, notifyResize]);
+    if (!terminalRef.current) return;
+    applyTerminalFontSize(terminalRef.current, terminalFontSize);
+    fitStabilizerRef.current?.request();
+  }, [terminalFontSize]);
 
   useEffect(() => {
-    if (!terminalRef.current || !fitAddonRef.current || !containerRef.current) return;
-    const result = applyTerminalFontFamily(
-      terminalRef.current,
-      fitAddonRef.current,
-      monoFontFamily,
-      containerRef.current,
-    );
+    if (!terminalRef.current) return;
+    const result = applyTerminalFontFamily(terminalRef.current, monoFontFamily);
     if (!result) return;
-    if (result.immediate) notifyResize(result.immediate.cols, result.immediate.rows);
+    fitStabilizerRef.current?.request();
     let cancelled = false;
-    result.whenSettled.then((s) => {
-      if (cancelled || !s) return;
-      notifyResize(s.cols, s.rows);
+    result.whenSettled.then(() => {
+      if (cancelled || !isActiveRef.current) return;
+      fitStabilizerRef.current?.request();
     });
     return () => {
       cancelled = true;
     };
-  }, [monoFontFamily, notifyResize]);
+  }, [monoFontFamily]);
 
   return (
     <div ref={shellRef} style={scrollShellStyle}>

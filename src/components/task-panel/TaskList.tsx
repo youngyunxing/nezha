@@ -18,7 +18,7 @@ import {
 } from "./taskDrag";
 import { useSessionSearch } from "../../hooks/useSessionSearch";
 import { taskSessionId, taskSessionPath } from "../../types";
-import { sortTasks } from "./taskSort";
+import { sortTasks, taskRank, TASK_RANK_ACTIVE } from "./taskSort";
 import { LocalSessionRow } from "./LocalSessionRow";
 import { useI18n } from "../../i18n";
 import s from "../../styles";
@@ -244,6 +244,7 @@ export function TaskList({
     const resumeTasks: Task[] = [];
     const pendingMergeTasks: Task[] = [];
     const starredTasks: Task[] = [];
+    const activeTasks: Task[] = [];
     const todayTasks: Task[] = [];
     const earlierTasks: Task[] = [];
 
@@ -261,6 +262,11 @@ export function TaskList({
         pendingMergeTasks.push(task);
       } else if (task.starred) {
         starredTasks.push(task);
+      } else if (taskRank(task) === TASK_RANK_ACTIVE) {
+        // running / idle / pending 不能按 updatedAt 落到「较早」。恢复出来的会话
+        // 常常保留着几天前的时间戳，若跟着时间分组走，就会被整组排在今天的已完成
+        // 任务下面 —— 活跃排序失效。它们统一进「活跃」，无论时间多旧都留在已完成上方。
+        activeTasks.push(task);
       } else {
         const bucketAt = task.updatedAt ?? task.createdAt;
         if (bucketAt >= todayTs) {
@@ -292,6 +298,7 @@ export function TaskList({
     appendGroup("resume", t("task.needsResume"), resumeTasks);
     appendGroup("pending_merge", t("task.pendingMerge"), pendingMergeTasks);
     appendGroup("starred", t("task.starred"), starredTasks);
+    appendGroup("active", t("task.active"), activeTasks);
     appendGroup("today", t("task.today"), todayTasks);
     appendGroup("earlier", t("task.earlier"), earlierTasks);
 

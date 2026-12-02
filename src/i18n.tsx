@@ -213,6 +213,7 @@ const translations: Record<string, string> = {
   "task.needsResume": "待恢复",
   "task.pendingMerge": "待合入",
   "task.starred": "已收藏",
+  "task.active": "活跃",
   "task.today": "今天",
   "task.earlier": "较早",
   "task.hiddenByWindow": "还有 {count} 个更早的任务",

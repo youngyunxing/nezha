@@ -77,6 +77,7 @@ import {
   runWithConcurrency,
   selectStartupAutoResumeTasks,
 } from "./taskStartup";
+import { applyTaskStatusChange } from "./taskStatus";
 import {
   DARK_THEME_MODE,
   getNextThemeMode,
@@ -296,6 +297,9 @@ function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   // 终端管理器要在回调里读最新的任务表（判断任务在不在跑、属于哪个项目）
   const tasksRef = useRef<Task[]>([]);
+  // 启动自动恢复的任务：恢复期间后端发来的 pending/idle 只是生命周期，不是用户新活动，
+  // 不能改 updatedAt，否则串行恢复时后起来的任务会把列表顺序反过来。用户真正输入后释放。
+  const startupResumedTaskIdsRef = useRef<Set<string>>(new Set());
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   // 项目小标的「已读」时间戳：点开项目就标已读，小标随之消失（见 attentionSeen.ts）
   const [attentionSeen, setAttentionSeen] = useState<AttentionSeenMap>(() => loadAttentionSeen());
@@ -764,6 +768,7 @@ function App() {
       const autoResume = selectStartupAutoResumeTasks(loadedTasks, loadedProjects, activeTaskIds);
 
       const resumedIds = new Set(autoResume.map((item) => item.task.id));
+      startupResumedTaskIdsRef.current = new Set(resumedIds);
       const nextTasks = loadedTasks.map((task) =>
         resumedIds.has(task.id)
           ? {
@@ -1264,6 +1269,7 @@ function App() {
   /** 没有会话可续的任务（例如 codex 这一版不留 rollout / 会话 id 没登记上）：
    *  用同样的提示词重新拉起一个新会话，而不是给用户一条死路。 */
   function handleRestartTask(taskId: string) {
+    startupResumedTaskIdsRef.current.delete(taskId);
     const task = tasks.find((t) => t.id === taskId);
     if (!task) return;
     const project = projects.find((p) => p.id === task.projectId);
@@ -1292,6 +1298,7 @@ function App() {
   }
 
   function handleResumeTask(taskId: string) {
+    startupResumedTaskIdsRef.current.delete(taskId);
     const task = tasks.find((t) => t.id === taskId);
     if (!task) return;
     // 纯终端没有会话可 resume：直接重开一个 shell（屏幕上先回放终端快照/输出缓冲）。
@@ -1828,19 +1835,14 @@ function App() {
       let changed = false;
       const next = prev.map((task) => {
         if (task.id !== taskId) return task;
-
-        const attentionRequestedAt =
-          status === "input_required" || status === "awaiting_review"
-            ? (extra?.attentionRequestedAt ?? Date.now())
-            : undefined;
-
-        if (task.status === status && task.attentionRequestedAt === attentionRequestedAt) {
-          return task;
-        }
-
+        const updated = applyTaskStatusChange(task, status, {
+          now: Date.now(),
+          attentionRequestedAt: extra?.attentionRequestedAt,
+          failureReason,
+          preserveActivityTime: startupResumedTaskIdsRef.current.has(taskId),
+        });
+        if (updated === task) return task;
         changed = true;
-        const updated: Task = { ...task, status, attentionRequestedAt, updatedAt: Date.now() };
-        if (status === "failed" && failureReason) updated.failureReason = failureReason;
         return updated;
       });
 
@@ -1853,6 +1855,8 @@ function App() {
   }
 
   function handleTerminalInput(taskId: string, data: string) {
+    // 用户真的开始操作这个恢复出来的会话了，之后的状态变化才算新活动。
+    startupResumedTaskIdsRef.current.delete(taskId);
     const task = tasks.find((item) => item.id === taskId);
     if (task && shouldFinishTaskOnEscape(data, task.status, task.agent)) {
       updateTaskStatus(taskId, "awaiting_review");
