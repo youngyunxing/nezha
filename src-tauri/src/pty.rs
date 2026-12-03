@@ -1,8 +1,10 @@
+use parking_lot::Mutex;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -18,6 +20,33 @@ const PTY_EMIT_MAX_BATCH_BYTES: usize = 64 * 1024;
 /// 有界 channel 容量：满时 reader 线程阻塞，反压传播至 OS 内核 PTY 缓冲区，
 /// 最终使写入进程（Claude/Codex）的 write() 系统调用阻塞，从源头限流。
 const PTY_EMIT_CHANNEL_CAPACITY: usize = 32;
+
+/// 每个任务最后一次读到 PTY 输出的时间。
+///
+/// Claude Code 的 Stop hook 只代表「模型认为这一轮结束了」，它可能先于最后一大段
+/// PTY 输出被前端读完（实测 Stop 之后 raw 还会继续写 8–10 秒）。状态机如果立刻把
+/// Stop 翻成 awaiting_review、前端又在可见时自动置 idle，就会在终端还在刷最后一段时
+/// 显示「空闲待命」。event_watcher 用它等输出真正静下来再收尾。
+static LAST_PTY_OUTPUT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn last_pty_output() -> &'static Mutex<HashMap<String, Instant>> {
+    LAST_PTY_OUTPUT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn note_pty_output(task_id: &str) {
+    last_pty_output()
+        .lock()
+        .insert(task_id.to_string(), Instant::now());
+}
+
+/// 距离最后一次 PTY 输出过去了多久；从未记录过输出时返回 None。
+pub(crate) fn pty_output_quiet_for(task_id: &str) -> Option<Duration> {
+    last_pty_output().lock().get(task_id).map(Instant::elapsed)
+}
+
+pub(crate) fn clear_pty_output_state(task_id: &str) {
+    last_pty_output().lock().remove(task_id);
+}
 
 fn task_attachments_dir(project_path: &str, task_id: &str) -> std::path::PathBuf {
     Path::new(project_path)
@@ -362,7 +391,14 @@ fn open_pty_diagnostic(task_id: &str) -> Option<fs::File> {
     fs::File::create(path).ok()
 }
 
-fn record_pty_resize(task_id: &str, current: Option<(u16, u16)>, next: (u16, u16), applied: bool) {
+fn record_pty_resize(
+    task_id: &str,
+    current: Option<(u16, u16)>,
+    next: (u16, u16),
+    applied: bool,
+    source: &str,
+    phase: &str,
+) {
     let Some(dir) = pty_diagnostic_dir() else {
         return;
     };
@@ -382,7 +418,7 @@ fn record_pty_resize(task_id: &str, current: Option<(u16, u16)>, next: (u16, u16
         .unwrap_or(0);
     let _ = writeln!(
         file,
-        "{timestamp} current={current:?} next={next:?} applied={applied}"
+        "{timestamp} phase={phase} source={source} current={current:?} next={next:?} applied={applied}"
     );
 }
 
@@ -399,7 +435,8 @@ fn spawn_pty_reader(
     session_tx: Option<std::sync::mpsc::Sender<String>>,
     on_finish: Option<Box<dyn FnOnce() + Send>>,
 ) {
-    let mut diagnostic = open_pty_diagnostic(task_id);
+    let task_id = task_id.to_string();
+    let mut diagnostic = open_pty_diagnostic(&task_id);
     let mut diagnostic_bytes = 0usize;
     tokio::task::spawn_blocking(move || {
         let mut reader = reader;
@@ -440,6 +477,7 @@ fn spawn_pty_reader(
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    note_pty_output(&task_id);
                     if let Some(file) = diagnostic.as_mut() {
                         let remaining = PTY_DIAGNOSTIC_LIMIT.saturating_sub(diagnostic_bytes);
                         let count = remaining.min(n);
@@ -1384,16 +1422,144 @@ pub async fn send_input(
     Ok(())
 }
 
+/// PTY 尺寸变更的统一闸门。
+///
+/// 前端有多条路径会发尺寸：挂载、字体就绪、首帧、ResizeObserver、spawn/resume 后的
+/// reapply。其中挂载类直发绕过了前端 1s 稳定窗口（实测 44~57ms 内 156→151→156 连续
+/// applied），每一次 applied 都是一次 SIGWINCH，Claude Code / Codex 收到就整屏重画，
+/// 旧帧留在回滚区 → 重复渲染、色块宽度不一。所以防抖必须在这里收口：窗口内的新请求
+/// 替换旧请求，只有最后一个尺寸会被应用；应用前再与 PTY 当前尺寸比对，相同则跳过，
+/// 快速来回抖动因此一次 SIGWINCH 都不发。
+const PTY_RESIZE_DEBOUNCE: Duration = Duration::from_millis(300);
+
+struct PendingPtyResize {
+    next: (u16, u16),
+    source: String,
+    generation: u64,
+    timer: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Clone, Default)]
+struct PtyResizeGate {
+    pending: Arc<Mutex<HashMap<String, PendingPtyResize>>>,
+}
+
+static PTY_RESIZE_GATE: OnceLock<PtyResizeGate> = OnceLock::new();
+
+fn pty_resize_gate() -> &'static PtyResizeGate {
+    PTY_RESIZE_GATE.get_or_init(PtyResizeGate::default)
+}
+
+impl PtyResizeGate {
+    /// 登记一次尺寸请求并重启 debounce 定时器；apply 只会拿到窗口结束时的最后尺寸。
+    fn schedule<F>(
+        &self,
+        task_id: &str,
+        next: (u16, u16),
+        source: &str,
+        debounce: Duration,
+        apply: F,
+    ) where
+        F: FnOnce(String, (u16, u16), String) + Send + 'static,
+    {
+        let mut pending = self.pending.lock();
+        let generation = pending
+            .get(task_id)
+            .map(|p| p.generation.wrapping_add(1))
+            .unwrap_or(1);
+        if let Some(old) = pending.remove(task_id) {
+            old.timer.abort();
+            record_pty_resize(task_id, None, old.next, false, &old.source, "coalesced");
+        }
+        let map = Arc::clone(&self.pending);
+        let id = task_id.to_string();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(debounce).await;
+            let entry = {
+                let mut map = map.lock();
+                match map.get(&id) {
+                    // 窗口内又有新请求：旧定时器即使没被 abort 掉也不许应用旧尺寸。
+                    Some(p) if p.generation == generation => map.remove(&id),
+                    _ => None,
+                }
+            };
+            if let Some(p) = entry {
+                apply(id, p.next, p.source);
+            }
+        });
+        pending.insert(
+            task_id.to_string(),
+            PendingPtyResize {
+                next,
+                source: source.to_string(),
+                generation,
+                timer,
+            },
+        );
+    }
+
+    fn cancel(&self, task_id: &str) {
+        if let Some(p) = self.pending.lock().remove(task_id) {
+            p.timer.abort();
+        }
+    }
+}
+
+/// 任务进程销毁时取消还没落地的尺寸，避免把过期尺寸写给新进程。
+pub(crate) fn cancel_pending_pty_resize(task_id: &str) {
+    pty_resize_gate().cancel(task_id);
+}
+
+/// debounce 窗口结束后真正写 PTY 尺寸；与当前尺寸相同则跳过，不发 SIGWINCH。
+fn apply_pty_resize_now(task_manager: &TaskManager, task_id: &str, next: (u16, u16), source: &str) {
+    let masters = task_manager.pty_masters.lock();
+    let Some(master) = masters.get(task_id) else {
+        return;
+    };
+    let current = task_manager.pty_sizes.lock().get(task_id).copied();
+    if !should_apply_pty_resize(current, next) {
+        record_pty_resize(task_id, current, next, false, source, "skip-same-size");
+        return;
+    }
+    let (cols, rows) = next;
+    match master.resize(PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }) {
+        Ok(()) => {
+            task_manager
+                .pty_sizes
+                .lock()
+                .insert(task_id.to_string(), next);
+            record_pty_resize(task_id, current, next, true, source, "applied");
+        }
+        Err(error) => {
+            record_pty_resize(
+                task_id,
+                current,
+                next,
+                false,
+                source,
+                &format!("error: {error}"),
+            );
+        }
+    }
+}
+
 fn should_apply_pty_resize(current: Option<(u16, u16)>, next: (u16, u16)) -> bool {
     current != Some(next)
 }
 
 #[tauri::command]
 pub async fn resize_pty(
+    app: AppHandle,
     task_manager: State<'_, TaskManager>,
     task_id: String,
     cols: u16,
     rows: u16,
+    source: Option<String>,
 ) -> Result<(), String> {
     // 兜底：拒绝畸形尺寸。FitAddon 在容器 display:none 时可能算出 cols=2，前端
     // 三层防御漏掉的话，会把 Claude Code / Codex 这类全屏 TUI 通过 SIGWINCH
@@ -1401,25 +1567,29 @@ pub async fn resize_pty(
     if cols < 2 || rows < 2 || cols > 10_000 || rows > 10_000 {
         return Ok(());
     }
-    let masters = task_manager.pty_masters.lock();
-    if let Some(master) = masters.get(&task_id) {
-        let next = (cols, rows);
-        let current = task_manager.pty_sizes.lock().get(&task_id).copied();
-        let applied = should_apply_pty_resize(current, next);
-        record_pty_resize(&task_id, current, next, applied);
-        if !applied {
-            return Ok(());
-        }
-        master
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| e.to_string())?;
-        task_manager.pty_sizes.lock().insert(task_id, next);
+    // PTY 已销毁/未创建：直接忽略，也不给它留 debounce 定时器。
+    if !task_manager.pty_masters.lock().contains_key(&task_id) {
+        return Ok(());
     }
+    let next = (cols, rows);
+    let source = source.unwrap_or_else(|| "unknown".to_string());
+    let current = task_manager.pty_sizes.lock().get(&task_id).copied();
+    record_pty_resize(&task_id, current, next, false, &source, "request");
+    if !should_apply_pty_resize(current, next) {
+        return Ok(());
+    }
+    // 真正的 resize 统一走闸门：前端任何路径（含挂载/字体/首帧直发）都一样要等
+    // 窗口结束，窗口内被更新尺寸替换掉的请求永远不会触发 SIGWINCH。
+    pty_resize_gate().schedule(
+        &task_id,
+        next,
+        &source,
+        PTY_RESIZE_DEBOUNCE,
+        move |id, next, source| {
+            let task_manager = app.state::<TaskManager>();
+            apply_pty_resize_now(&task_manager, &id, next, &source);
+        },
+    );
     Ok(())
 }
 
@@ -1437,6 +1607,89 @@ mod pty_resize_tests {
         assert!(should_apply_pty_resize(None, (87, 50)));
         assert!(should_apply_pty_resize(Some((87, 50)), (80, 50)));
         assert!(should_apply_pty_resize(Some((87, 50)), (87, 40)));
+    }
+}
+
+#[cfg(test)]
+mod pty_resize_gate_tests {
+    use super::{should_apply_pty_resize, PtyResizeGate};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// 实测抖动形态：44~57ms 内 156→151→156 连续请求。闸门只落地最后一次；
+    /// 最后一次若与 PTY 当前尺寸一致，should_apply_pty_resize 会把它跳过，
+    /// 于是一次 SIGWINCH 都不发。
+    #[tokio::test]
+    async fn rapid_flip_flop_requests_are_coalesced_into_the_last_size() {
+        let gate = PtyResizeGate::default();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        for (cols, source) in [
+            (151u16, "mount"),
+            (156, "mount-raf"),
+            (151, "observer"),
+            (156, "observer"),
+        ] {
+            let sink = Arc::clone(&applied);
+            gate.schedule(
+                "task",
+                (cols, 60),
+                source,
+                Duration::from_millis(40),
+                move |id, next, _source| {
+                    assert_eq!(id, "task");
+                    sink.lock().push(next);
+                },
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(applied.lock().as_slice(), &[(156, 60)]);
+        assert!(
+            !should_apply_pty_resize(Some((156, 60)), (156, 60)),
+            "合并后尺寸回到原值时必须被去重，不再触发 SIGWINCH"
+        );
+        assert!(gate.pending.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn quiet_size_change_is_applied_once_after_the_window() {
+        let gate = PtyResizeGate::default();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&applied);
+        gate.schedule(
+            "task",
+            (120, 40),
+            "observer",
+            Duration::from_millis(30),
+            move |_id, next, source| {
+                assert_eq!(source, "observer");
+                sink.lock().push(next);
+            },
+        );
+        assert!(applied.lock().is_empty(), "窗口结束前不能提前应用");
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(applied.lock().as_slice(), &[(120, 40)]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_task_never_applies_its_pending_resize() {
+        let gate = PtyResizeGate::default();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&applied);
+        gate.schedule(
+            "task",
+            (120, 40),
+            "mount",
+            Duration::from_millis(30),
+            move |_id, next, _source| {
+                sink.lock().push(next);
+            },
+        );
+        gate.cancel("task");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(applied.lock().is_empty());
+        assert!(gate.pending.lock().is_empty());
     }
 }
 

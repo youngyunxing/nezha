@@ -175,7 +175,7 @@ export function ProjectPage({
   onAddPreset: () => void;
   onEditPresets: (presetId?: string) => void;
   onInput: (taskId: string, data: string) => void;
-  onResize: (taskId: string, cols: number, rows: number) => void;
+  onResize: (taskId: string, cols: number, rows: number, source?: string) => void;
   onRegisterTerminal: (
     taskId: string,
     writeFn: ((data: string, callback?: () => void) => void) | null,
@@ -569,7 +569,7 @@ export function ProjectPage({
                   onSaveQuickInput={onSaveQuickInput}
                   onDeleteQuickInput={onDeleteQuickInput}
                   onInput={(data) => onInput(task.id, data)}
-                  onResize={(cols, rows) => onResize(task.id, cols, rows)}
+                  onResize={(cols, rows, source) => onResize(task.id, cols, rows, source)}
                   onRegisterTerminal={(fn) => onRegisterTerminal(task.id, fn)}
                   onTerminalReady={(generation) => onTerminalReady(task.id, generation)}
                   onOpenRecord={openRecord}

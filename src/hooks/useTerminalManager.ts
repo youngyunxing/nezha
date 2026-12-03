@@ -313,13 +313,14 @@ export function useTerminalManager(options?: {
    *  才重排。spawn/resume 完成后再补一次，SIGWINCH 就会让它按真实宽度重画。 */
   const reapplyTerminalSize = useCallback((taskId: string) => {
     const { cols, rows } = taskTerminalSizeRef.current[taskId] ?? lastMeasuredSizeRef.current;
-    invoke("resize_pty", { taskId, cols, rows }).catch(() => {});
+    invoke("resize_pty", { taskId, cols, rows, source: "reapply" }).catch(() => {});
   }, []);
 
-  const handleResize = useCallback((taskId: string, cols: number, rows: number) => {
+  const handleResize = useCallback((taskId: string, cols: number, rows: number, source?: string) => {
     taskTerminalSizeRef.current[taskId] = { cols, rows };
     lastMeasuredSizeRef.current = { cols, rows };
-    return invoke("resize_pty", { taskId, cols, rows }).catch(console.error);
+    // source 只用于后端诊断日志：区分挂载/字体/首帧直发与 ResizeObserver 路径。
+    return invoke("resize_pty", { taskId, cols, rows, source: source ?? "observer" }).catch(console.error);
   }, []);
 
   /** 取某任务的旧屏幕记录：只读一次，之后走内存里的那份。 */

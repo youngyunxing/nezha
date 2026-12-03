@@ -97,7 +97,7 @@ import "@xterm/xterm/css/xterm.css";
 
 interface TerminalViewProps {
   onInput: (data: string) => void;
-  onResize: (cols: number, rows: number) => void;
+  onResize: (cols: number, rows: number, source?: string) => void;
   onRegisterTerminal: (writeFn: ((data: string, callback?: () => void) => void) | null) => number;
   onReady?: (generation: number) => void;
   themeVariant: ThemeVariant;
@@ -167,11 +167,11 @@ export function TerminalView({
 
   // 仅在 cols/rows 真正变化时回调；否则会触发 resize_pty → SIGWINCH →
   // 下游 TUI（Claude Code / Codex）全屏重绘，导致每次切回都看到一次多余重画。
-  const notifyResize = useCallback((cols: number, rows: number) => {
+  const notifyResize = useCallback((cols: number, rows: number, source: string) => {
     const last = lastSizeRef.current;
     if (last && last.cols === cols && last.rows === rows) return;
     lastSizeRef.current = { cols, rows };
-    onResizeRef.current(cols, rows);
+    onResizeRef.current(cols, rows, source);
   }, []);
 
   const insertDroppedPathText = useCallback((text: string) => {
@@ -226,20 +226,22 @@ export function TerminalView({
     // 把当前面板尺寸写给它的 PTY，切任务时又改回去，制造成对 SIGWINCH。
     if (isActiveRef.current) {
       const size = safeFit(fitAddon, term, container);
-      if (size) notifyResize(size.cols, size.rows);
+      if (size) notifyResize(size.cols, size.rows, "mount");
     }
 
     // 尺寸抖动闸门：布局会在一两帧内闪出一个窄宽度再弹回（实测 156→151→156，间隔
     // 44~86ms），每抖一次就是一次 SIGWINCH，下游 TUI 收到就整屏重画，旧帧留在回滚区
     // → 同一段回复显示两三遍。确认前只 propose，不 fit；fit 本身会改 xterm 网格并
     // 再触发 ResizeObserver，旧实现等于在防抖之前已经把瞬态尺寸应用出去了。
+    // 注意：挂载/字体/首帧的直发只是为了让首屏尽快就位，真正写 PTY 前所有路径还要
+    // 统一经过后端 resize_pty 的 300ms 合并闸门，直发路径同样会被合并、去重。
     const fitStabilizer = createFitStabilizer({
       confirmMs: RESIZE_CONFIRM_MS,
       measure: () => (isActiveRef.current ? proposeSafeFit(fitAddon, container) : null),
       apply: () => {
         if (!isActiveRef.current) return;
         const applied = safeFit(fitAddon, term, container);
-        if (applied) notifyResize(applied.cols, applied.rows);
+        if (applied) notifyResize(applied.cols, applied.rows, "observer");
       },
     });
     fitStabilizerRef.current = fitStabilizer;
@@ -248,7 +250,7 @@ export function TerminalView({
     whenFontsReady.then(() => {
       if (disposed || !isActiveRef.current) return;
       const s = safeFit(fitAddon, term, container);
-      if (s) notifyResize(s.cols, s.rows);
+      if (s) notifyResize(s.cols, s.rows, "font");
     });
 
     const focusTerminal = () => {
@@ -270,7 +272,7 @@ export function TerminalView({
     window.requestAnimationFrame(() => {
       if (isActiveRef.current) {
         const s = safeFit(fitAddon, term, container);
-        if (s) notifyResize(s.cols, s.rows);
+        if (s) notifyResize(s.cols, s.rows, "mount-raf");
       }
       if (initialSnapshot) {
         term.write(initialSnapshot, () => {

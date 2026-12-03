@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::Arc;
 
-
 mod agent_assist;
 mod analytics;
 mod app_settings;
@@ -45,6 +44,12 @@ impl TaskManager {
         writers.remove(id);
         children.remove(id);
         sizes.remove(id);
+        drop(masters);
+        drop(writers);
+        drop(children);
+        drop(sizes);
+        crate::pty::clear_pty_output_state(id);
+        crate::pty::cancel_pending_pty_resize(id);
     }
 
     /// 退出前终止所有仍在运行的任务/Shell 子进程。
@@ -129,11 +134,9 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
-
 
     builder
         .setup(|app| {

@@ -26,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::OnceLock;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -39,7 +39,33 @@ use crate::TaskManager;
 /// 间隔——即便漏掉某次文件事件,最坏也在此间隔内被重新扫描到。
 const FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Deserialize)]
+/// Stop 之后要等 PTY 输出安静这么久，才把它翻成「有新回复」。
+/// Claude 的 Stop 会早于最后一段输出落完（实测 8–10 秒），提前收尾会让终端还在画时
+/// 状态已经变成「空闲待命」。1 秒足够覆盖普通输出的尾帧，又不会让正常结束显得迟钝。
+const STOP_OUTPUT_QUIET: Duration = Duration::from_millis(1000);
+/// 输出持续不停时的兜底：不能因为某个 TUI 一直重画就永远不结束这一轮。
+const STOP_MAX_WAIT: Duration = Duration::from_secs(15);
+
+/// 每个任务的活动代次。任何新的 hook 事件都会递增；延迟收尾的 Stop 发现代次变了
+/// 就作废，避免上一轮的 Stop 晚到后把刚开始的新一轮又标成「有新回复」。
+static ACTIVITY_EPOCH: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn activity_epoch() -> &'static Mutex<HashMap<String, u64>> {
+    ACTIVITY_EPOCH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bump_activity_epoch(task_id: &str) -> u64 {
+    let mut epochs = activity_epoch().lock();
+    let next = epochs.get(task_id).copied().unwrap_or(0) + 1;
+    epochs.insert(task_id.to_string(), next);
+    next
+}
+
+fn current_activity_epoch(task_id: &str) -> u64 {
+    activity_epoch().lock().get(task_id).copied().unwrap_or(0)
+}
+
+#[derive(Clone, Debug, Deserialize)]
 struct HookEvent {
     #[serde(default)]
     task_id: String,
@@ -161,17 +187,24 @@ fn dispatch(app: &AppHandle, ev: &HookEvent) {
         // 才是真正需要用户介入;idle_prompt 只是 Stop 后等待下一条 prompt 的延迟通知,
         // 不能覆盖 Stop 已经发出的 awaiting_review。
         "Notification" => {
+            bump_activity_epoch(&ev.task_id);
             if notification_requires_attention(ev) {
                 emit_active_status(app, ev, "input_required");
             }
         }
         // Codex 有独立 PermissionRequest 事件,不混入 idle 语义。
-        "PermissionRequest" => emit_active_status(app, ev, "input_required"),
+        "PermissionRequest" => {
+            bump_activity_epoch(&ev.task_id);
+            emit_active_status(app, ev, "input_required");
+        }
         // 重新回到工作状态、清除 input_required 的两条信号:
         // - UserPromptSubmit:用户提交了下一条 prompt。
         // - PostToolUse:工具执行成功后触发(ask 模式下即审批通过后)。工具审批
         //   不会触发 UserPromptSubmit,必须靠 PostToolUse 才能把 input_required 复位。
-        "UserPromptSubmit" | "PostToolUse" => emit_active_status(app, ev, "running"),
+        "UserPromptSubmit" | "PostToolUse" => {
+            bump_activity_epoch(&ev.task_id);
+            emit_active_status(app, ev, "running");
+        }
         // Claude 与 Codex 都以交互式 REPL 方式启动,一轮结束后进程不退出、停在等待用户
         // 下一条输入,PTY exit monitor 不会触发终态;此时 Stop 表示"本轮结束、等待用户
         // 验收",映射为 awaiting_review(已完成待确认)。
@@ -180,10 +213,42 @@ fn dispatch(app: &AppHandle, ev: &HookEvent) {
         // +60s),会让角标晚整整一分钟才出现。需要工具审批时的 Notification 才是即时触发的
         // (即 ask 模式很快的原因)。emit_active_status 的 child_handles 存活守卫确保进程
         // 真正退出后不会误发,真正退出仍交给 PTY exit monitor 覆写为 done/failed。
-        "Stop" => emit_active_status(app, ev, "awaiting_review"),
+        "Stop" => handle_stop_after_output_quiet(app, ev),
         // SubagentStop(子代理结束)主代理仍在工作,不主动 emit。
         _ => {}
     }
+}
+
+/// Stop 先不要立刻发：等最后一段 PTY 输出被读安静，或者等到兜底超时。
+///
+/// `Stop` 是模型层面的「这一轮写完了」，并不等于终端字节已经全部送达。实测 Stop
+/// 之后 raw 还会继续增长 8–10 秒；此时若已经发出 awaiting_review，可见任务会被
+/// 前端自动置 idle，用户就会看到终端还在回复、状态却是「空闲待命」。
+fn handle_stop_after_output_quiet(app: &AppHandle, ev: &HookEvent) {
+    let epoch = bump_activity_epoch(&ev.task_id);
+    let app = app.clone();
+    let ev = ev.clone();
+    thread::spawn(move || {
+        let started_at = Instant::now();
+        while !stop_may_be_emitted(
+            crate::pty::pty_output_quiet_for(&ev.task_id),
+            started_at.elapsed(),
+        ) {
+            if current_activity_epoch(&ev.task_id) != epoch {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        // 等待期间用户又发了下一条 / 工具又开始跑：这一条 Stop 已经过期。
+        if current_activity_epoch(&ev.task_id) != epoch {
+            return;
+        }
+        emit_active_status(&app, &ev, "awaiting_review");
+    });
+}
+
+fn stop_may_be_emitted(quiet_for: Option<Duration>, waited: Duration) -> bool {
+    waited >= STOP_MAX_WAIT || quiet_for.is_none_or(|quiet| quiet >= STOP_OUTPUT_QUIET)
 }
 
 fn notification_requires_attention(ev: &HookEvent) -> bool {
@@ -319,6 +384,8 @@ fn emit_active_status(app: &AppHandle, ev: &HookEvent, status: &str) {
 /// 任务终态后清理对应目录(由 finalize_task_exit 调用)。
 pub fn cleanup_task_events(task_id: &str) {
     last_status().lock().remove(task_id);
+    activity_epoch().lock().remove(task_id);
+    crate::pty::clear_pty_output_state(task_id);
     if let Ok(dir) = crate::hooks::events_dir_for(task_id) {
         let _ = fs::remove_dir_all(dir);
     }
@@ -357,5 +424,36 @@ mod tests {
     fn legacy_notification_without_type_keeps_old_attention_behavior() {
         let ev = hook_event("Notification");
         assert!(notification_requires_attention(&ev));
+    }
+
+    #[test]
+    fn stop_waits_for_the_final_output_to_drain() {
+        // Stop 之后输出还在继续：不能立刻标成「有新回复 / 空闲待命」。
+        assert!(!stop_may_be_emitted(
+            Some(Duration::ZERO),
+            Duration::from_secs(2)
+        ));
+        assert!(!stop_may_be_emitted(
+            Some(Duration::from_millis(500)),
+            Duration::from_secs(2)
+        ));
+        // 安静满 1 秒才允许收尾。
+        assert!(stop_may_be_emitted(
+            Some(Duration::from_millis(1000)),
+            Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn stop_is_not_held_forever_by_a_continuously_drawing_tui() {
+        assert!(stop_may_be_emitted(
+            Some(Duration::ZERO),
+            STOP_MAX_WAIT + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn stop_with_no_observed_output_can_finish_immediately() {
+        assert!(stop_may_be_emitted(None, Duration::ZERO));
     }
 }

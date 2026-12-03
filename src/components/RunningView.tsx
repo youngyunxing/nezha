@@ -136,7 +136,7 @@ export function RunningView({
   onSaveQuickInput: (item: QuickInputItem) => void;
   onDeleteQuickInput: (id: string) => void;
   onInput: (data: string) => void;
-  onResize: (cols: number, rows: number) => void;
+  onResize: (cols: number, rows: number, source?: string) => void;
   onRegisterTerminal: (writeFn: ((data: string, callback?: () => void) => void) | null) => number;
   onTerminalReady: (generation: number) => void;
   onSnapshot?: (snapshot: string) => void;
