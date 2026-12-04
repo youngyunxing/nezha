@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -69,9 +68,6 @@ async fn read_pipe_to_end<R: AsyncRead + Unpin>(
 ///
 /// - claude：`-p` + 只读（plan 模式 + 关掉工具）+ 不落会话文件；
 /// - codex：`exec` + read-only 沙箱 + `--ephemeral`（同样不落会话）；
-/// - kimi：只有 `-p` + `--output-format text` —— 它**没有**对应的只读开关（`-p` 与 `--plan`
-///   互斥，实测会报 "Cannot combine --prompt with --plan"），实测 `-p` 模式不会自己跑工具，
-///   只按提示词作答；每次落下的一次性小会话在调用结束后按 session id 清理。
 fn assist_agent_args(agent: &str, prompt: &str) -> Vec<String> {
     if agent == "codex" {
         vec![
@@ -83,8 +79,6 @@ fn assist_agent_args(agent: &str, prompt: &str) -> Vec<String> {
             "approval_policy=\"never\"".into(),
             prompt.into(),
         ]
-    } else if agent == "kimi" {
-        vec!["-p".into(), prompt.into(), "--output-format".into(), "text".into()]
     } else {
         vec![
             "-p".into(),
@@ -97,73 +91,6 @@ fn assist_agent_args(agent: &str, prompt: &str) -> Vec<String> {
             "".into(),
             "--no-session-persistence".into(),
         ]
-    }
-}
-
-/// kimi 的 `-p` 会在正文外面多打几行：开头 `kimi version 2.1.1` 横幅、结尾
-/// `To resume this session: kimi -r session_…`。两个命令都有「拿不到标签就整段原样当答案」
-/// 的兜底，会把这几行一起当成标题/摘要，所以先摘掉。
-fn strip_assist_noise(agent: &str, raw: &str) -> String {
-    if agent != "kimi" {
-        return raw.to_string();
-    }
-    raw.lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.starts_with("kimi version ") && !trimmed.starts_with("To resume this session:")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
-}
-
-fn extract_kimi_session_id(raw: &str) -> Option<&str> {
-    raw.lines().find_map(|line| {
-        let id = line
-            .trim()
-            .strip_prefix("To resume this session: kimi -r ")?
-            .split_whitespace()
-            .next()?;
-        let valid = id.strip_prefix("session_").is_some_and(|suffix| !suffix.is_empty())
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
-        valid.then_some(id)
-    })
-}
-
-fn cleanup_kimi_assist_session(raw: &str) {
-    let Some(session_id) = extract_kimi_session_id(raw) else {
-        return;
-    };
-    let Some(sessions_root) = crate::session::kimi_home().map(|home| home.join("sessions")) else {
-        return;
-    };
-    let Ok(sessions_root) = sessions_root.canonicalize() else {
-        return;
-    };
-    let Ok(workdirs) = fs::read_dir(&sessions_root) else {
-        return;
-    };
-
-    for workdir in workdirs.flatten() {
-        let candidate = workdir.path().join(session_id);
-        let Ok(canonical) = candidate.canonicalize() else {
-            continue;
-        };
-        if !canonical.is_dir() || !canonical.starts_with(&sessions_root) {
-            continue;
-        }
-        let recent = canonical
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age <= Duration::from_secs(600));
-        if recent {
-            let _ = fs::remove_dir_all(canonical);
-        }
     }
 }
 
@@ -232,11 +159,6 @@ async fn run_assist_agent_with_timeout(
     let stderr_data = stderr_task
         .await
         .map_err(|e| format!("Agent stderr task failed: {}", e))??;
-
-    if agent == "kimi" {
-        let raw = String::from_utf8_lossy(&stdout_data).into_owned();
-        let _ = tokio::task::spawn_blocking(move || cleanup_kimi_assist_session(&raw)).await;
-    }
 
     Ok(Output {
         status,
@@ -388,7 +310,7 @@ pub async fn generate_task_name(
     session_path: Option<String>,
     original_prompt: String,
 ) -> Result<String, String> {
-    if !matches!(agent.as_str(), "claude" | "codex" | "kimi") {
+    if !matches!(agent.as_str(), "claude" | "codex") {
         return Err(format!("Unsupported agent: {}", agent));
     }
     let is_codex = agent == "codex";
@@ -433,7 +355,7 @@ pub async fn generate_task_name(
         return Err(format!("Agent failed: {}{}", stderr, stdout));
     }
 
-    let raw = strip_assist_noise(&agent, &String::from_utf8_lossy(&output.stdout));
+    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
     // Codex 只接受最后一个 `codex` 输出段里的 <TITLE>，避免命中 prompt 回显里的示例；
     // 未命中再回退到 banner 过滤。
     let answer = if is_codex {
@@ -455,11 +377,6 @@ mod tests {
 
     #[test]
     fn assist_args_per_agent() {
-        let kimi = assist_agent_args("kimi", "写个摘要");
-        assert_eq!(kimi, vec!["-p", "写个摘要", "--output-format", "text"]);
-        // kimi 没有 claude 那套只读开关，绝不能把 claude 的参数漏给它（CLI 会报未知选项）
-        assert!(!kimi.iter().any(|arg| arg == "--permission-mode" || arg == "--tools"));
-
         let claude = assist_agent_args("claude", "写个摘要");
         assert!(claude.contains(&"--permission-mode".to_string()));
         assert!(claude.contains(&"--no-session-persistence".to_string()));
@@ -467,32 +384,6 @@ mod tests {
         let codex = assist_agent_args("codex", "写个摘要");
         assert_eq!(codex[0], "exec");
         assert!(codex.contains(&"read-only".to_string()));
-    }
-
-    #[test]
-    fn strips_kimi_cli_noise() {
-        let raw = "kimi version 2.1.1\n<SUMMARY>\n1) 目标：修登录\n</SUMMARY>\nTo resume this session: kimi -r session_abc";
-        let cleaned = strip_assist_noise("kimi", raw);
-        assert!(!cleaned.contains("kimi version"));
-        assert!(!cleaned.contains("To resume this session"));
-        assert!(cleaned.contains("<SUMMARY>"));
-        // 别的 agent 的输出原样返回
-        assert_eq!(strip_assist_noise("claude", raw), raw);
-    }
-
-    #[test]
-    fn extracts_only_safe_kimi_session_ids() {
-        assert_eq!(
-            extract_kimi_session_id(
-                "kimi version 2.1.1\nTo resume this session: kimi -r session_abc-123"
-            ),
-            Some("session_abc-123")
-        );
-        assert_eq!(
-            extract_kimi_session_id("To resume this session: kimi -r ../../other"),
-            None
-        );
-        assert_eq!(extract_kimi_session_id("ordinary output"), None);
     }
 
     #[test]
@@ -624,7 +515,7 @@ pub async fn compress_session_context(
     agent: String,
     session_path: Option<String>,
 ) -> Result<String, String> {
-    if !matches!(agent.as_str(), "claude" | "codex" | "kimi") {
+    if !matches!(agent.as_str(), "claude" | "codex") {
         return Err(format!("Unsupported agent: {}", agent));
     }
 
@@ -662,7 +553,7 @@ pub async fn compress_session_context(
         ));
     }
 
-    let raw = strip_assist_noise(&agent, &String::from_utf8_lossy(&output.stdout));
+    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
     extract_summary_answer(&raw)
         .or_else(|| {
             let trimmed = raw.trim();

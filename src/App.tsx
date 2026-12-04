@@ -1788,7 +1788,7 @@ function App() {
       }
       if (nameGenRequestedRef.current.has(task.id)) continue;
       if (task.agent === "shell") continue;
-      if (!/^(?:claude|codex|kimi)-\d+$/.test(task.name ?? "")) continue; // 用户填过名字
+      if (!/^(?:claude|codex)-\d+$/.test(task.name ?? "")) continue; // 用户填过名字
       if (!NAMABLE.has(task.status)) continue;
       nameGenRequestedRef.current.add(task.id);
       void handleGenerateTaskName(task.id, { auto: true }).catch(() => {});
@@ -1881,10 +1881,6 @@ function App() {
             return task;
           changed = true;
           return { ...task, claudeSessionId: sessionId, claudeSessionPath: sessionPath };
-        } else if (agent === "kimi") {
-          if (task.kimiSessionId === sessionId && task.kimiSessionPath === sessionPath) return task;
-          changed = true;
-          return { ...task, kimiSessionId: sessionId, kimiSessionPath: sessionPath };
         } else {
           if (task.codexSessionId === sessionId && task.codexSessionPath === sessionPath)
             return task;

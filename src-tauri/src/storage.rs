@@ -39,14 +39,14 @@ pub struct ProjectAvatar {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// 自定义图片（data URL）。**字段必须与前端 ProjectAvatarStyle 同步** —— 少写一个
-    /// 就是「存得下读不回」（kimiSessionId 那样翻车过一次）。
+    /// 就是「存得下读不回」（会话字段那样翻车过一次）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
 }
 
 /// 任务落盘用的 DTO。**字段必须与前端 `src/types.ts` 的 `Task` 一一对应** ——
 /// 前端把整个任务对象发过来，serde 默认丢弃认不出的字段，这里少写一个字段就等于
-/// 「存得下、读不回」，而且不报错（kimiSessionId 就这么丢过一次）。
+/// 「存得下、读不回」，而且不报错（会话字段就这么丢过一次）。
 /// 对齐检查见本文件 tests::dto_fields_match_frontend_task（会直接比对 `src/types.ts`）。
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Task {
@@ -74,10 +74,6 @@ pub struct Task {
     pub codex_session_id: Option<String>,
     #[serde(rename = "codexSessionPath", skip_serializing_if = "Option::is_none")]
     pub codex_session_path: Option<String>,
-    #[serde(rename = "kimiSessionId", skip_serializing_if = "Option::is_none")]
-    pub kimi_session_id: Option<String>,
-    #[serde(rename = "kimiSessionPath", skip_serializing_if = "Option::is_none")]
-    pub kimi_session_path: Option<String>,
     /// 纯终端任务要跑的命令（快捷按钮带来）。不落盘的话，重启后「重新开始」会退化成
     /// 一个空 shell。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -375,8 +371,8 @@ mod tests {
     }
 
     /// 前端把整个任务对象发给 save_project_tasks，serde 对认不出的字段**静默丢弃** ——
-    /// DTO 少写一个字段就是「存得下、读不回」，而且一声不响。kimiSessionId / kimiSessionPath
-    /// 就这么整对丢过：表现是重启后 kimi 任务没有会话 id，回放和恢复都用不了。
+    /// DTO 少写一个字段就是「存得下、读不回」，而且一声不响。会话 id / 会话路径就这么
+    /// 整对丢过：表现是重启后任务没有会话 id，回放和恢复都用不了。
     #[test]
     fn dto_fields_match_frontend_task() {
         // 前端类型在仓库根的 src/，本文件在 src-tauri/src/
@@ -404,8 +400,6 @@ mod tests {
             "claudeSessionPath",
             "codexSessionId",
             "codexSessionPath",
-            "kimiSessionId",
-            "kimiSessionPath",
         ] {
             assert!(fields.contains(&field.to_string()), "落盘 DTO 少了 {}", field);
         }
@@ -417,11 +411,10 @@ mod tests {
     fn task_round_trip_keeps_every_session_field() {
         let raw = r#"{
             "id": "1", "projectId": "p", "prompt": "",
-            "agent": "kimi", "permissionMode": "full_access", "status": "idle",
+            "agent": "claude", "permissionMode": "full_access", "status": "idle",
             "createdAt": 1, "updatedAt": 2, "attentionRequestedAt": 3,
             "claudeSessionId": "c", "claudeSessionPath": "/c.jsonl",
             "codexSessionId": "x", "codexSessionPath": "/x.jsonl",
-            "kimiSessionId": "session_k", "kimiSessionPath": "/k/agents/main/wire.jsonl",
             "command": "pnpm test", "forkedFromSessionId": "src-session",
             "worktreePath": "/wt", "worktreeBranch": "b", "worktreeRepo": "/repo",
             "baseBranch": "dev", "worktreeDiscarded": true,

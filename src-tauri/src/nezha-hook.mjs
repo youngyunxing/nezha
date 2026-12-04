@@ -23,13 +23,11 @@ const pick = (payload, ...keys) => {
 };
 
 // 子 agent 会继承父任务的 NEZHA_* 环境变量，所以先按 payload 认人，不能只信 NEZHA_AGENT。
-// 例如 Kimi 调用 Claude 时，Claude 的裸 UUID 绝不能覆盖 Kimi 的 session_<uuid> 绑定。
+// 例如 Codex 调用 Claude 时，Claude 的 SessionStart 绝不能覆盖 Codex 的会话绑定。
 const agentFromPayload = (payload) => {
   const env = process.env.NEZHA_AGENT || "";
   if (payload.event_name || payload.conversation_id || payload.rollout_path) return "codex";
-  const sid = typeof payload.session_id === "string" ? payload.session_id : "";
-  if (sid.startsWith("session_")) return "kimi";
-  if (env === "kimi" && sid) return "claude";
+  if (payload.hook_event_name || payload.transcript_path) return "claude";
   if (env && env !== "shell") return env;
   return "claude";
 };

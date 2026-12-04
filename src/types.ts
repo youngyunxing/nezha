@@ -56,7 +56,7 @@ export interface GitRoot {
 }
 
 /** "shell" = 纯终端会话（不起 agent，直接开登录 shell）。 */
-export type AgentType = "claude" | "codex" | "kimi" | "shell";
+export type AgentType = "claude" | "codex" | "shell";
 export type ThemeMode = "system" | "dark" | "light" | "eyecare" | "midnight";
 export type ThemeVariant = "dark" | "light" | "eyecare" | "midnight";
 export type PermissionMode = "ask" | "auto_edit" | "full_access";
@@ -194,10 +194,6 @@ export interface Task {
   failureReason?: string;
   codexSessionId?: string;
   codexSessionPath?: string;
-  /** Kimi：没有预置 id 的入口，spawn 后按索引延迟绑定（见后端 spawn_kimi_session_watcher）*/
-  kimiSessionId?: string;
-  /** Kimi 的 wire.jsonl（会话目录里那份对话事件流）*/
-  kimiSessionPath?: string;
   claudeSessionId?: string;
   claudeSessionPath?: string;
   /** 重启归一化时的判定：进程还活着=true（点重连即可），进程没了=false（需要恢复）。
@@ -248,30 +244,27 @@ export interface LocalClaudeSession {
  *  这个格式也是自动起名的判据（见 App 里 /^(?:claude|codex)-\d+$/），所以快捷按钮
  *  建出来的任务也能在跑完第一轮后自动拿到标题。 */
 export function defaultTaskName(agent: AgentType, id: string): string {
-  const prefix = agent === "claude" ? "claude" : agent === "codex" ? "codex" : agent === "kimi" ? "kimi" : "terminal";
+  const prefix = agent === "claude" ? "claude" : agent === "codex" ? "codex" : "terminal";
   return `${prefix}-${id}`;
 }
 
 /** agent 的显示名。流转 / 复制会话时要写进提示词，说清楚这段上下文是谁给的。 */
 export function agentLabel(agent: AgentType): string {
   if (agent === "codex") return "Codex";
-  if (agent === "kimi") return "Kimi";
   if (agent === "shell") return "终端";
   return "Claude Code";
 }
 
-/** 能分叉会话的 agent：claude（--fork-session）与 codex（exec resume）。
- *  kimi 也有 `kimi fork <id>`，但要先 fork 拿新 id 再 resume 两步走，还没接。 */
+/** 能分叉会话的 agent：claude（--fork-session）与 codex（exec resume）。 */
 export function canForkAgent(agent: AgentType): boolean {
   return agent === "claude" || agent === "codex";
 }
 
-/** 任务的会话 id（按 agent 取对应字段；Claude / Codex / Kimi 各存一套）。 */
+/** 任务的会话 id（按 agent 取对应字段；Claude / Codex 各存一套）。 */
 export function taskSessionId(task: Task): string | undefined {
   if (task.agent === "codex") return task.codexSessionId;
-  if (task.agent === "kimi") return task.kimiSessionId;
   if (task.agent === "shell") {
-    return task.claudeSessionId ?? task.kimiSessionId ?? task.codexSessionId;
+    return task.claudeSessionId ?? task.codexSessionId;
   }
   return task.claudeSessionId;
 }
@@ -279,10 +272,9 @@ export function taskSessionId(task: Task): string | undefined {
 /** 任务的会话文件路径（同上）。 */
 export function taskSessionPath(task: Task): string | undefined {
   if (task.agent === "codex") return task.codexSessionPath;
-  if (task.agent === "kimi") return task.kimiSessionPath;
   // 纯终端任务：它自己没有 agent，里面手敲的可能是任一家 —— 哪个字段有值就用哪个
   if (task.agent === "shell") {
-    return task.claudeSessionPath ?? task.kimiSessionPath ?? task.codexSessionPath;
+    return task.claudeSessionPath ?? task.codexSessionPath;
   }
   return task.claudeSessionPath;
 }

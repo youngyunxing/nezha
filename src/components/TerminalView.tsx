@@ -216,7 +216,7 @@ export function TerminalView({
     // 兜底复位鼠标上报模式：上一个占用这块终端的 TUI 可能没关掉就退出了
     // 只对「shell 拥有」的终端复位鼠标上报：模式是某个 TUI 开的、它没了以后没人消费上报，
     // 鼠标一动就被 shell 的行编辑器画成 `35;42;13M` 之类垃圾（Orca: 02272febf1）。
-    // 活着的 agent（claude/codex/kimi）自己要用鼠标，不能动它的模式。
+    // 活着的 agent（claude/codex）自己要用鼠标，不能动它的模式。
     if (shellOwned) {
       term.write(TERMINAL_INPUT_MODE_RESET);
     }

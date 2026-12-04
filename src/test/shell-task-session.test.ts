@@ -14,11 +14,10 @@ const base = {
 const shell = (extra: Partial<Task>): Task => ({ ...base, agent: "shell", ...extra }) as Task;
 
 describe("纯终端任务的会话字段（里面手敲的可能是任一家）", () => {
-  test("哪个字段有值就用哪个 —— claude / kimi / codex 都认", () => {
-    expect(taskSessionPath(shell({ kimiSessionPath: "/k.jsonl" }))).toBe("/k.jsonl");
-    expect(taskSessionId(shell({ kimiSessionId: "session_k" }))).toBe("session_k");
+  test("哪个字段有值就用哪个 —— claude / codex 都认", () => {
     expect(taskSessionPath(shell({ codexSessionPath: "/c.jsonl" }))).toBe("/c.jsonl");
-    expect(taskSessionPath(shell({ claudeSessionPath: "/a.jsonl", kimiSessionPath: "/k.jsonl" }))).toBe(
+    expect(taskSessionId(shell({ codexSessionId: "codex-1" }))).toBe("codex-1");
+    expect(taskSessionPath(shell({ claudeSessionPath: "/a.jsonl", codexSessionPath: "/c.jsonl" }))).toBe(
       "/a.jsonl",
     );
     expect(taskSessionPath(shell({}))).toBeUndefined();
@@ -26,8 +25,8 @@ describe("纯终端任务的会话字段（里面手敲的可能是任一家）"
   });
 
   test("非终端任务仍按自己的 agent 取（不受影响）", () => {
-    expect(taskSessionPath({ ...base, agent: "kimi", kimiSessionPath: "/k.jsonl" } as Task)).toBe(
-      "/k.jsonl",
+    expect(taskSessionPath({ ...base, agent: "codex", codexSessionPath: "/c.jsonl" } as Task)).toBe(
+      "/c.jsonl",
     );
     expect(
       taskSessionPath({ ...base, agent: "claude", claudeSessionPath: "/a.jsonl" } as Task),

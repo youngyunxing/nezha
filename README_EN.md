@@ -6,7 +6,7 @@
 
 ## About this fork
 
-This repository is a fork of [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha), also distributed under GPL-3.0. It adds Kimi session support and keeps the upstream terminal resize path, synchronizing xterm and the PTY without custom redraw logic.
+This repository is a fork of [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha), also distributed under GPL-3.0. It keeps the upstream terminal resize path, synchronizing xterm and the PTY without custom redraw logic.
 
 For local build, code signing, release steps, and known constraints, see the “开发与构建” section in [README.md](./README.md#开发与构建).
 

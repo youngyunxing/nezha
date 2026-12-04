@@ -29,8 +29,6 @@ const translations: Record<string, string> = {
   "appSettings.hooks.claudeMissing": "Claude Code hook 未安装",
   "appSettings.hooks.codexInstalled": "Codex hook 已安装",
   "appSettings.hooks.codexMissing": "Codex hook 未安装",
-  "appSettings.hooks.kimiInstalled": "Kimi hook 已安装",
-  "appSettings.hooks.kimiMissing": "Kimi hook 未安装",
   "appSettings.hooks.effective": "已生效 — {agent} {detected} ≥ {min}",
   "appSettings.hooks.versionLow": "已回退轮询 — {agent} {detected} < {min}",
   "appSettings.hooks.error": "安装错误:{message}",
@@ -53,7 +51,7 @@ const translations: Record<string, string> = {
   "appSettings.terminalScrollbackHint":
     "每个任务终端最多保留的回滚行数,超出后旧行被丢弃。范围:500–5000,步长 500。仅对新打开的终端生效。",
   "appSettings.terminalScrollbackAgentEffective":
-    "agent 任务（Claude / Codex / Kimi）实际按 {value} 行生效 —— 低于这条下限会截断长会话的历史。",
+    "agent 任务（Claude / Codex）实际按 {value} 行生效 —— 低于这条下限会截断长会话的历史。",
   "appSettings.terminalScrollbackWarning":
     "3000 行以上,内存与选区/复制耗时明显增加,多任务并发可能卡顿。",
   "appSettings.copyOnSelect": "框选自动复制",
@@ -291,12 +289,12 @@ const translations: Record<string, string> = {
   "preset.editEmpty": "还没有快捷命令，点上面的加号加一个。",
   "preset.manageShort": "自定义",
   "preset.dialogTitle": "自定义快捷按钮",
-  "preset.dialogHint": "点一下按钮就直接按这套参数建任务。想加 Kimi、Ollama、OpenCode 这类第三方 CLI：类型选「终端」，命令填它们的启动命令。",
+  "preset.dialogHint": "点一下按钮就直接按这套参数建任务。想加 Ollama、OpenCode 这类第三方 CLI：类型选「终端」，命令填它们的启动命令。",
   "preset.name": "按钮名称",
   "preset.namePlaceholder": "Claude Code",
   "preset.agent": "类型",
   "preset.command": "要执行的命令",
-  "preset.commandPlaceholder": "比如 kimi、opencode、pnpm test",
+  "preset.commandPlaceholder": "比如 opencode、pnpm test",
   "preset.commandHint": "留空 = 普通交互式终端。走终端方式创建的第三方 CLI 只有终端，没有 Nezha 的会话集成（状态、恢复、新回复都不跟踪）；要这些得做成 Claude/Codex 那样的类型。",
   "preset.worktreeHint": "基于项目当前分支开独立副本",
   "preset.saved": "已保存快捷按钮「{name}」",

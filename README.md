@@ -12,7 +12,6 @@
 
 | 改动 | 说明 |
 | --- | --- |
-| Kimi 支持 | 启动、会话绑定、恢复、会话回放 + Tokens |
 | 终端缩放 | 保持原版的 xterm + PTY 同步缩放，移除会触发额外重画的定制逻辑 |
 | 终端跳转 | `Cmd + ↑↓` 与右上角按钮跳到顶 / 底 |
 | 会话流转 | 回放、导出 Markdown、Fork、流转给另一个 agent |
@@ -192,26 +191,13 @@ open -a /Applications/NeZha.app
 - **不要使用现成的 `.icns`**：项目位于 `~/Downloads` 时，tauri-bundler 复制 `.icns` 会返回 `EPERM`。`tauri.conf.json` 使用 `icons/icon.png`，保持从 PNG 打包。
 - **DMG 挂载残留**：`bundle_dmg.sh` 失败会留下挂载的临时镜像，后续构建只报无细节的错误。用 `ls /Volumes/ | grep -i dmg` 查找，再 `hdiutil detach` 卸载。
 
-### Kimi 约束
-
-Kimi 的启动、恢复、会话绑定、回放和 token 统计均已支持，但有几条硬约束：
-
-- 启动使用 `kimi --auto`，恢复使用 `kimi --session <id> --auto`，并且必须在原工作目录执行。
-- Kimi 会话 id 恒为 `session_<uuid>`（会话目录名），不是 Claude 的裸 UUID；起进程前要校验格式和目录是否存在。
-- 优先使用 Kimi hook（`SessionStart` 携带 `session_id`），不要依赖会被裁剪的 `session_index.jsonl`；`wire.jsonl` 通过会话目录反查，而不是索引。
-- 注入 `~/.kimi-code/config.toml` 后必须保证 TOML 合法；不要添加 `matcher`，Kimi 会把它当作正则。
-- 回放从 `turn.prompt` 取用户消息，从 `context.append_loop_event` 累积内容直到 `step.end`；Ctrl-C 可能没有 `step.end`，EOF 时要 flush 尾部。
-- 统计 token 时跳过 `usageScope == "session"` 的累计值；TPS 直接读 `step.end` 的 `llmFirstTokenLatencyMs` 与 `llmStreamDurationMs`。
-- 跨 agent 的 hook 事件不能覆盖父任务的 Kimi 会话，必须先按 payload 识别 agent。
-- 暂不支持 Kimi 作为 fork 来源/目标、流转目标或上下文压缩。
-
 ### 未完成事项
 
 - **公共右键菜单组件（#234）**：任务列表菜单已存在，但增加第三个入口前应先抽出公共组件。
 - **主题导入（#175）**：基于现有 CSS 变量和四套内置主题，支持带校验的 JSON / CSS 主题导入。
 - **Pi 接入**：覆盖启动、权限、会话绑定、恢复、回放、token、图标和各处入口。
 - **自定义动画**：将项目栏写死的挥手 GIF 换成可配置的图片 / 精灵表动画。
-- **模块化**：将 Kimi、快捷指令、流转、屏幕历史等做成设置中可开关、按需加载的模块。
+- **模块化**：将快捷指令、流转、屏幕历史等做成设置中可开关、按需加载的模块。
 
 ## 🙏 鸣谢
 

@@ -15,7 +15,7 @@
 
 ## 项目概述
 
-Nezha 是一款面向 AI 编程智能体（Claude Code、Codex、Kimi）的桌面任务管理器，提供多项目工作区、实时终端输出、会话自动发现、权限感知执行、Git 集成和用量分析等核心功能。
+Nezha 是一款面向 AI 编程智能体（Claude Code、Codex）的桌面任务管理器，提供多项目工作区、实时终端输出、会话自动发现、权限感知执行、Git 集成和用量分析等核心功能。
 
 **技术栈：** React 19 + TypeScript + Vite（前端） · Tauri 2 + Rust（桌面壳） · xterm.js（终端） · Shiki（语法高亮）
 
@@ -109,7 +109,7 @@ ErrorBoundary  (全局兜底)
 | 模块 | 职责 |
 |--------|---------------|
 | `pty.rs` | 任务 / Shell 的 PTY 创建/读写、生命周期（`run_task` / `resume_task` / `cancel_task` / `complete_task` / `send_input` / `resize_pty` / `open_shell` / `kill_shell` / `reset_task_process` / `get_active_task_ids`） |
-| `session.rs` | Claude、Codex、Kimi 的会话文件监听；终端输出兜底提取；`read_session_messages` / `export_session_markdown` |
+| `session.rs` | Claude、Codex 的会话文件监听；终端输出兜底提取；`read_session_messages` / `export_session_markdown` |
 | `storage.rs` | 基于文件的持久化（`load_projects` / `save_projects` / `load_project_tasks` / `save_project_tasks`） |
 | `fs.rs` | 文件系统命令（`read_dir_entries` / `read_file_content` / `read_image_preview` / `write_file_content` / `create_file` / `create_directory` / `delete_path` / `list_project_files` / `search_project_files` / `open_in_system_file_manager`），gitignore 标灰走进程内 `ignore` crate 匹配 |
 | `fs_watcher.rs` | 文件树的 fs 事件监听（`watch_dir` / `unwatch_dir`）：按「项目根 + 可见展开目录」挂**非递归** watch，防抖合并后按目录 emit `fs-changed`；watcher 不可用时前端回退固定间隔轮询。**禁止改成对项目根递归 watch**——Linux inotify 会给 node_modules 数万子目录各挂一个 watch 撞 `max_user_watches` 上限 |
@@ -151,7 +151,7 @@ interface Task {
   projectId: string;
   name?: string;
   prompt: string;
-  agent: "claude" | "codex" | "kimi";
+  agent: "claude" | "codex";
   permissionMode: "ask" | "auto_edit" | "full_access";
   status: TaskStatus;
   createdAt: number;
@@ -164,8 +164,6 @@ interface Task {
   claudeSessionPath?: string;
   codexSessionId?: string;
   codexSessionPath?: string;
-  kimiSessionId?: string;
-  kimiSessionPath?: string;
   // Worktree 集成（一任务一分支一 worktree）
   worktreePath?: string;
   worktreeBranch?: string;
@@ -389,6 +387,5 @@ interface Task {
 后端监听智能体创建的新会话文件：
 - **Claude Code**：`~/.claude/projects/<encoded-path>/*.jsonl`
 - **Codex**：`<project-path>/.codex/sessions/*.jsonl`
-- **Kimi**：`~/.kimi-code/sessions/wd_<name>_<hash>/session_<uuid>/agents/<agent>/wire.jsonl`
 
-会话通过项目路径、提示词文本和创建时间戳与任务进行匹配。兜底方案是从智能体退出时打印的终端输出中提取会话 ID。这是 UI 在无需直接 API 集成的情况下，将已启动进程与其会话日志关联起来的实现方式。Kimi 的会话 id / 路径校验与 wire 解析约束见 `README.md` 的「开发与构建」。
+会话通过项目路径、提示词文本和创建时间戳与任务进行匹配。兜底方案是从智能体退出时打印的终端输出中提取会话 ID。这是 UI 在无需直接 API 集成的情况下，将已启动进程与其会话日志关联起来的实现方式。

@@ -10,7 +10,7 @@ import { scrollJumpForKey } from "../shortcuts";
 
 /** 关掉鼠标上报（普通 / button-event / any-event）+ 焦点上报 + 各种编码。
  *
- *  为什么要复位：鼠标上报是**应用程序**（Claude / Codex / kimi 这类 TUI）开的，它退出时若
+ *  为什么要复位：鼠标上报是**应用程序**（Claude / Codex 这类 TUI）开的，它退出时若
  *  没关掉，终端就还开着上报模式 —— xterm 会持续把鼠标移动编码后送进 PTY，而当前程序
  *  （shell 之类）把它当输入就地画在屏幕上，鼠标一动就刷一屏 `^[[<35;39;13M`（实测 PTY 探针：
  *  序列出现在 IN 侧、OUT 侧一条都没有 —— 所以它不是输出，画屏是行编辑器干的）。

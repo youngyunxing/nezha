@@ -99,7 +99,7 @@ export const CLAUDE_SLASH_COMMANDS: readonly SlashCommand[] = [
 
 const EMPTY: readonly SlashCommand[] = [];
 
-/** 某个 agent 用哪张表。codex / kimi / 纯终端还没有对照表 —— 空表 = 不显示提示。 */
+/** 某个 agent 用哪张表。codex / 纯终端还没有对照表 —— 空表 = 不显示提示。 */
 export function slashCommandsFor(agent: AgentType): readonly SlashCommand[] {
   return agent === "claude" ? CLAUDE_SLASH_COMMANDS : EMPTY;
 }

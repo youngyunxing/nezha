@@ -17,10 +17,10 @@ describe("快捷创建按钮的存取", () => {
 
   it("存过就读存的（含第三方 CLI：终端类型 + 启动命令）", () => {
     saveTaskPresets([
-      { id: "kimi", name: "Kimi", agent: "shell", command: "kimi", useWorktree: true },
+      { id: "opencode", name: "OpenCode", agent: "shell", command: "opencode", useWorktree: true },
     ]);
     expect(loadTaskPresets()).toEqual([
-      { id: "kimi", name: "Kimi", agent: "shell", command: "kimi", useWorktree: true },
+      { id: "opencode", name: "OpenCode", agent: "shell", command: "opencode", useWorktree: true },
     ]);
   });
 
