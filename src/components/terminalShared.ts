@@ -10,7 +10,7 @@ import { scrollJumpForKey } from "../shortcuts";
 
 /** 关掉鼠标上报（普通 / button-event / any-event）+ 焦点上报 + 各种编码。
  *
- *  为什么要复位：鼠标上报是**应用程序**（Claude / Codex 这类 TUI）开的，它退出时若
+ *  为什么要复位：鼠标上报是**应用程序**（Claude 这类 TUI）开的，它退出时若
  *  没关掉，终端就还开着上报模式 —— xterm 会持续把鼠标移动编码后送进 PTY，而当前程序
  *  （shell 之类）把它当输入就地画在屏幕上，鼠标一动就刷一屏 `^[[<35;39;13M`（实测 PTY 探针：
  *  序列出现在 IN 侧、OUT 侧一条都没有 —— 所以它不是输出，画屏是行编辑器干的）。
@@ -590,7 +590,7 @@ export function initTerminal(
     allowProposedApi: true,
     linkHandler: terminalLinkHandler,
     overviewRuler: { width: XTERM_SCROLLBAR_WIDTH },
-    // 当运行中的 TUI（Claude Code / Codex）开启鼠标上报时，xterm 默认把拖动当作
+    // 当运行中的 TUI（Claude Code）开启鼠标上报时，xterm 默认把拖动当作
     // 鼠标事件转发给程序并取消本地选区,导致 macOS 用户"运行时无法框选"。开启此项后
     // 按住 ⌥ Option 拖动可强制本地选区（iTerm2 / Terminal.app 的标准约定）。
     macOptionClickForcesSelection: true,
@@ -884,7 +884,7 @@ export function loadWebglAddon(term: Terminal): WebglAddonHandle {
  *
  * 为什么必须拦：FitAddon 在 0 尺寸容器上不返回 NaN，而是退化到 `Math.max(
  * MINIMUM_COLS, Math.floor(0 / cell))` = MINIMUM_COLS (2)；若放过 → 调用方
- * notifyResize → resize_pty → SIGWINCH → Claude Code / Codex 这类 TUI 按
+ * notifyResize → resize_pty → SIGWINCH → Claude Code 这类 TUI 按
  * cols=2 重排，buffer 永久打散成一字一行。VS Code 的同等防线在 _resize()
  * 里是 `if (isNaN(cols) || isNaN(rows)) return`，但 xterm.js 这条 NaN 路径
  * 不存在，必须在 rect 层先拦。
@@ -910,7 +910,7 @@ export interface ScrollAnchor {
 export function captureScrollAnchor(term: Terminal): ScrollAnchor {
   const buf = term.buffer.active;
   const atBottom = buf.viewportY >= buf.baseY;
-  // 备用屏（Claude Code / Codex 这类全屏 TUI）没有滚动历史，也不需要恢复
+  // 备用屏（Claude Code 这类全屏 TUI）没有滚动历史，也不需要恢复
   if (atBottom || buf.type !== "normal" || typeof term.registerMarker !== "function") {
     return { atBottom, marker: null };
   }
@@ -938,7 +938,7 @@ export function restoreScrollAnchor(term: Terminal, anchor: ScrollAnchor): void 
 
 /** 终端尺寸抖动闸门：容器布局会在一两帧内闪出一个窄一点的宽度，随即弹回
  *  （实测 156 列 → 151 列 → 156 列，间隔 44~86ms）。每抖一次都是一次 SIGWINCH，
- *  下游 TUI（Claude Code / Codex）收到就整屏重画一遍 —— 旧帧留在回滚区，
+ *  下游 TUI（Claude Code）收到就整屏重画一遍 —— 旧帧留在回滚区，
  *  用户看到同一段回复出现两三遍。所以「量一次就发」不行：要连量两次一致才发。
  *
  *  真实拖动窗口不受影响：每次 request 都会重排定时器，等手停下来再确认一次。 */

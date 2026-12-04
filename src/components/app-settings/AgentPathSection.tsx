@@ -64,17 +64,15 @@ const actionButtonStyle: React.CSSProperties = {
 
 export function AgentPathSection({ agentKey }: { agentKey: AgentKey }) {
   const { t } = useI18n();
-  const pathField: keyof AppSettings = agentKey === "claude" ? "claude_path" : "codex_path";
-  const versionField: keyof AgentVersions =
-    agentKey === "claude" ? "claude_version" : "codex_version";
-  const pathLabel = t(agentKey === "claude" ? "appSettings.claudePath" : "appSettings.codexPath");
-  const pathHint = t(agentKey === "claude" ? "appSettings.claudePathHint" : "appSettings.codexPathHint");
+  const pathField: keyof AppSettings = "claude_path";
+  const versionField: keyof AgentVersions = "claude_version";
+  const pathLabel = t("appSettings.claudePath");
+  const pathHint = t("appSettings.claudePathHint");
 
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [originalSettings, setOriginalSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [versions, setVersions] = useState<AgentVersions>({
     claude_version: "",
-    codex_version: "",
   });
   const [loading, setLoading] = useState(true);
   const [detecting, setDetecting] = useState(false);
@@ -181,7 +179,6 @@ export function AgentPathSection({ agentKey }: { agentKey: AgentKey }) {
     try {
       const next = await invoke<AppSettings>("save_agent_paths", {
         claudePath: settings.claude_path,
-        codexPath: settings.codex_path,
       });
       setSettings(next);
       setOriginalSettings(next);

@@ -7,7 +7,7 @@ import type { AgentType } from "../../types";
 import { makePresetId, type TaskPreset } from "../../taskPresets";
 import { SelectField } from "./NewTaskDialog";
 import claudeLogo from "../../assets/claude.svg";
-import chatgptLogo from "../../assets/chatgpt.svg";
+
 
 interface Draft {
   /** null = 新按钮 */
@@ -56,7 +56,6 @@ function PresetFields({
       label: "Claude Code",
       icon: <img src={claudeLogo} style={{ width: 13, height: 13 }} />,
     },
-    { value: "codex", label: "Codex", icon: <img src={chatgptLogo} style={{ width: 13, height: 13 }} /> },
     { value: "shell", label: t("terminal.title"), icon: <Terminal size={13} strokeWidth={2.2} /> },
   ];
 

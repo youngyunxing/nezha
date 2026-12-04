@@ -529,8 +529,8 @@ function App() {
     saveQuickAutoEnter(quickAutoEnter);
   }, [quickAutoEnter]);
 
-  /** 把当前会话的上下文交给另一个 agent：跨 agent 没法恢复对方的会话记录，所以是把
-   *  上下文原样写进新任务的提示词。新任务用占位名，跑完第一轮会自动起标题。 */
+  /** 把当前会话的上下文交给新的 Claude Code 会话：新任务通过提示词接手上下文，
+   *  不直接恢复源会话记录。新任务用占位名，跑完第一轮会自动起标题。 */
   async function handleHandoff(taskId: string, options: HandoffOptions): Promise<boolean> {
     const task = tasks.find((t) => t.id === taskId);
     if (!task) return false;
@@ -1266,7 +1266,7 @@ function App() {
     });
   }
 
-  /** 没有会话可续的任务（例如 codex 这一版不留 rollout / 会话 id 没登记上）：
+  /** 没有会话可续的任务（例如会话 id 没登记上）：
    *  用同样的提示词重新拉起一个新会话，而不是给用户一条死路。 */
   function handleRestartTask(taskId: string) {
     startupResumedTaskIdsRef.current.delete(taskId);
@@ -1469,8 +1469,7 @@ function App() {
       return;
     }
 
-    const sourceSessionId =
-      sourceTask.agent === "codex" ? sourceTask.codexSessionId : sourceTask.claudeSessionId;
+    const sourceSessionId = sourceTask.claudeSessionId;
     if (!sourceSessionId) {
       showToast(t("running.forkUnavailable"), "warning");
       return;
@@ -1513,7 +1512,7 @@ function App() {
   async function handleReconnectTask(taskId: string) {
     const task = tasks.find((t) => t.id === taskId);
     if (!task) return;
-    const sessionId = task.agent === "codex" ? task.codexSessionId : task.claudeSessionId;
+    const sessionId = task.claudeSessionId;
     if (!sessionId) {
       showToast(t("running.resumeUnavailable"), "warning");
       return;
@@ -1788,7 +1787,7 @@ function App() {
       }
       if (nameGenRequestedRef.current.has(task.id)) continue;
       if (task.agent === "shell") continue;
-      if (!/^(?:claude|codex)-\d+$/.test(task.name ?? "")) continue; // 用户填过名字
+      if (!/^claude-\d+$/.test(task.name ?? "")) continue; // 用户填过名字
       if (!NAMABLE.has(task.status)) continue;
       nameGenRequestedRef.current.add(task.id);
       void handleGenerateTaskName(task.id, { auto: true }).catch(() => {});
@@ -1868,25 +1867,16 @@ function App() {
     taskId: string,
     sessionId: string,
     sessionPath: string,
-    sessionAgent?: string,
+    _sessionAgent?: string,
   ) {
     setTasks((prev) => {
       let changed = false;
       const next = prev.map((task) => {
         if (task.id !== taskId) return task;
-        // 事件的 agent 优先：纯终端任务里手敲的那家才是会话真正的主人
-        const agent = sessionAgent || task.agent;
-        if (agent === "claude") {
-          if (task.claudeSessionId === sessionId && task.claudeSessionPath === sessionPath)
-            return task;
-          changed = true;
-          return { ...task, claudeSessionId: sessionId, claudeSessionPath: sessionPath };
-        } else {
-          if (task.codexSessionId === sessionId && task.codexSessionPath === sessionPath)
-            return task;
-          changed = true;
-          return { ...task, codexSessionId: sessionId, codexSessionPath: sessionPath };
-        }
+        if (task.claudeSessionId === sessionId && task.claudeSessionPath === sessionPath)
+          return task;
+        changed = true;
+        return { ...task, claudeSessionId: sessionId, claudeSessionPath: sessionPath };
       });
 
       if (changed) {

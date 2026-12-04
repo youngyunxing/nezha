@@ -1,4 +1,3 @@
-use std::fs;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
@@ -45,48 +44,6 @@ pub(crate) fn default_shell_command() -> ShellCommand {
     }
 }
 
-/// ChatGPT 桌面版把 codex 装在自己的 bundle 里，具体相对路径随版本变过
-/// （见过 `Contents/Resources/codex-cli/bin/codex`，也有 `.../CodexCLI.app/Contents/MacOS/codex`），
-/// 所以先试已知路径，再在 `Contents/Resources/*/bin/codex` 浅扫一层。
-fn chatgpt_bundled_codex() -> Option<String> {
-    const KNOWN: &[&str] = &[
-        "codex-cli/bin/codex",
-        "codex-cli/CodexCLI.app/Contents/MacOS/codex",
-    ];
-    let mut apps = vec![std::path::PathBuf::from("/Applications/ChatGPT.app")];
-    if let Some(home) = crate::platform::home_dir() {
-        apps.push(home.join("Applications").join("ChatGPT.app"));
-    }
-
-    for app in apps {
-        let resources = app.join("Contents").join("Resources");
-        for rel in KNOWN {
-            let candidate = resources.join(rel);
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().to_string());
-            }
-        }
-        let Ok(entries) = fs::read_dir(&resources) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let candidate = entry.path().join("bin").join("codex");
-            if candidate.is_file() {
-                return Some(candidate.to_string_lossy().to_string());
-            }
-        }
-    }
-    None
-}
-
-fn bundled_binary_path(binary: &str) -> Option<String> {
-    // 随 App 装的（ChatGPT 自带 codex）
-    if binary == "codex" {
-        return chatgpt_bundled_codex();
-    }
-    None
-}
-
 pub(crate) fn detect_path(binary: &str) -> String {
     let output = Command::new("which")
         .arg(binary)
@@ -95,15 +52,10 @@ pub(crate) fn detect_path(binary: &str) -> String {
 
     if let Ok(out) = output {
         if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !path.is_empty() {
-                return path;
-            }
+            return String::from_utf8_lossy(&out.stdout).trim().to_string();
         }
     }
-
-    // PATH 上没有：看看是不是随 App 装的
-    bundled_binary_path(binary).unwrap_or_default()
+    String::new()
 }
 
 fn resolve_login_shell_env() -> Vec<(String, String)> {
@@ -225,14 +177,20 @@ mod tests {
             ("CLAUDE_CODE_CHILD_SESSION".to_string(), "1".to_string()),
             ("CLAUDECODE".to_string(), "1".to_string()),
             ("CLAUDE_PID".to_string(), "55174".to_string()),
-            ("ANTHROPIC_BASE_URL".to_string(), "http://127.0.0.1:15721".to_string()),
+            (
+                "ANTHROPIC_BASE_URL".to_string(),
+                "http://127.0.0.1:15721".to_string(),
+            ),
             ("PATH".to_string(), "/usr/bin:/bin".to_string()),
         ];
 
         assert_eq!(
             drop_session_scoped_agent_env(env),
             vec![
-                ("ANTHROPIC_BASE_URL".to_string(), "http://127.0.0.1:15721".to_string()),
+                (
+                    "ANTHROPIC_BASE_URL".to_string(),
+                    "http://127.0.0.1:15721".to_string()
+                ),
                 ("PATH".to_string(), "/usr/bin:/bin".to_string()),
             ]
         );

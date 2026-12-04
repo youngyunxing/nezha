@@ -6,27 +6,19 @@ import {
 } from "../../shortcuts";
 import { DEFAULT_TERMINAL_SCROLLBACK } from "../../types";
 
-export type NavKey =
-  | "general"
-  | "theme"
-  | "fonts"
-  | "shortcuts"
-  | "hooks"
-  | "claude"
-  | "codex";
+export type NavKey = "general" | "theme" | "fonts" | "shortcuts" | "hooks" | "claude";
 
 export interface HookInstallStatus {
   node_path: string;
   script_path: string;
   claude_installed: boolean;
-  codex_installed: boolean;
   error?: string;
 }
 
 export type HookReadinessReason = "ok" | "no_node" | "not_installed" | "version_too_low";
 
 export interface HookAgentReadiness {
-  agent: "claude" | "codex";
+  agent: "claude";
   usable: boolean;
   reason: HookReadinessReason;
   detectedVersion: string;
@@ -35,7 +27,6 @@ export interface HookAgentReadiness {
 
 export interface AppSettings {
   claude_path: string;
-  codex_path: string;
   send_shortcut: SendShortcut;
   terminal_shift_enter_newline: boolean;
   claude_force_default_tui: boolean;
@@ -50,7 +41,6 @@ export interface AppSettings {
  */
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   claude_path: "",
-  codex_path: "",
   send_shortcut: DEFAULT_SEND_SHORTCUT,
   terminal_shift_enter_newline: DEFAULT_SHIFT_ENTER_NEWLINE,
   claude_force_default_tui: true,
@@ -60,10 +50,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
 
 export interface AgentVersions {
   claude_version: string;
-  codex_version: string;
 }
 
-export type AgentKey = "claude" | "codex";
+export type AgentKey = "claude";
 
 export type NavSection = "application" | "agents";
 

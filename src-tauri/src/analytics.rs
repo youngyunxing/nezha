@@ -13,9 +13,9 @@ pub(crate) struct SessionMetrics {
     pub(crate) session_file_bytes: u64,
     /// 任务累计 token 消耗（包含缓存命中 / reasoning），用于 UI"总消耗"。
     pub(crate) total_tokens: u64,
-    /// 当前上下文占用（最后一轮 prompt 大小）。Codex 直读，Claude 由最后一条 assistant 推导。
+    /// 当前上下文占用（最后一轮 prompt 大小），由最后一条 assistant 推导。
     pub(crate) context_tokens: u64,
-    /// 模型上下文窗口大小。仅 Codex 自带；Claude session 不暴露此值，留 0 让前端隐藏。
+    /// 模型上下文窗口大小。Claude session 不暴露此值，留 0 让前端隐藏。
     pub(crate) context_window: u64,
     /// 当前速度（输出 token/秒）= 最近一条 assistant 消息的输出 token ÷ 它的生成窗口。
     /// 只算输出 —— 输入里绝大多数是缓存命中，算进去就不是「生成速度」了。
@@ -106,22 +106,6 @@ fn duration_from(first: Option<f64>, last: Option<f64>) -> f64 {
     }
 }
 
-/// 探测格式：与 `session.rs::is_codex_format` 保持一致——前 10 行内出现
-/// `type=session_meta` 或 `type=event_msg` 即视为 Codex。
-/// Why: Codex 各版本 `payload.originator` 取值漂移（codex_cli_rs / codex-tui / ...），
-/// 仅靠 originator 前缀判定会让部分可正常回放的 Codex session 被错走 Claude 解析，
-/// token/tool_calls 全部归零；判定标准必须与会话查看器保持一致。
-fn is_codex_session(content: &str) -> bool {
-    for line in content.lines().take(10) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        match v.get("type").and_then(|t| t.as_str()) {
-            Some("session_meta") | Some("event_msg") => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
 fn parse_claude_metrics(content: &str) -> SessionMetrics {
     /// 一条 assistant message 的累计用量。同一条 message 会被写成多行 JSONL，且每行都带
     /// 同一份 usage —— 必须按 message.id 去重，否则 token 总量与 TPS 会成倍虚高
@@ -202,8 +186,14 @@ fn parse_claude_metrics(content: &str) -> SessionMetrics {
         });
         entry.first = entry.first.min(ts);
         entry.last = entry.last.max(ts);
-        entry.input = usage.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-        entry.output = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        entry.input = usage
+            .get("input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        entry.output = usage
+            .get("output_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         entry.cache_creation = usage
             .get("cache_creation_input_tokens")
             .and_then(|v| v.as_u64())
@@ -234,25 +224,28 @@ fn parse_claude_metrics(content: &str) -> SessionMetrics {
             last_context = usage.input + usage.cache_creation + usage.cache_read;
         }
         // 生成起点：这条消息第一行之前最近的那条 user 记录
-        let Some(anchor) = prompts
-            .iter()
-            .rev()
-            .find(|p| **p < usage.first)
-            .copied()
-        else {
+        let Some(anchor) = prompts.iter().rev().find(|p| **p < usage.first).copied() else {
             continue; // 会话开头那几条没有前置记录，给不出窗口
         };
         let window = usage.last - anchor;
         if usage.output == 0 || window < TPS_MIN_WINDOW_SECS {
             continue;
         }
-        let sample = TpsSample { end: usage.last, tokens: usage.output, window };
+        let sample = TpsSample {
+            end: usage.last,
+            tokens: usage.output,
+            window,
+        };
         if sample.rate() > TPS_MAX_PLAUSIBLE {
             continue;
         }
         samples.push(sample);
     }
-    samples.sort_by(|a, b| a.end.partial_cmp(&b.end).unwrap_or(std::cmp::Ordering::Equal));
+    samples.sort_by(|a, b| {
+        a.end
+            .partial_cmp(&b.end)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     let end = last_ts.unwrap_or(0.0);
     SessionMetrics {
@@ -268,83 +261,12 @@ fn parse_claude_metrics(content: &str) -> SessionMetrics {
     }
 }
 
-fn parse_codex_metrics(content: &str) -> SessionMetrics {
-    let mut tool_calls: u64 = 0;
-    let mut last_token_info: Option<Value> = None;
-    let mut first_ts: Option<f64> = None;
-    let mut last_ts: Option<f64> = None;
-
-    for line in content.lines() {
-        let Ok(val) = serde_json::from_str::<Value>(line) else { continue };
-        track_timestamp(&val, &mut first_ts, &mut last_ts);
-
-        let t = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let payload = val.get("payload");
-        let pt = payload
-            .and_then(|p| p.get("type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
-        match (t, pt) {
-            ("event_msg", "token_count") => {
-                if let Some(info) = payload.and_then(|p| p.get("info")) {
-                    if !info.is_null() {
-                        last_token_info = Some(info.clone());
-                    }
-                }
-            }
-            ("response_item", "function_call") | ("response_item", "custom_tool_call") => {
-                tool_calls += 1;
-            }
-            _ => {}
-        }
-    }
-
-    let (total_tokens, context_tokens, context_window) =
-        if let Some(info) = last_token_info.as_ref() {
-            let total = info.get("total_token_usage");
-            let last = info.get("last_token_usage");
-            let tot = total
-                .and_then(|t| t.get("total_tokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let ctx = last
-                .and_then(|l| l.get("total_tokens"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let win = info
-                .get("model_context_window")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            (tot, ctx, win)
-        } else {
-            (0, 0, 0)
-        };
-
-    SessionMetrics {
-        tool_calls,
-        duration_secs: duration_from(first_ts, last_ts),
-        session_file_bytes: 0,
-        total_tokens,
-        context_tokens,
-        context_window,
-        // Codex 的事件流里没有逐条 output token，先不给 TPS（前端两值都为 0 时不显示）
-        tps_current: 0.0,
-        tps_5h: 0.0,
-        last_activity_ts: last_ts.unwrap_or(0.0),
-    }
-}
-
 pub(crate) fn parse_session_metrics_from_path(path: &std::path::Path) -> SessionMetrics {
     let Ok(content) = std::fs::read_to_string(path) else {
         return SessionMetrics::default();
     };
     let session_file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let mut metrics = if is_codex_session(&content) {
-        parse_codex_metrics(&content)
-    } else {
-        parse_claude_metrics(&content)
-    };
+    let mut metrics = parse_claude_metrics(&content);
     metrics.session_file_bytes = session_file_bytes;
     metrics
 }
@@ -407,7 +329,9 @@ mod tests {
     }
 
     fn user(ts: &str) -> String {
-        format!(r#"{{"type":"user","timestamp":"{ts}","message":{{"role":"user","content":"hi"}}}}"#)
+        format!(
+            r#"{{"type":"user","timestamp":"{ts}","message":{{"role":"user","content":"hi"}}}}"#
+        )
     }
 
     #[test]

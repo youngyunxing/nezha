@@ -8,7 +8,6 @@ import { SelectField } from "../new-task/NewTaskDialog";
 import { loadHandoffCount, saveHandoffCount } from "../../quickInputs";
 import type React from "react";
 import claudeLogo from "../../assets/claude.svg";
-import chatgptLogo from "../../assets/chatgpt.svg";
 
 export type HandoffContextMode = "compress" | "recent" | "all";
 
@@ -30,16 +29,11 @@ export const handoffTargets: Array<{ value: string; label: string; icon?: React.
     label: "Claude Code",
     icon: <img src={claudeLogo} style={{ width: 13, height: 13 }} />,
   },
-  {
-    value: "codex",
-    label: "Codex",
-    icon: <img src={chatgptLogo} style={{ width: 13, height: 13 }} />,
-  },
 ];
 
 /**
- * 流转：把当前会话的上下文交给另一个 agent 接着做（比如 Claude Code → Codex）。
- * 跨 agent 没法「恢复」对方的会话记录，所以是把上下文原样写进新任务的提示词里。
+ * 流转：把当前会话的上下文交给另一个会话接着做。
+ * 跨会话没法「恢复」对方的会话记录，所以是把上下文原样写进新任务的提示词里。
  */
 export function FlowHandoff({
   open,
@@ -50,7 +44,7 @@ export function FlowHandoff({
 }: {
   open: boolean;
   sourceLabel: string;
-  /** 默认交给另一个 agent（Claude 转 Codex、Codex 转 Claude） */
+  /** 默认交接目标（当前仅支持 Claude Code） */
   defaultTarget: AgentType;
   onOpenChange: (open: boolean) => void;
   /** 返回 true 表示交接完成（弹窗关闭），false 表示失败（保持打开） */
@@ -64,7 +58,7 @@ export function FlowHandoff({
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
 
-  // 打开时把默认目标重置为「另一个 agent」
+  // 打开时重置默认交接目标
   const [loadedOpen, setLoadedOpen] = useState(false);
   if (open !== loadedOpen) {
     setLoadedOpen(open);

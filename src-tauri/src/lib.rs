@@ -17,7 +17,7 @@ mod pty;
 mod session;
 mod storage;
 
-use session::{ClaudeSessionInfo, CodexSessionInfo};
+use session::ClaudeSessionInfo;
 
 pub struct TaskManager {
     pub(crate) pty_masters: Mutex<HashMap<String, Box<dyn portable_pty::MasterPty + Send>>>,
@@ -26,7 +26,6 @@ pub struct TaskManager {
     pub(crate) child_handles:
         Mutex<HashMap<String, Arc<std::sync::Mutex<Box<dyn portable_pty::Child + Send + Sync>>>>>,
     pub(crate) cancelled_tasks: Mutex<HashSet<String>>,
-    pub(crate) codex_sessions: Mutex<HashMap<String, CodexSessionInfo>>,
     pub(crate) claude_sessions: Mutex<HashMap<String, ClaudeSessionInfo>>,
     pub(crate) claimed_session_paths: Mutex<HashSet<String>>,
 }
@@ -53,7 +52,7 @@ impl TaskManager {
 
     /// 退出前终止所有仍在运行的任务/Shell 子进程。
     /// forkpty 出来的子进程自成会话,父进程退出不会带走它们,不清理就会留下孤儿
-    /// claude/codex 继续占用 CPU / API 额度。由 RunEvent::Exit 调用。
+    /// claude 继续占用 CPU / API 额度。由 RunEvent::Exit 调用。
     /// 先 clone 出 Arc 再逐个 kill,避免持有 `child_handles` 锁期间做阻塞调用。
     pub(crate) fn kill_all_children(&self) {
         let children: Vec<_> = self.child_handles.lock().values().cloned().collect();
@@ -164,7 +163,6 @@ pub fn run() {
             pty_sizes: Mutex::new(HashMap::new()),
             child_handles: Mutex::new(HashMap::new()),
             cancelled_tasks: Mutex::new(HashSet::new()),
-            codex_sessions: Mutex::new(HashMap::new()),
             claude_sessions: Mutex::new(HashMap::new()),
             claimed_session_paths: Mutex::new(HashSet::new()),
         })
@@ -272,7 +270,7 @@ pub fn run() {
                 show_main_window(app_handle);
             }
             // 退出前终止仍在运行的 agent/shell 子进程。forkpty 出来的子进程自成会话,
-            // 父进程退出不会带走它们——不清理就会留下孤儿 claude/codex 继续占用
+            // 父进程退出不会带走它们——不清理就会留下孤儿 claude 继续占用
             // CPU 和 API 额度。
             if let tauri::RunEvent::Exit = event {
                 app_handle.state::<TaskManager>().kill_all_children();

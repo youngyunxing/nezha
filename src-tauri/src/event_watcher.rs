@@ -5,10 +5,10 @@
 //! - 每个文件维护 byte offset,只读增量行
 //! - 解析每行 JSON 后,按 event 字段 dispatch:
 //!   * SessionStart → 注册 session 到 TaskManager + emit `task-session`
-//!   * PermissionRequest(Codex) / Notification(Claude permission_prompt、elicitation_dialog)
+//!   * Notification(Claude permission_prompt、elicitation_dialog)
 //!     → `task-status` = input_required(agent 真正需要用户介入:工具审批、问询)
 //!   * UserPromptSubmit / PostToolUse → `task-status` = running(清除 input/awaiting)
-//!   * Stop(Claude & Codex)→ `task-status` = awaiting_review(交互式 REPL 一轮结束、
+//!   * Stop(Claude)→ `task-status` = awaiting_review(交互式 REPL 一轮结束、
 //!     等待用户验收;进程不退出,PTY exit monitor 不会触发)。Claude 不能靠 Notification
 //!     兜底——其"空闲等待输入" Notification 约 60s 后才触发,会让角标晚一分钟才出现。
 //!     语义上 Stop 表示"agent 自认为做完了",和工具审批是不同信号,前端看板要分列。
@@ -32,7 +32,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::session::{ClaudeSessionInfo, CodexSessionInfo};
+use crate::session::ClaudeSessionInfo;
 use crate::TaskManager;
 
 /// watcher 不可用(初始化失败)时的回退轮询间隔;watcher 正常时也用作兜底唤醒
@@ -192,11 +192,6 @@ fn dispatch(app: &AppHandle, ev: &HookEvent) {
                 emit_active_status(app, ev, "input_required");
             }
         }
-        // Codex 有独立 PermissionRequest 事件,不混入 idle 语义。
-        "PermissionRequest" => {
-            bump_activity_epoch(&ev.task_id);
-            emit_active_status(app, ev, "input_required");
-        }
         // 重新回到工作状态、清除 input_required 的两条信号:
         // - UserPromptSubmit:用户提交了下一条 prompt。
         // - PostToolUse:工具执行成功后触发(ask 模式下即审批通过后)。工具审批
@@ -205,7 +200,7 @@ fn dispatch(app: &AppHandle, ev: &HookEvent) {
             bump_activity_epoch(&ev.task_id);
             emit_active_status(app, ev, "running");
         }
-        // Claude 与 Codex 都以交互式 REPL 方式启动,一轮结束后进程不退出、停在等待用户
+        // Claude 以交互式 REPL 方式启动,一轮结束后进程不退出、停在等待用户
         // 下一条输入,PTY exit monitor 不会触发终态;此时 Stop 表示"本轮结束、等待用户
         // 验收",映射为 awaiting_review(已完成待确认)。
         // 注意:Claude 的 Stop 必须在此处理,不能依赖 Notification 兜底——Claude Code 的
@@ -270,42 +265,24 @@ fn handle_session_start(app: &AppHandle, ev: &HookEvent) {
     let session_path = ev.transcript_path.clone();
 
     // 已注册过且 session_id 一致则跳过,避免重复 emit
-    let already = match ev.agent.as_str() {
-        "codex" => tm
-            .codex_sessions
-            .lock()
-            .get(&ev.task_id)
-            .map(|info| info.session_id == ev.session_id)
-            .unwrap_or(false),
-        _ => tm
-            .claude_sessions
-            .lock()
-            .get(&ev.task_id)
-            .map(|info| info.session_id == ev.session_id && !info.is_placeholder)
-            .unwrap_or(false),
-    };
+    let already = tm
+        .claude_sessions
+        .lock()
+        .get(&ev.task_id)
+        .map(|info| info.session_id == ev.session_id && !info.is_placeholder)
+        .unwrap_or(false);
     if already {
         return;
     }
 
-    if ev.agent == "codex" {
-        tm.codex_sessions.lock().insert(
-            ev.task_id.clone(),
-            CodexSessionInfo {
-                session_id: ev.session_id.clone(),
-                session_path: session_path.clone(),
-            },
-        );
-    } else {
-        tm.claude_sessions.lock().insert(
-            ev.task_id.clone(),
-            ClaudeSessionInfo {
-                session_id: ev.session_id.clone(),
-                session_path: session_path.clone(),
-                is_placeholder: false,
-            },
-        );
-    }
+    tm.claude_sessions.lock().insert(
+        ev.task_id.clone(),
+        ClaudeSessionInfo {
+            session_id: ev.session_id.clone(),
+            session_path: session_path.clone(),
+            is_placeholder: false,
+        },
+    );
     if !session_path.is_empty() {
         let mut claimed = tm.claimed_session_paths.lock();
         claimed.insert(session_path.clone());
@@ -317,7 +294,7 @@ fn handle_session_start(app: &AppHandle, ev: &HookEvent) {
             "task_id": ev.task_id,
             "session_id": ev.session_id,
             "session_path": session_path,
-            // 会话属于哪家：纯终端任务里手敲的 claude/codex 都往这个任务上报，
+            // 会话属于哪家：纯终端任务里手敲的 claude 也往这个任务上报，
             // 前端据此存到对应字段（任务自己的 agent 在这里不够用）。
             "agent": ev.agent,
         }),

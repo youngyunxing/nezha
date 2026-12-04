@@ -64,22 +64,24 @@ pub struct Task {
     pub created_at: i64,
     #[serde(rename = "updatedAt", default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<i64>,
-    #[serde(rename = "attentionRequestedAt", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "attentionRequestedAt",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub attention_requested_at: Option<i64>,
     #[serde(rename = "claudeSessionId", skip_serializing_if = "Option::is_none")]
     pub claude_session_id: Option<String>,
     #[serde(rename = "claudeSessionPath", skip_serializing_if = "Option::is_none")]
     pub claude_session_path: Option<String>,
-    #[serde(rename = "codexSessionId", skip_serializing_if = "Option::is_none")]
-    pub codex_session_id: Option<String>,
-    #[serde(rename = "codexSessionPath", skip_serializing_if = "Option::is_none")]
-    pub codex_session_path: Option<String>,
     /// 纯终端任务要跑的命令（快捷按钮带来）。不落盘的话，重启后「重新开始」会退化成
     /// 一个空 shell。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// fork 出来的任务记着源会话 id：自己的 transcript 是空的时要靠它再 fork 一次。
-    #[serde(rename = "forkedFromSessionId", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "forkedFromSessionId",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub forked_from_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub starred: Option<bool>,
@@ -108,7 +110,8 @@ pub struct Task {
 // ── Path helpers ─────────────────────────────────────────────────────────────
 
 pub(crate) fn nezha_dir() -> Result<PathBuf, String> {
-    let home = crate::platform::home_dir().ok_or_else(|| "Cannot find home directory".to_string())?;
+    let home =
+        crate::platform::home_dir().ok_or_else(|| "Cannot find home directory".to_string())?;
     Ok(home.join(".nezha"))
 }
 
@@ -181,7 +184,9 @@ pub fn load_project_tasks(project_id: String) -> Result<Vec<Task>, String> {
 /// 终端屏幕快照落盘位置。任务记录按 project_id 存放，屏幕也跟着走同一目录，
 /// 删项目时一起留着（和会话记录一个待遇）。
 fn task_screen_path(project_id: &str, task_id: &str) -> Result<PathBuf, String> {
-    Ok(project_dir(project_id)?.join("screens").join(format!("{task_id}.txt")))
+    Ok(project_dir(project_id)?
+        .join("screens")
+        .join(format!("{task_id}.txt")))
 }
 
 /// 保存某任务的终端屏幕（xterm 序列化结果）。空内容视为删除。
@@ -217,7 +222,9 @@ pub async fn load_task_screen(
         if !path.exists() {
             return Ok(None);
         }
-        fs::read_to_string(&path).map(Some).map_err(|e| e.to_string())
+        fs::read_to_string(&path)
+            .map(Some)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("load_task_screen panicked: {e}"))?
@@ -347,7 +354,9 @@ mod tests {
 
     /// 从 `pub struct Task { ... }` 里抠出**发给前端的 JSON key**（serde rename 优先）。
     fn rust_task_fields(source: &str) -> Vec<String> {
-        let start = source.find("pub struct Task {").expect("找不到 `pub struct Task`");
+        let start = source
+            .find("pub struct Task {")
+            .expect("找不到 `pub struct Task`");
         let rest = &source[start..];
         let end = rest.find("\n}").expect("Task 结构体没有闭合");
         let mut fields = Vec::new();
@@ -363,7 +372,11 @@ mod tests {
             }
             if let Some(stripped) = line.strip_prefix("pub ") {
                 if let Some(colon) = stripped.find(':') {
-                    fields.push(renamed.take().unwrap_or_else(|| stripped[..colon].to_string()));
+                    fields.push(
+                        renamed
+                            .take()
+                            .unwrap_or_else(|| stripped[..colon].to_string()),
+                    );
                 }
             }
         }
@@ -378,7 +391,9 @@ mod tests {
         // 前端类型在仓库根的 src/，本文件在 src-tauri/src/
         let frontend_src = concat!(env!("CARGO_MANIFEST_DIR"), "/../src/types.ts");
         let types = std::fs::read_to_string(frontend_src).unwrap();
-        let storage = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/storage.rs")).unwrap();
+        let storage =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/storage.rs"))
+                .unwrap();
 
         let mut frontend = frontend_task_fields(&types);
         // 启动加载任务时由后端重新算的字段（见 App.tsx 里拿子进程表算 processAlive），故意不落盘
@@ -388,20 +403,24 @@ mod tests {
         let mut dto = rust_task_fields(&storage);
         dto.sort();
 
-        assert_eq!(dto, frontend, "storage::Task 的字段必须与 types.ts 的 Task 一一对应");
+        assert_eq!(
+            dto, frontend,
+            "storage::Task 的字段必须与 types.ts 的 Task 一一对应"
+        );
     }
 
     #[test]
-    fn dto_keeps_all_three_agents_sessions() {
-        let storage = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/storage.rs")).unwrap();
+    fn dto_keeps_claude_session_fields() {
+        let storage =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/storage.rs"))
+                .unwrap();
         let fields = rust_task_fields(&storage);
-        for field in [
-            "claudeSessionId",
-            "claudeSessionPath",
-            "codexSessionId",
-            "codexSessionPath",
-        ] {
-            assert!(fields.contains(&field.to_string()), "落盘 DTO 少了 {}", field);
+        for field in ["claudeSessionId", "claudeSessionPath"] {
+            assert!(
+                fields.contains(&field.to_string()),
+                "落盘 DTO 少了 {}",
+                field
+            );
         }
     }
 
@@ -414,7 +433,6 @@ mod tests {
             "agent": "claude", "permissionMode": "full_access", "status": "idle",
             "createdAt": 1, "updatedAt": 2, "attentionRequestedAt": 3,
             "claudeSessionId": "c", "claudeSessionPath": "/c.jsonl",
-            "codexSessionId": "x", "codexSessionPath": "/x.jsonl",
             "command": "pnpm test", "forkedFromSessionId": "src-session",
             "worktreePath": "/wt", "worktreeBranch": "b", "worktreeRepo": "/repo",
             "baseBranch": "dev", "worktreeDiscarded": true,

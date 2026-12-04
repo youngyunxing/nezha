@@ -5,7 +5,7 @@ import { ProjectAvatar } from "./ProjectAvatar";
 import { TaskList } from "./task-panel/TaskList";
 import { useI18n } from "../i18n";
 import claudeLogo from "../assets/claude.svg";
-import chatgptLogo from "../assets/chatgpt.svg";
+
 import { presetSummary, type TaskPreset } from "../taskPresets";
 import s from "../styles";
 
@@ -158,7 +158,6 @@ export function TaskPanel({
             }}
             title={presetSummary(preset, {
               claude: "Claude Code",
-              codex: "Codex",
               shell: t("terminal.title"),
               worktree: t("newTask.dialogIsolated"),
             })}
@@ -172,8 +171,6 @@ export function TaskPanel({
           >
             {preset.agent === "claude" ? (
               <img src={claudeLogo} style={s.presetChipIcon} />
-            ) : preset.agent === "codex" ? (
-              <img src={chatgptLogo} style={s.presetChipIcon} />
             ) : (
               <Terminal size={11} strokeWidth={2.2} style={s.flexShrinkIcon} />
             )}

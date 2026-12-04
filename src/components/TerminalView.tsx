@@ -166,7 +166,7 @@ export function TerminalView({
   onRegisterRef.current = onRegisterTerminal;
 
   // 仅在 cols/rows 真正变化时回调；否则会触发 resize_pty → SIGWINCH →
-  // 下游 TUI（Claude Code / Codex）全屏重绘，导致每次切回都看到一次多余重画。
+  // 下游 TUI（Claude Code）全屏重绘，导致每次切回都看到一次多余重画。
   const notifyResize = useCallback((cols: number, rows: number, source: string) => {
     const last = lastSizeRef.current;
     if (last && last.cols === cols && last.rows === rows) return;
@@ -216,7 +216,7 @@ export function TerminalView({
     // 兜底复位鼠标上报模式：上一个占用这块终端的 TUI 可能没关掉就退出了
     // 只对「shell 拥有」的终端复位鼠标上报：模式是某个 TUI 开的、它没了以后没人消费上报，
     // 鼠标一动就被 shell 的行编辑器画成 `35;42;13M` 之类垃圾（Orca: 02272febf1）。
-    // 活着的 agent（claude/codex）自己要用鼠标，不能动它的模式。
+    // 活着的 agent（claude）自己要用鼠标，不能动它的模式。
     if (shellOwned) {
       term.write(TERMINAL_INPUT_MODE_RESET);
     }

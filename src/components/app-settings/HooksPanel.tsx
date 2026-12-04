@@ -33,7 +33,6 @@ export function HooksPanel() {
         node_path: "",
         script_path: "",
         claude_installed: false,
-        codex_installed: false,
         error: String(err),
       });
     }
@@ -56,7 +55,6 @@ export function HooksPanel() {
         node_path: prev?.node_path ?? "",
         script_path: prev?.script_path ?? "",
         claude_installed: false,
-        codex_installed: false,
         error: String(err),
       }));
     } finally {
@@ -76,15 +74,15 @@ export function HooksPanel() {
 
   const nodeOk = !!status?.node_path;
   const busy = action !== "idle";
-  const uninstallDisabled = busy || (!status?.claude_installed && !status?.codex_installed);
+  const uninstallDisabled = busy || !status?.claude_installed;
 
   // 已安装 + 有 node 后,额外展示版本是否达到 hook 门槛(生效 / 已回退轮询)。
-  const renderVersionLine = (agentKey: "claude" | "codex", installed: boolean) => {
+  const renderVersionLine = (agentKey: "claude", installed: boolean) => {
     const r = readiness.find((x) => x.agent === agentKey);
     if (!r || !installed || r.reason === "no_node" || r.reason === "not_installed") {
       return null;
     }
-    const agentName = agentKey === "claude" ? "Claude Code" : "Codex";
+    const agentName = "Claude Code";
     const ok = r.usable;
     return (
       <div style={s.hooksPanelSubRow}>
@@ -137,15 +135,6 @@ export function HooksPanel() {
           </span>
         </div>
         {renderVersionLine("claude", !!status?.claude_installed)}
-        <div style={s.hooksPanelRow}>
-          <StatusIcon ok={!!status?.codex_installed} />
-          <span>
-            {status?.codex_installed
-              ? t("appSettings.hooks.codexInstalled")
-              : t("appSettings.hooks.codexMissing")}
-          </span>
-        </div>
-        {renderVersionLine("codex", !!status?.codex_installed)}
         {status?.error ? (
           <div style={s.hooksPanelErrorRow}>
             <AlertCircle size={14} />

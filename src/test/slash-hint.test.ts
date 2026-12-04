@@ -125,8 +125,7 @@ describe("slashHintKey", () => {
 describe("命令表", () => {
   it("claude 有表，其它 agent 暂时没有", () => {
     expect(slashCommandsFor("claude")).toBe(claude);
-    expect(slashCommandsFor("codex")).toEqual([]);
-    expect(slashCommandsFor("codex")).toEqual([]);
+    expect(slashCommandsFor("shell")).toEqual([]);
     expect(slashCommandsFor("shell")).toEqual([]);
   });
 

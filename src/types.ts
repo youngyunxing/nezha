@@ -56,7 +56,7 @@ export interface GitRoot {
 }
 
 /** "shell" = 纯终端会话（不起 agent，直接开登录 shell）。 */
-export type AgentType = "claude" | "codex" | "shell";
+export type AgentType = "claude" | "shell";
 export type ThemeMode = "system" | "dark" | "light" | "eyecare" | "midnight";
 export type ThemeVariant = "dark" | "light" | "eyecare" | "midnight";
 export type PermissionMode = "ask" | "auto_edit" | "full_access";
@@ -192,8 +192,6 @@ export interface Task {
    *  删除只真丢两样东西：worktree 任务的工作树与分支（删前会确认）、以及正在跑的进程。 */
   deleted?: boolean;
   failureReason?: string;
-  codexSessionId?: string;
-  codexSessionPath?: string;
   claudeSessionId?: string;
   claudeSessionPath?: string;
   /** 重启归一化时的判定：进程还活着=true（点重连即可），进程没了=false（需要恢复）。
@@ -223,10 +221,7 @@ const PERM_LABELS: Record<PermissionMode, string> = {
   full_access: "完全访问",
 };
 
-export function permissionModeLabel(mode: PermissionMode, agent?: AgentType): string {
-  if (agent === "codex" && mode === "auto_edit") {
-    return "自动模式";
-  }
+export function permissionModeLabel(mode: PermissionMode, _agent?: AgentType): string {
   return PERM_LABELS[mode];
 }
 
@@ -240,42 +235,32 @@ export interface LocalClaudeSession {
   sizeBytes: number;
 }
 
-/** 不填名字时的占位名：按 agent 前缀 + 任务 id（claude-xxx / codex-xxx / terminal-xxx）。
- *  这个格式也是自动起名的判据（见 App 里 /^(?:claude|codex)-\d+$/），所以快捷按钮
+/** 不填名字时的占位名：按 agent 前缀 + 任务 id（claude-xxx / terminal-xxx）。
+ *  这个格式也是自动起名的判据（见 App 里 /^claude-\d+$/），所以快捷按钮
  *  建出来的任务也能在跑完第一轮后自动拿到标题。 */
 export function defaultTaskName(agent: AgentType, id: string): string {
-  const prefix = agent === "claude" ? "claude" : agent === "codex" ? "codex" : "terminal";
+  const prefix = agent === "claude" ? "claude" : "terminal";
   return `${prefix}-${id}`;
 }
 
 /** agent 的显示名。流转 / 复制会话时要写进提示词，说清楚这段上下文是谁给的。 */
 export function agentLabel(agent: AgentType): string {
-  if (agent === "codex") return "Codex";
   if (agent === "shell") return "终端";
   return "Claude Code";
 }
 
-/** 能分叉会话的 agent：claude（--fork-session）与 codex（exec resume）。 */
+/** 能分叉会话的 agent：只有 claude（--fork-session）。 */
 export function canForkAgent(agent: AgentType): boolean {
-  return agent === "claude" || agent === "codex";
+  return agent === "claude";
 }
 
-/** 任务的会话 id（按 agent 取对应字段；Claude / Codex 各存一套）。 */
+/** 任务的会话 id（Claude 存一套；纯终端任务里手敲的 claude 也读这个字段）。 */
 export function taskSessionId(task: Task): string | undefined {
-  if (task.agent === "codex") return task.codexSessionId;
-  if (task.agent === "shell") {
-    return task.claudeSessionId ?? task.codexSessionId;
-  }
   return task.claudeSessionId;
 }
 
 /** 任务的会话文件路径（同上）。 */
 export function taskSessionPath(task: Task): string | undefined {
-  if (task.agent === "codex") return task.codexSessionPath;
-  // 纯终端任务：它自己没有 agent，里面手敲的可能是任一家 —— 哪个字段有值就用哪个
-  if (task.agent === "shell") {
-    return task.claudeSessionPath ?? task.codexSessionPath;
-  }
   return task.claudeSessionPath;
 }
 

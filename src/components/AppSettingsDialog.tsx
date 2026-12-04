@@ -11,7 +11,6 @@ import type {
 import { useI18n } from "../i18n";
 import s from "../styles";
 import claudeLogo from "../assets/claude.svg";
-import chatgptLogo from "../assets/chatgpt.svg";
 import { AgentConfigPanel } from "./app-settings/AgentConfigPanel";
 import { GeneralPanel } from "./app-settings/GeneralPanel";
 import { ShortcutsPanel } from "./app-settings/ShortcutsPanel";
@@ -33,14 +32,6 @@ const NAV_ITEMS: AppSettingsNavItem[] = [
     filePath: getAgentSettingsFilePath("claude"),
     lang: "json",
   },
-  {
-    key: "codex",
-    labelKey: "Codex",
-    section: "agents",
-    logo: chatgptLogo,
-    filePath: getAgentSettingsFilePath("codex"),
-    lang: "toml",
-  },
 ];
 
 const SECTION_ORDER: NavSection[] = ["application", "agents"];
@@ -55,7 +46,7 @@ function NavItemIcon({ item, size }: { item: AppSettingsNavItem; size: number })
     return (
       <img
         src={item.logo}
-        style={{ width: size, height: size, opacity: item.key === "codex" ? 0.7 : 1 }}
+        style={{ width: size, height: size }}
       />
     );
   }

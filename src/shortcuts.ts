@@ -44,7 +44,7 @@ export type ScrollJump = "top" | "bottom";
  * 终端「跳到顶部 / 到底部」的按键：**Mac 的 Cmd + ↑↓**。
  *
  * 为什么必须显式接管：xterm 会把 Home/End/PageUp/PageDown **当作输入送进 PTY**，
- * 交互式 TUI（Claude Code / Codex）自己会消费这些键，所以终端没有普通滚动
+ * 交互式 TUI（Claude Code）自己会消费这些键，所以终端没有普通滚动
  * 容器那种"翻页"行为。
  *
  * 为什么只要 Cmd：笔记本没有 Home/End 两个键；Ctrl 组合在终端里另有含义
@@ -111,7 +111,7 @@ export function shouldSubmitPromptKey(event: PromptKeyEventLike, shortcut: SendS
 // Terminal "insert newline" shortcut
 //
 // Inside the embedded xterm, plain Enter is always forwarded to the agent
-// (Claude Code / Codex) as a submit. A second combo lets the user insert a
+// (Claude Code) as a submit. A second combo lets the user insert a
 // newline without submitting.
 //
 // Option/Alt + Enter is ALWAYS treated as "insert newline" — it is the
@@ -123,7 +123,7 @@ export function shouldSubmitPromptKey(event: PromptKeyEventLike, shortcut: SendS
 export const DEFAULT_SHIFT_ENTER_NEWLINE = true;
 
 /**
- * Esc + CR. Both Claude Code and Codex interpret this as "insert newline" — it
+ * Esc + CR. Claude Code interprets this as "insert newline" — it
  * is exactly the byte sequence Option/Alt + Enter emits in the JetBrains
  * terminal fallback. We emit it ourselves so the embedded xterm (which does not
  * negotiate the kitty / CSI-u keyboard protocol with the agent) behaves

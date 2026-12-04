@@ -6,7 +6,7 @@ import { StatusIcon } from "../StatusIcon";
 import { useI18n } from "../../i18n";
 import s from "../../styles";
 import claudeLogo from "../../assets/claude.svg";
-import chatgptLogo from "../../assets/chatgpt.svg";
+
 
 function isBackgroundTask(task: Task, selected: boolean): boolean {
   return !selected && task.status === "running";
@@ -160,9 +160,7 @@ export const TaskListItem = memo(
               ? task.command
                 ? `${t("terminal.title")} · ${task.command}`
                 : t("terminal.title")
-              : task.agent === "claude"
-                ? "Claude Code"
-                : "Codex"
+              : "Claude Code"
           }
           style={{
             ...s.agentBadge,
@@ -177,11 +175,10 @@ export const TaskListItem = memo(
             <Terminal size={13} strokeWidth={2} color="var(--text-muted)" />
           ) : (
             <img
-              src={task.agent === "claude" ? claudeLogo : chatgptLogo}
+              src={claudeLogo}
               style={{
                 width: 14,
                 height: 14,
-                filter: task.agent === "codex" ? "var(--agent-badge-filter)" : "none",
               }}
             />
           )}

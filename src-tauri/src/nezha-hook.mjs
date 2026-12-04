@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Nezha hook bridge — managed by the Nezha desktop app.
 // 仅在 NEZHA_TASK_ID + NEZHA_EVENT_DIR 同时存在时收集事件,
-// 其它场景(用户手动启动 claude/codex)直接退出,零副作用。
+// 其它场景(用户手动启动 claude)直接退出,零副作用。
 
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -12,8 +12,7 @@ if (!taskId || !eventDir) {
   process.exit(0);
 }
 
-// 不同 agent 的 payload 字段名不一致:Claude 用 hook_event_name / session_id,
-// Codex 用 event_name / conversation_id;再退到 agent 自带的环境变量。
+// payload 字段名不一致时按这几个 key 依次取第一个非空字符串。
 const pick = (payload, ...keys) => {
   for (const k of keys) {
     const v = payload[k];
@@ -22,14 +21,11 @@ const pick = (payload, ...keys) => {
   return "";
 };
 
-// 子 agent 会继承父任务的 NEZHA_* 环境变量，所以先按 payload 认人，不能只信 NEZHA_AGENT。
-// 例如 Codex 调用 Claude 时，Claude 的 SessionStart 绝不能覆盖 Codex 的会话绑定。
+// 子进程会继承父任务的 NEZHA_* 环境变量，所以先按 payload 认人，不能只信 NEZHA_AGENT。
+// Nezha 只支持 Claude Code：其他进程的 hook 事件一律忽略，避免污染会话绑定。
 const agentFromPayload = (payload) => {
-  const env = process.env.NEZHA_AGENT || "";
-  if (payload.event_name || payload.conversation_id || payload.rollout_path) return "codex";
   if (payload.hook_event_name || payload.transcript_path) return "claude";
-  if (env && env !== "shell") return env;
-  return "claude";
+  return "other";
 };
 
 let raw = "";
@@ -43,6 +39,9 @@ function finish() {
   try {
     const payload = raw ? JSON.parse(raw) : {};
     const agent = agentFromPayload(payload);
+    if (agent !== "claude") {
+      process.exit(0);
+    }
     const ownerAgent = process.env.NEZHA_AGENT || "";
     if (ownerAgent && ownerAgent !== "shell" && agent !== ownerAgent) {
       process.exit(0);
@@ -52,13 +51,10 @@ function finish() {
         ts: Date.now(),
         task_id: taskId,
         agent,
-        event: pick(payload, "hook_event_name", "event_name", "hookEventName", "event"),
+        event: pick(payload, "hook_event_name", "hookEventName", "event"),
         session_id:
-          pick(payload, "session_id", "conversation_id", "sessionId", "conversationId") ||
-          process.env.CODEX_SESSION_ID ||
-          process.env.CLAUDE_CODE_SESSION_ID ||
-          "",
-        transcript_path: pick(payload, "transcript_path", "transcriptPath", "rollout_path"),
+          pick(payload, "session_id", "sessionId") || process.env.CLAUDE_CODE_SESSION_ID || "",
+        transcript_path: pick(payload, "transcript_path", "transcriptPath"),
         cwd: pick(payload, "cwd"),
         tool_name: pick(payload, "tool_name", "toolName"),
         permission_mode: pick(payload, "permission_mode", "permissionMode"),

@@ -78,7 +78,6 @@
   --usage-good: #22c55e;
   --usage-warn: #f59e0b;
   --usage-danger: #ef4444;
-  --usage-codex: #a78bfa;
 
   --warning-surface: rgba(234, 179, 8, 0.1);
   --warning-code-bg: rgba(234, 179, 8, 0.15);
@@ -257,7 +256,6 @@ html.dark {
   --usage-good: #4ade80;
   --usage-warn: #fbbf24;
   --usage-danger: #f87171;
-  --usage-codex: #c4b5fd;
 
   --danger-fg: #f85149;
   --diff-add-fg: #3fb950;

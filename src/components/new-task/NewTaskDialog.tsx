@@ -8,7 +8,7 @@ import s from "../../styles";
 import type { AgentType } from "../../types";
 import { defaultTaskName } from "../../types";
 import claudeLogo from "../../assets/claude.svg";
-import chatgptLogo from "../../assets/chatgpt.svg";
+
 
 interface GitBranchInfo {
   name: string;
@@ -101,7 +101,7 @@ export function NewTaskDialog({
   const { t } = useI18n();
   // 任务名的默认值就是 task-<id>（与创建任务时的占位名同一格式）。先生成一份做灰色
   // 占位提示——用户不填，创建出来的名字就是它。
-  // 名字留空时的默认值按 agent 区分：claude-xxx / codex-xxx / terminal-xxx。
+  // 名字留空时的默认值按 agent 区分：claude-xxx / terminal-xxx。
   // 先生成一份 id 做灰色占位提示——用户不填，创建出来的名字就是它。
   const [nameId] = useState(() => `${Date.now()}`);
   const [name, setName] = useState("");
@@ -190,11 +190,6 @@ export function NewTaskDialog({
                     value: "claude",
                     label: "Claude Code",
                     icon: <img src={claudeLogo} style={s.toolbarMenuItemIcon} />,
-                  },
-                  {
-                    value: "codex",
-                    label: "Codex",
-                    icon: <img src={chatgptLogo} style={s.toolbarMenuItemIcon} />,
                   },
                   {
                     value: "shell",

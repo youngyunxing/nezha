@@ -40,7 +40,7 @@ export function SessionManageMenu({
   onExport,
 }: {
   sessionPath: string;
-  /** assistant 那一侧的署名，例如 Claude Code / Codex */
+  /** assistant 那一侧的署名，例如 Claude Code */
   assistantLabel: string;
   canFork: boolean;
   canExport: boolean;

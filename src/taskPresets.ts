@@ -20,7 +20,7 @@ export const DEFAULT_TASK_PRESETS: TaskPreset[] = [
   { id: "preset-terminal", name: "创建终端", agent: "shell", useWorktree: false },
 ];
 
-const AGENTS: AgentType[] = ["claude", "codex", "shell"];
+const AGENTS: AgentType[] = ["claude", "shell"];
 
 function sanitize(raw: unknown): TaskPreset | null {
   if (!raw || typeof raw !== "object") return null;
@@ -64,7 +64,7 @@ export function makePresetId(): string {
 /** 按钮上的悬停说明：这套参数会建出什么。 */
 export function presetSummary(
   preset: TaskPreset,
-  labels: { claude: string; codex: string; shell: string; worktree: string },
+  labels: { claude: string; shell: string; worktree: string },
 ): string {
   const parts = [labels[preset.agent]];
   if (preset.agent === "shell" && preset.command) parts.push(preset.command);

@@ -10,12 +10,6 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::TaskManager;
 
 #[derive(Clone)]
-pub(crate) struct CodexSessionInfo {
-    pub(crate) session_id: String,
-    pub(crate) session_path: String,
-}
-
-#[derive(Clone)]
 pub(crate) struct ClaudeSessionInfo {
     pub(crate) session_id: String,
     pub(crate) session_path: String,
@@ -42,17 +36,6 @@ fn emit_active_task_status(app: &AppHandle, task_id: &str, status: &str) {
 pub(crate) fn is_task_active(app: &AppHandle, task_id: &str) -> bool {
     let tm = app.state::<TaskManager>();
     if tm.child_handles.lock().contains_key(task_id) {
-        return true;
-    }
-
-    let has_codex_session = tm
-        .codex_sessions
-        .lock()
-        .get(task_id)
-        .map(|info| !info.session_id.is_empty() && !info.session_path.is_empty())
-        .unwrap_or(false);
-
-    if has_codex_session {
         return true;
     }
 
@@ -110,413 +93,6 @@ fn read_session_lines_since(
     *partial = remaining;
 
     Ok(completed.lines().map(|line| line.to_string()).collect())
-}
-
-fn session_modified_at(path: &Path) -> SystemTime {
-    fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .unwrap_or(SystemTime::UNIX_EPOCH)
-}
-
-// ── Codex 会话监视器 ──────────────────────────────────────────────────────────
-
-fn codex_sessions_roots(project_path: &str) -> Vec<PathBuf> {
-    let mut roots = vec![PathBuf::from(project_path).join(".codex").join("sessions")];
-    if let Some(home) = crate::platform::home_dir() {
-        let home_root = home.join(".codex").join("sessions");
-        if !roots.iter().any(|root| root == &home_root) {
-            roots.push(home_root);
-        }
-    }
-    roots
-}
-
-fn collect_session_files_from_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    for root in roots {
-        collect_session_files(root, &mut files);
-    }
-    files
-}
-
-fn collect_session_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_session_files(&path, out);
-            continue;
-        }
-
-        let is_rollout_jsonl = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
-            .unwrap_or(false);
-
-        if is_rollout_jsonl {
-            out.push(path);
-        }
-    }
-}
-
-fn watch_codex_session(
-    app: AppHandle,
-    task_id: String,
-    session_path: PathBuf,
-    project_path: PathBuf,
-) {
-    use notify::{RecursiveMode, Watcher};
-
-    let (tx, rx) = mpsc::channel::<notify::Result<notify::Event>>();
-    let mut watcher_opt = notify::RecommendedWatcher::new(tx, notify::Config::default())
-        .ok()
-        .and_then(|mut w| {
-            w.watch(&session_path, RecursiveMode::NonRecursive).ok()?;
-            Some(w)
-        });
-
-    let mut offset = 0u64;
-    let mut partial = String::new();
-    let mut waiting_for_user = false;
-    let mut pending_confirmation_calls = HashSet::new();
-    let mut awaiting_user_reply = false;
-
-    while is_task_active(&app, &task_id) {
-        if let Ok(lines) = read_session_lines_since(&session_path, &mut offset, &mut partial) {
-            for line in lines {
-                process_codex_session_line(
-                    &app,
-                    &task_id,
-                    &line,
-                    &project_path,
-                    &mut waiting_for_user,
-                    &mut pending_confirmation_calls,
-                    &mut awaiting_user_reply,
-                );
-            }
-        }
-
-        if watcher_opt.is_some() {
-            match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => watcher_opt = None,
-            }
-        } else {
-            thread::sleep(Duration::from_millis(400));
-        }
-    }
-}
-
-fn process_codex_session_line(
-    app: &AppHandle,
-    task_id: &str,
-    line: &str,
-    project_path: &Path,
-    waiting_for_user: &mut bool,
-    pending_confirmation_calls: &mut HashSet<String>,
-    awaiting_user_reply: &mut bool,
-) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return;
-    };
-
-    let event_type = value.get("type").and_then(serde_json::Value::as_str);
-    let payload = value.get("payload");
-
-    match event_type {
-        Some("response_item") => {
-            let payload_type = payload
-                .and_then(|item| item.get("type"))
-                .and_then(serde_json::Value::as_str);
-
-            match payload_type {
-                Some("function_call") => {
-                    let name = payload
-                        .and_then(|item| item.get("name"))
-                        .and_then(serde_json::Value::as_str);
-                    let call_id = payload
-                        .and_then(|item| item.get("call_id"))
-                        .and_then(serde_json::Value::as_str);
-                    let arguments = payload
-                        .and_then(|item| item.get("arguments"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-
-                    if name == Some("request_user_input") {
-                        *awaiting_user_reply = true;
-                    } else if name
-                        .map(|tool| tool_call_requires_confirmation(tool, arguments, project_path))
-                        .unwrap_or(false)
-                    {
-                        if let Some(call_id) = call_id {
-                            pending_confirmation_calls.insert(call_id.to_string());
-                        } else {
-                            *awaiting_user_reply = true;
-                        }
-                    }
-                    sync_waiting_for_user(
-                        app,
-                        task_id,
-                        waiting_for_user,
-                        pending_confirmation_calls,
-                        *awaiting_user_reply,
-                    );
-                }
-                Some("function_call_output") => {
-                    if let Some(call_id) = payload
-                        .and_then(|item| item.get("call_id"))
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        pending_confirmation_calls.remove(call_id);
-                    }
-
-                    let output = payload
-                        .and_then(|item| item.get("output"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    if output.starts_with("aborted by user after") {
-                        *awaiting_user_reply = true;
-                    }
-                    sync_waiting_for_user(
-                        app,
-                        task_id,
-                        waiting_for_user,
-                        pending_confirmation_calls,
-                        *awaiting_user_reply,
-                    );
-                }
-                Some("custom_tool_call") => {
-                    let status = payload
-                        .and_then(|item| item.get("status"))
-                        .and_then(serde_json::Value::as_str);
-                    let call_id = payload
-                        .and_then(|item| item.get("call_id"))
-                        .and_then(serde_json::Value::as_str);
-
-                    if matches!(status, Some("completed") | Some("failed")) {
-                        if let Some(call_id) = call_id {
-                            pending_confirmation_calls.remove(call_id);
-                        }
-                        sync_waiting_for_user(
-                            app,
-                            task_id,
-                            waiting_for_user,
-                            pending_confirmation_calls,
-                            *awaiting_user_reply,
-                        );
-                    }
-                }
-                Some("message") => {
-                    let role = payload
-                        .and_then(|item| item.get("role"))
-                        .and_then(serde_json::Value::as_str);
-                    if role == Some("user") {
-                        *awaiting_user_reply = false;
-                    } else if role == Some("assistant")
-                        && assistant_message_requests_user_input(payload)
-                    {
-                        *awaiting_user_reply = true;
-                    }
-                    sync_waiting_for_user(
-                        app,
-                        task_id,
-                        waiting_for_user,
-                        pending_confirmation_calls,
-                        *awaiting_user_reply,
-                    );
-                }
-                _ => {}
-            }
-        }
-        Some("event_msg") => {
-            let payload_type = payload
-                .and_then(|item| item.get("type"))
-                .and_then(serde_json::Value::as_str);
-            if payload_type == Some("user_message") {
-                *awaiting_user_reply = false;
-                sync_waiting_for_user(
-                    app,
-                    task_id,
-                    waiting_for_user,
-                    pending_confirmation_calls,
-                    *awaiting_user_reply,
-                );
-            }
-        }
-        _ => {}
-    }
-}
-
-fn sync_waiting_for_user(
-    app: &AppHandle,
-    task_id: &str,
-    waiting_for_user: &mut bool,
-    pending_confirmation_calls: &HashSet<String>,
-    awaiting_user_reply: bool,
-) {
-    let next_waiting = awaiting_user_reply || !pending_confirmation_calls.is_empty();
-    if *waiting_for_user == next_waiting {
-        return;
-    }
-
-    *waiting_for_user = next_waiting;
-    emit_active_task_status(
-        app,
-        task_id,
-        if next_waiting {
-            "input_required"
-        } else {
-            "running"
-        },
-    );
-}
-
-// ── 权限判断 ──────────────────────────────────────────────────────────────────
-
-fn tool_call_requires_confirmation(name: &str, arguments: &str, project_path: &Path) -> bool {
-    match name {
-        "exec_command" => exec_command_requires_confirmation(arguments),
-        "apply_patch" => apply_patch_requires_confirmation(arguments, project_path),
-        _ => false,
-    }
-}
-
-fn exec_command_requires_confirmation(arguments: &str) -> bool {
-    let Ok(args) = serde_json::from_str::<serde_json::Value>(arguments) else {
-        return false;
-    };
-
-    if args
-        .get("sandbox_permissions")
-        .and_then(serde_json::Value::as_str)
-        == Some("require_escalated")
-    {
-        return true;
-    }
-
-    let Some(cmd) = args.get("cmd").and_then(serde_json::Value::as_str) else {
-        return false;
-    };
-
-    !looks_like_read_only_command(cmd)
-}
-
-fn looks_like_read_only_command(cmd: &str) -> bool {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() || contains_shell_redirection(trimmed) {
-        return false;
-    }
-
-    trimmed
-        .split(|c| matches!(c, ';' | '|' | '&' | '\n'))
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .all(is_read_only_segment)
-}
-
-fn contains_shell_redirection(cmd: &str) -> bool {
-    cmd.contains(" >")
-        || cmd.contains(">>")
-        || cmd.contains("<<")
-        || cmd.contains(" 2>")
-        || cmd.starts_with('>')
-        || cmd.contains("| tee")
-}
-
-fn is_read_only_segment(segment: &str) -> bool {
-    let tokens: Vec<&str> = segment.split_whitespace().collect();
-    let Some(command) = tokens.first().copied() else {
-        return true;
-    };
-
-    match command {
-        "pwd" | "ls" | "rg" | "grep" | "cat" | "head" | "tail" | "wc" | "stat" | "which"
-        | "type" | "uname" | "date" | "ps" | "env" | "printenv" | "echo" | "printf"
-        | "Get-Location" | "Get-ChildItem" | "Get-Content" | "Select-String" | "Get-Process"
-        | "Get-Date" | "Get-Command" | "Test-Path" | "Resolve-Path" | "Where-Object"
-        | "Measure-Object" | "Sort-Object" | "Select-Object" => true,
-        "sed" => {
-            tokens.iter().any(|token| *token == "-n")
-                && !tokens.iter().any(|token| token.starts_with("-i"))
-        }
-        "find" => !tokens
-            .iter()
-            .any(|token| matches!(*token, "-delete" | "-exec" | "-ok")),
-        "git.exe" => matches!(
-            tokens.get(1).copied(),
-            Some("status")
-                | Some("diff")
-                | Some("show")
-                | Some("log")
-                | Some("branch")
-                | Some("rev-parse")
-                | Some("remote")
-        ),
-        "git" => matches!(
-            tokens.get(1).copied(),
-            Some("status")
-                | Some("diff")
-                | Some("show")
-                | Some("log")
-                | Some("branch")
-                | Some("rev-parse")
-                | Some("remote")
-        ),
-        _ => false,
-    }
-}
-
-fn apply_patch_requires_confirmation(arguments: &str, project_path: &Path) -> bool {
-    arguments.lines().any(|line| {
-        extract_patch_path(line)
-            .map(|path| patch_target_requires_confirmation(path, project_path))
-            .unwrap_or(false)
-    })
-}
-
-fn extract_patch_path(line: &str) -> Option<&str> {
-    line.strip_prefix("*** Add File: ")
-        .or_else(|| line.strip_prefix("*** Update File: "))
-        .or_else(|| line.strip_prefix("*** Delete File: "))
-        .or_else(|| line.strip_prefix("*** Move to: "))
-        .map(str::trim)
-}
-
-fn patch_target_requires_confirmation(path: &str, project_path: &Path) -> bool {
-    let target = Path::new(path);
-    if !target.is_absolute() {
-        return false;
-    }
-
-    let temp_dir = std::env::temp_dir();
-    !target.starts_with(project_path) && !target.starts_with(&temp_dir)
-}
-
-fn assistant_message_requests_user_input(payload: Option<&serde_json::Value>) -> bool {
-    let Some(payload) = payload else {
-        return false;
-    };
-
-    let phase = payload.get("phase").and_then(serde_json::Value::as_str);
-    if !matches!(phase, Some("final") | Some("final_answer")) {
-        return false;
-    }
-
-    let Some(content) = payload.get("content").and_then(serde_json::Value::as_array) else {
-        return false;
-    };
-
-    let text = content
-        .iter()
-        .filter_map(|item| item.get("text").and_then(serde_json::Value::as_str))
-        .collect::<String>();
-    let text = text.trim();
-
-    text.ends_with('?') || text.ends_with('？')
 }
 
 // ── Claude Code 会话监视器 ────────────────────────────────────────────────────
@@ -627,7 +203,9 @@ pub async fn list_local_claude_sessions(
             if !is_uuid_like(&session_id) || excluded.contains(session_id.as_str()) {
                 continue;
             }
-            let Ok(metadata) = entry.metadata() else { continue };
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
             let updated_at = metadata
                 .modified()
                 .ok()
@@ -754,7 +332,7 @@ pub(crate) enum SessionContent {
 /// 解析会话正文（回放与全文搜索共用同一条路径 —— 搜索里能命中的，就是回放里能看到的）。
 ///
 /// 吃行迭代器而不是 `&str`：长会话文件能有几百 MB，`read_to_string` 一次性进内存会直接把
-/// 进程顶爆；调用方用 BufReader 逐行喂进来。格式探测看前 10 个非空行，探完接回迭代器继续。
+/// 进程顶爆；调用方用 BufReader 逐行喂进来。
 fn parse_session_messages<I, S>(lines: I) -> Vec<SessionMessage>
 where
     I: Iterator<Item = S>,
@@ -762,14 +340,8 @@ where
 {
     let mut non_empty = lines.filter(|l| !l.as_ref().trim().is_empty());
     let head: Vec<S> = non_empty.by_ref().take(10).collect();
-    let head_refs: Vec<&str> = head.iter().map(|s| s.as_ref()).collect();
-    let codex_format = is_codex_format(&head_refs);
     let all = head.into_iter().chain(non_empty);
-    let mut messages = if codex_format {
-        parse_codex_session(all)
-    } else {
-        parse_claude_session(all)
-    };
+    let mut messages = parse_claude_session(all);
 
     // 回放只呈现「双方的对话」：工具调用与思考块在解析出口就丢掉——它们往往占会话文件的
     // 绝大部分（一次 bash 的 stdout 就能顶几十条消息），前端不渲染却要照样跨 IPC 传一遍。
@@ -809,7 +381,8 @@ static SESSION_TEXT_CACHE: std::sync::OnceLock<
     parking_lot::Mutex<std::collections::HashMap<String, (u64, String)>>,
 > = std::sync::OnceLock::new();
 
-fn session_text_cache() -> &'static parking_lot::Mutex<std::collections::HashMap<String, (u64, String)>> {
+fn session_text_cache(
+) -> &'static parking_lot::Mutex<std::collections::HashMap<String, (u64, String)>> {
     SESSION_TEXT_CACHE.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -869,18 +442,8 @@ fn is_allowed_session_search_path(canonical: &Path) -> bool {
     if canonical.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
         return false;
     }
-    // Codex 既可能在家目录，也可能在项目内的 .codex/sessions 下。
-    if canonical.ancestors().any(|dir| {
-        dir.file_name().and_then(|name| name.to_str()) == Some("sessions")
-            && dir
-                .parent()
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                == Some(".codex")
-    }) {
-        return true;
-    }
-    let global_roots = [crate::platform::home_dir().map(|home| home.join(".claude").join("projects"))];
+    let global_roots =
+        [crate::platform::home_dir().map(|home| home.join(".claude").join("projects"))];
     global_roots.into_iter().flatten().any(|root| {
         root.canonicalize()
             .map(|root| canonical.starts_with(root))
@@ -931,18 +494,6 @@ pub async fn search_session_texts(
     .map_err(|e| format!("search_session_texts panicked: {e}"))?
 }
 
-fn is_codex_format(lines: &[&str]) -> bool {
-    for line in lines.iter().take(10) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
-            match val.get("type").and_then(|v| v.as_str()) {
-                Some("session_meta") | Some("event_msg") => return true,
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
 /// 同一条消息可能在 JSONL 里落好几行 —— Claude Code 是**流式/按 content block 分次**
 /// 写盘的，那些行的 `message.id` 相同、正文重复。以前逐行 push，回放 / 复制会话 /
 /// 导出 markdown 就会把同一段显示好几遍（实测某个会话：15434 条 assistant 里
@@ -982,9 +533,7 @@ fn push_claude_message(
     }
 }
 
-fn parse_claude_session<S: AsRef<str>>(
-    lines: impl IntoIterator<Item = S>,
-) -> Vec<SessionMessage> {
+fn parse_claude_session<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> Vec<SessionMessage> {
     let mut messages = Vec::new();
     let mut seen: std::collections::HashMap<(String, String), usize> =
         std::collections::HashMap::new();
@@ -1068,9 +617,7 @@ fn unwrap_pasted_content(text: &str) -> String {
 
 fn claude_user_content(content: Option<&serde_json::Value>) -> Vec<SessionContent> {
     match content {
-        Some(serde_json::Value::String(s))
-            if !s.trim().is_empty() && !is_plumbing_user_text(s) =>
-        {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() && !is_plumbing_user_text(s) => {
             vec![SessionContent::Text {
                 text: unwrap_pasted_content(s),
             }]
@@ -1138,130 +685,6 @@ fn claude_assistant_blocks(blocks: &[serde_json::Value]) -> Vec<SessionContent> 
     parts
 }
 
-fn parse_codex_session<S: AsRef<str>>(
-    lines: impl IntoIterator<Item = S>,
-) -> Vec<SessionMessage> {
-    let mut messages: Vec<SessionMessage> = Vec::new();
-
-    for line in lines {
-        let line = line.as_ref();
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let event_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let payload = val.get("payload");
-
-        match event_type {
-            "event_msg" => {
-                let payload_type = payload
-                    .and_then(|p| p.get("type"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if payload_type == "user_message" {
-                    let text = payload
-                        .and_then(|p| p.get("message"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if !text.trim().is_empty() {
-                        messages.push(SessionMessage {
-                            role: "user".to_string(),
-                            content: vec![SessionContent::Text {
-                                text: text.to_string(),
-                            }],
-                        });
-                    }
-                }
-            }
-            "response_item" => {
-                let payload_type = payload
-                    .and_then(|p| p.get("type"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-
-                match payload_type {
-                    "message" => {
-                        let role = payload
-                            .and_then(|p| p.get("role"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        if role != "assistant" {
-                            continue;
-                        }
-                        let parts: Vec<SessionContent> = payload
-                            .and_then(|p| p.get("content"))
-                            .and_then(|v| v.as_array())
-                            .map(|blocks| {
-                                blocks
-                                    .iter()
-                                    .filter_map(|b| {
-                                        let t = b.get("type").and_then(|v| v.as_str())?;
-                                        if matches!(t, "output_text" | "text") {
-                                            let text = b.get("text").and_then(|v| v.as_str())?;
-                                            if !text.trim().is_empty() {
-                                                return Some(SessionContent::Text {
-                                                    text: text.to_string(),
-                                                });
-                                            }
-                                        }
-                                        None
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if !parts.is_empty() {
-                            if messages.last().map(|m| m.role.as_str()) == Some("assistant") {
-                                messages.last_mut().unwrap().content.extend(parts);
-                            } else {
-                                messages.push(SessionMessage {
-                                    role: "assistant".to_string(),
-                                    content: parts,
-                                });
-                            }
-                        }
-                    }
-                    "function_call" => {
-                        let call_id = payload
-                            .and_then(|p| p.get("call_id"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let name = payload
-                            .and_then(|p| p.get("name"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let raw = payload
-                            .and_then(|p| p.get("arguments"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("{}");
-                        let input = serde_json::from_str::<serde_json::Value>(raw)
-                            .ok()
-                            .and_then(|v| serde_json::to_string_pretty(&v).ok())
-                            .unwrap_or_else(|| raw.to_string());
-                        let part = SessionContent::ToolUse {
-                            id: call_id,
-                            name,
-                            input,
-                        };
-                        if messages.last().map(|m| m.role.as_str()) == Some("assistant") {
-                            messages.last_mut().unwrap().content.push(part);
-                        } else {
-                            messages.push(SessionMessage {
-                                role: "assistant".to_string(),
-                                content: vec![part],
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-
-    messages
-}
-
 // ── 会话摘要提取（供任务命名等上下文感知功能复用） ─────────────────────────────
 
 /// 摘要提取允许读取的最大会话文件尺寸。超过该值直接返回 None，
@@ -1274,15 +697,13 @@ const MAX_SESSION_LINES_FOR_SUMMARY: usize = 20_000;
 
 /// 校验前端传入的 session_path 是否合法：
 /// - 必须绝对路径且文件存在
-/// - canonicalize 后必须位于该 agent 允许的 session 根目录之内
-///   （Claude: `~/.claude/projects/<encoded-project>/`；
-///    Codex: `<project_path>/.codex/sessions/` 或 `~/.codex/sessions/`）
+/// - canonicalize 后必须位于 Claude 允许的 session 根目录之内
+///   （`~/.claude/projects/<encoded-project>/`）
 ///
 /// 这一关把死路径遍历——任意 `*.jsonl` 文件都不能被读取。
 pub(crate) fn validate_session_path(
     session_path: &str,
     project_path: &str,
-    is_codex: bool,
 ) -> Result<PathBuf, String> {
     let path = Path::new(session_path);
     if !path.is_absolute() {
@@ -1295,25 +716,15 @@ pub(crate) fn validate_session_path(
         return Err("Session path is not a regular file".into());
     }
 
-    let allowed_roots: Vec<PathBuf> = if is_codex {
-        codex_sessions_roots(project_path)
-            .into_iter()
-            .filter_map(|p| p.canonicalize().ok())
-            .collect()
-    } else {
-        claude_sessions_dir_for_project(project_path)
-            .and_then(|p| p.canonicalize().ok())
-            .into_iter()
-            .collect()
-    };
+    let allowed_roots: Vec<PathBuf> = claude_sessions_dir_for_project(project_path)
+        .and_then(|p| p.canonicalize().ok())
+        .into_iter()
+        .collect();
 
     if allowed_roots.is_empty() {
         return Err("No allowed session roots are available for this agent".into());
     }
-    if allowed_roots
-        .iter()
-        .any(|root| canonical.starts_with(root))
-    {
+    if allowed_roots.iter().any(|root| canonical.starts_with(root)) {
         Ok(canonical)
     } else {
         Err(format!(
@@ -1360,11 +771,7 @@ pub(crate) fn extract_session_summary_text(
     let lines = head;
     let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
 
-    let messages = if is_codex_format(&line_refs) {
-        parse_codex_session(&line_refs)
-    } else {
-        parse_claude_session(&line_refs)
-    };
+    let messages = parse_claude_session(&line_refs);
 
     let formatted: Vec<String> = messages
         .iter()
@@ -1423,7 +830,7 @@ pub(crate) fn extract_session_summary_text(
 /// - tool_use：长任务里能凑出几十上百次 Read/Bash，很容易把预算挤爆，
 ///             把真正有信号的对话文本挤到尾部裁剪窗口外。
 /// - thinking：不属于"实际成果"，模型自言自语对命名无价值。
-/// - tool_result：上游 parse_codex_session / parse_claude_session 已不会输出。
+/// - tool_result：上游 parse_claude_session 已不会输出。
 fn format_message_for_summary(msg: &SessionMessage) -> Option<String> {
     let role = match msg.role.as_str() {
         "user" => "[user]",
@@ -1557,20 +964,6 @@ fn slug_matches_session_file(path: &Path, slug: &str) -> bool {
     false
 }
 
-fn find_codex_session_file(session_id: &str, project_path: &str) -> Option<PathBuf> {
-    let suffix = format!("-{}.jsonl", session_id);
-    let files = collect_session_files_from_roots(&codex_sessions_roots(project_path));
-    files
-        .into_iter()
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.ends_with(&suffix))
-                .unwrap_or(false)
-        })
-        .max_by_key(|p| session_modified_at(p))
-}
-
 // ── /status-based session discovery ──────────────────────────────────────────
 
 /// 从 Claude Code 的 `/status` 输出中提取 Session ID。
@@ -1586,40 +979,17 @@ fn extract_claude_status_session_id(output: &str) -> Option<String> {
         .chars()
         .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
         .collect();
-    if is_uuid_like(&id) { Some(id) } else { None }
-}
-
-/// 从 Codex 的 `/status` 输出中提取 Session ID。
-/// 输出示例: "│  Session:                     019d247a-2a83-76f3-b5c6-e4a59955af3f  │"
-///
-/// Codex renders /status using cursor-positioning escape sequences, which collapse
-/// multiple lines into one after ANSI stripping (same issue as Claude Code).
-/// Use find() instead of line-by-line matching to handle both cases.
-fn extract_codex_status_session_id(output: &str) -> Option<String> {
-    let clean = strip_ansi(output);
-    // 先过滤掉盒状边框字符，再用 find() 搜索 "Session:" 关键词，
-    // 避免光标定位序列导致多行塌缩成一行后 lines() 无法匹配的问题
-    let stripped: String = clean
-        .chars()
-        .filter(|c| !matches!(*c, '│' | '╭' | '╰' | '─' | '╮' | '╯' | '├' | '┤'))
-        .collect();
-    let pos = stripped.find("Session:")?;
-    let after = stripped[pos + "Session:".len()..].trim_start();
-    let id: String = after
-        .chars()
-        .take_while(|c| c.is_ascii_hexdigit() || *c == '-')
-        .collect();
-    if is_uuid_like(&id) { Some(id) } else { None }
+    if is_uuid_like(&id) {
+        Some(id)
+    } else {
+        None
+    }
 }
 
 /// 轮询最多 5 秒，直到会话文件出现。
-fn wait_for_session_file(session_id: &str, project_path: &str, is_codex: bool) -> Option<PathBuf> {
+fn wait_for_session_file(session_id: &str, project_path: &str) -> Option<PathBuf> {
     for _ in 0..50 {
-        let path = if is_codex {
-            find_codex_session_file(session_id, project_path)
-        } else {
-            find_claude_session_file(session_id, project_path)
-        };
+        let path = find_claude_session_file(session_id, project_path);
         if path.is_some() {
             return path;
         }
@@ -1634,9 +1004,8 @@ pub(crate) fn register_and_watch_session(
     task_id: &str,
     session_id: &str,
     project_path: &str,
-    is_codex: bool,
 ) {
-    let path = match wait_for_session_file(session_id, project_path, is_codex) {
+    let path = match wait_for_session_file(session_id, project_path) {
         Some(p) => p,
         None => return,
     };
@@ -1646,26 +1015,15 @@ pub(crate) fn register_and_watch_session(
         return;
     }
 
-    if is_codex {
-        let tm = app.state::<TaskManager>();
-        tm.codex_sessions.lock().insert(
-            task_id.to_string(),
-            CodexSessionInfo {
-                session_id: session_id.to_string(),
-                session_path: path_string.clone(),
-            },
-        );
-    } else {
-        let tm = app.state::<TaskManager>();
-        tm.claude_sessions.lock().insert(
-            task_id.to_string(),
-            ClaudeSessionInfo {
-                session_id: session_id.to_string(),
-                session_path: path_string.clone(),
-                is_placeholder: false,
-            },
-        );
-    }
+    let tm = app.state::<TaskManager>();
+    tm.claude_sessions.lock().insert(
+        task_id.to_string(),
+        ClaudeSessionInfo {
+            session_id: session_id.to_string(),
+            session_path: path_string.clone(),
+            is_placeholder: false,
+        },
+    );
 
     let _ = app.emit(
         "task-session",
@@ -1678,66 +1036,21 @@ pub(crate) fn register_and_watch_session(
 
     let app_clone = app.clone();
     let tid = task_id.to_string();
-    if is_codex {
-        let pp = PathBuf::from(project_path);
-        thread::spawn(move || watch_codex_session(app_clone, tid, path, pp));
-    } else {
-        thread::spawn(move || watch_claude_session(app_clone, tid, path));
-    }
+    thread::spawn(move || watch_claude_session(app_clone, tid, path));
 }
 
 /// 监听 PTY 输出流，通过 `/status` 响应获取 Session ID。
-/// Claude 启动后 1.5 秒发送 `/status`；Codex 则在收到首个输出后再等待 1 秒，
-/// 避免 session 尚未创建时过早查询。
-fn should_send_status_command(
-    status_sent: bool,
-    is_codex: bool,
-    start_elapsed: Duration,
-    first_output_elapsed: Option<Duration>,
-) -> bool {
-    if status_sent {
-        return false;
-    }
-
-    if is_codex {
-        first_output_elapsed
-            .map(|elapsed| elapsed >= Duration::from_secs(1))
-            .unwrap_or(false)
-            // 兜底：若 Codex 长时间无输出，也不要无限等待
-            || start_elapsed >= Duration::from_secs(8)
-    } else {
-        start_elapsed >= Duration::from_millis(1500)
-    }
+/// Claude 启动后 1.5 秒发送 `/status`。
+fn should_send_status_command(status_sent: bool, start_elapsed: Duration) -> bool {
+    !status_sent && start_elapsed >= Duration::from_millis(1500)
 }
 
-fn send_status_command(app: &AppHandle, task_id: &str, is_codex: bool) {
-    if is_codex {
-        // Codex 有自动补全菜单，需先输入 /status 触发菜单，
-        // 再延迟发送 \r 选中执行；两次写入之间释放锁，避免长时间持锁
-        {
-            let tm = app.state::<TaskManager>();
-            let mut writers = tm.pty_writers.lock();
-            if let Some(writer) = writers.get_mut(task_id) {
-                let _ = writer.write_all(b"/status");
-                let _ = writer.flush();
-            }
-        }
-        thread::sleep(Duration::from_millis(100));
-        {
-            let tm = app.state::<TaskManager>();
-            let mut writers = tm.pty_writers.lock();
-            if let Some(writer) = writers.get_mut(task_id) {
-                let _ = writer.write_all(b"\r");
-                let _ = writer.flush();
-            }
-        }
-    } else {
-        let tm = app.state::<TaskManager>();
-        let mut writers = tm.pty_writers.lock();
-        if let Some(writer) = writers.get_mut(task_id) {
-            let _ = writer.write_all(b"/status\r");
-            let _ = writer.flush();
-        }
+fn send_status_command(app: &AppHandle, task_id: &str) {
+    let tm = app.state::<TaskManager>();
+    let mut writers = tm.pty_writers.lock();
+    if let Some(writer) = writers.get_mut(task_id) {
+        let _ = writer.write_all(b"/status\r");
+        let _ = writer.flush();
     }
 }
 
@@ -1838,8 +1151,7 @@ fn spawn_claude_lazy_session_attach(
 }
 
 /// 监听 PTY 输出流，通过 `/status` 响应获取 Session ID。
-/// Claude 启动后 1.5 秒发送 `/status`；Codex 则在收到首个输出后再等待 1 秒，
-/// 避免 session 尚未创建时过早查询。
+/// Claude 启动后 1.5 秒发送 `/status`。
 ///
 /// 当 `pre_session_id` 为 `Some` 时（Claude >= 2.1.87），跳过 `/status` 发现，
 /// 直接使用预置 session id 注册会话文件。若文件在超时内未出现，自动回退到 `/status` 流程。
@@ -1847,7 +1159,6 @@ pub(crate) fn spawn_status_session_watcher(
     app: AppHandle,
     task_id: String,
     project_path: String,
-    is_codex: bool,
     rx: mpsc::Receiver<String>,
     pre_session_id: Option<String>,
     prompt_empty: bool,
@@ -1857,7 +1168,7 @@ pub(crate) fn spawn_status_session_watcher(
     // 走标准路径 wait_for_session_file 必然超时；这里直接用预生成 UUID 立刻广播，
     // 后台再无限等文件出现后 attach 监听。
     if let Some(ref sid) = pre_session_id {
-        if !is_codex && prompt_empty {
+        if prompt_empty {
             spawn_claude_lazy_session_attach(app, task_id, sid.clone(), project_path);
             return;
         }
@@ -1865,138 +1176,117 @@ pub(crate) fn spawn_status_session_watcher(
 
     // ── Claude >= 2.1.87 快速路径：预置 session id，不发 /status ──
     if let Some(ref sid) = pre_session_id {
-        if !is_codex {
-            let app2 = app.clone();
-            let tid2 = task_id.clone();
-            let pp2 = project_path.clone();
-            let sid2 = sid.clone();
-            thread::spawn(move || {
-                // 等待 Claude 创建 session 文件，最长 10 秒
-                register_and_watch_session(&app2, &tid2, &sid2, &pp2, false);
+        let app2 = app.clone();
+        let tid2 = task_id.clone();
+        let pp2 = project_path.clone();
+        let sid2 = sid.clone();
+        thread::spawn(move || {
+            // 等待 Claude 创建 session 文件，最长 10 秒
+            register_and_watch_session(&app2, &tid2, &sid2, &pp2);
 
-                // 如果 register_and_watch_session 无法找到文件（内部 wait_for_session_file 超时），
-                // 检查是否已经成功注册；若未注册则回退到旧的 /status 流程。
-                let registered = {
-                    let tm = app2.state::<TaskManager>();
-                    let sessions = tm.claude_sessions.lock();
-                    sessions
-                        .get(&tid2)
-                        .map(|info| !info.session_path.is_empty())
-                        .unwrap_or(false)
-                };
-                if registered {
-                    return; // 成功，rx 仍会被 drop 但不影响 pty_reader
-                }
+            // 如果 register_and_watch_session 无法找到文件（内部 wait_for_session_file 超时），
+            // 检查是否已经成功注册；若未注册则回退到旧的 /status 流程。
+            let registered = {
+                let tm = app2.state::<TaskManager>();
+                let sessions = tm.claude_sessions.lock();
+                sessions
+                    .get(&tid2)
+                    .map(|info| !info.session_path.is_empty())
+                    .unwrap_or(false)
+            };
+            if registered {
+                return; // 成功，rx 仍会被 drop 但不影响 pty_reader
+            }
 
-                // 回退：启动旧的 /status 流程
-                run_status_session_watcher(app2, tid2, pp2, false, rx);
-            });
-            return;
-        }
+            // 回退：启动旧的 /status 流程
+            run_status_session_watcher(app2, tid2, pp2, rx);
+        });
+        return;
     }
 
-    // ── 原始路径：Codex 或 Claude < 2.1.87 ──
+    // ── 原始路径：Claude < 2.1.87 ──
     thread::spawn(move || {
-        run_status_session_watcher(app, task_id, project_path, is_codex, rx);
+        run_status_session_watcher(app, task_id, project_path, rx);
     });
 }
 
-/// 旧的 /status 轮询流程：Codex 始终走此路径，Claude < 2.1.87 也走此路径。
+/// 旧的 /status 轮询流程：Claude < 2.1.87 走此路径。
 fn run_status_session_watcher(
     app: AppHandle,
     task_id: String,
     project_path: String,
-    is_codex: bool,
     rx: mpsc::Receiver<String>,
 ) {
-        let start_time = Instant::now();
-        let mut status_sent = false;
-        let mut status_sent_at: Option<Instant> = None;
-        let mut status_send_count: u32 = 0;
-        let mut first_output_at = None;
-        let mut accumulated = String::new();
-        // 发送 /status 后的独立缓冲，避免大量输出将 /status 响应挤出裁剪窗口
-        let mut status_response_buf = String::new();
-        let mut collecting_response = false;
+    let start_time = Instant::now();
+    let mut status_sent = false;
+    let mut status_sent_at: Option<Instant> = None;
+    let mut status_send_count: u32 = 0;
+    let mut accumulated = String::new();
+    // 发送 /status 后的独立缓冲，避免大量输出将 /status 响应挤出裁剪窗口
+    let mut status_response_buf = String::new();
+    let mut collecting_response = false;
 
-        loop {
-            if !is_task_active(&app, &task_id) {
-                break;
-            }
+    loop {
+        if !is_task_active(&app, &task_id) {
+            break;
+        }
 
-            let should_send_status = should_send_status_command(
-                status_sent,
-                is_codex,
-                start_time.elapsed(),
-                first_output_at.map(|instant: Instant| instant.elapsed()),
-            );
+        let should_send_status = should_send_status_command(status_sent, start_time.elapsed());
 
-            // 首次发送或重试：若已发送但 3 秒内未提取到 Session ID，则再发一次。
-            // Codex 在 session 创建前 /status 不含 Session 字段，需要在任务真正开始后重试。
-            // 最多重试 5 次（含首次发送），避免对长时间无法解析的任务持续干扰 PTY 输入流。
-            let should_retry = status_sent
-                && status_send_count < 5
-                && status_sent_at
-                    .map(|t| t.elapsed() >= Duration::from_secs(3))
-                    .unwrap_or(false);
+        // 首次发送或重试：若已发送但 3 秒内未提取到 Session ID，则再发一次。
+        // 最多重试 5 次（含首次发送），避免对长时间无法解析的任务持续干扰 PTY 输入流。
+        let should_retry = status_sent
+            && status_send_count < 5
+            && status_sent_at
+                .map(|t| t.elapsed() >= Duration::from_secs(3))
+                .unwrap_or(false);
 
-            if should_send_status || should_retry {
-                status_sent = true;
-                status_send_count += 1;
-                status_sent_at = Some(Instant::now());
-                collecting_response = true;
-                status_response_buf.clear();
-                send_status_command(&app, &task_id, is_codex);
-            }
+        if should_send_status || should_retry {
+            status_sent = true;
+            status_send_count += 1;
+            status_sent_at = Some(Instant::now());
+            collecting_response = true;
+            status_response_buf.clear();
+            send_status_command(&app, &task_id);
+        }
 
-            match rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(chunk) => {
-                    if is_codex && first_output_at.is_none() {
-                        first_output_at = Some(Instant::now());
-                    }
-                    accumulated.push_str(&chunk);
-                    // 限制缓冲区大小，防止内存占用过大
-                    if accumulated.len() > 65536 {
-                        let trim = accumulated.len() - 32768;
-                        accumulated.drain(..trim);
-                    }
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(chunk) => {
+                accumulated.push_str(&chunk);
+                // 限制缓冲区大小，防止内存占用过大
+                if accumulated.len() > 65536 {
+                    let trim = accumulated.len() - 32768;
+                    accumulated.drain(..trim);
+                }
 
-                    // /status 发送后，额外收集响应到独立缓冲（最多 8KB），
-                    // 避免主缓冲裁剪把 Session ID 丢掉
-                    if collecting_response {
-                        status_response_buf.push_str(&chunk);
-                        if status_response_buf.len() > 8192 {
-                            collecting_response = false;
-                        }
-                    }
-
-                    let session_id = if is_codex {
-                        extract_codex_status_session_id(&status_response_buf)
-                            .or_else(|| extract_codex_status_session_id(&accumulated))
-                    } else {
-                        extract_claude_status_session_id(&status_response_buf)
-                            .or_else(|| extract_claude_status_session_id(&accumulated))
-                    };
-
-                    if let Some(sid) = session_id {
-                        register_and_watch_session(&app, &task_id, &sid, &project_path, is_codex);
-                        // Claude Code 的 /status 以全屏面板形式展示，需发送 ESC 关闭；
-                        // Codex 无此面板，无需处理
-                        if !is_codex {
-                            let tm = app.state::<TaskManager>();
-                            let mut writers = tm.pty_writers.lock();
-                            if let Some(writer) = writers.get_mut(&task_id) {
-                                let _ = writer.write_all(b"\x1b");
-                                let _ = writer.flush();
-                            }
-                        }
-                        break;
+                // /status 发送后，额外收集响应到独立缓冲（最多 8KB），
+                // 避免主缓冲裁剪把 Session ID 丢掉
+                if collecting_response {
+                    status_response_buf.push_str(&chunk);
+                    if status_response_buf.len() > 8192 {
+                        collecting_response = false;
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+
+                let session_id = extract_claude_status_session_id(&status_response_buf)
+                    .or_else(|| extract_claude_status_session_id(&accumulated));
+
+                if let Some(sid) = session_id {
+                    register_and_watch_session(&app, &task_id, &sid, &project_path);
+                    // Claude Code 的 /status 以全屏面板形式展示，需发送 ESC 关闭
+                    let tm = app.state::<TaskManager>();
+                    let mut writers = tm.pty_writers.lock();
+                    if let Some(writer) = writers.get_mut(&task_id) {
+                        let _ = writer.write_all(b"\x1b");
+                        let _ = writer.flush();
+                    }
+                    break;
+                }
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
 }
 
 /// 供 `resume_task` 使用：根据已知的 session_id 查找会话文件并开始监视。
@@ -2005,10 +1295,9 @@ pub(crate) fn spawn_resume_session_watcher(
     task_id: String,
     project_path: String,
     session_id: String,
-    is_codex: bool,
 ) {
     thread::spawn(move || {
-        register_and_watch_session(&app, &task_id, &session_id, &project_path, is_codex);
+        register_and_watch_session(&app, &task_id, &session_id, &project_path);
     });
 }
 
@@ -2037,18 +1326,11 @@ pub struct ExportTaskMeta {
 pub async fn export_session_markdown(
     session_path: String,
     project_path: String,
-    is_codex: bool,
     output_path: String,
     task_meta: ExportTaskMeta,
 ) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        export_session_markdown_inner(
-            &session_path,
-            &project_path,
-            is_codex,
-            &output_path,
-            &task_meta,
-        )
+        export_session_markdown_inner(&session_path, &project_path, &output_path, &task_meta)
     })
     .await
     .map_err(|e| format!("Join error: {}", e))?
@@ -2057,15 +1339,14 @@ pub async fn export_session_markdown(
 fn export_session_markdown_inner(
     session_path: &str,
     project_path: &str,
-    is_codex: bool,
     output_path: &str,
     meta: &ExportTaskMeta,
 ) -> Result<(), String> {
-    let canonical = validate_session_path(session_path, project_path, is_codex)?;
+    let canonical = validate_session_path(session_path, project_path)?;
     let canonical_out = validate_export_output_path(output_path)?;
 
-    let metadata = fs::metadata(&canonical)
-        .map_err(|e| format!("Cannot read session metadata: {}", e))?;
+    let metadata =
+        fs::metadata(&canonical).map_err(|e| format!("Cannot read session metadata: {}", e))?;
     if metadata.len() > MAX_SESSION_BYTES_FOR_EXPORT {
         return Err(format!(
             "Session file is too large to export ({} MB > {} MB limit)",
@@ -2076,8 +1357,8 @@ fn export_session_markdown_inner(
 
     // 按行读取 JSONL：避免 `read_to_string` 的整段 String 与行切片双份持有。
     // 导出文件有大小上限，这里保留逐行 I/O 错误并集中收集，内存占用有界。
-    let session_file = File::open(&canonical)
-        .map_err(|e| format!("Cannot open session file: {}", e))?;
+    let session_file =
+        File::open(&canonical).map_err(|e| format!("Cannot open session file: {}", e))?;
     let mut lines: Vec<String> = Vec::new();
     for line in BufReader::new(session_file).lines() {
         let line = line.map_err(|e| format!("Cannot read session file: {}", e))?;
@@ -2086,15 +1367,11 @@ fn export_session_markdown_inner(
         }
     }
     let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let messages = if is_codex_format(&line_refs) {
-        parse_codex_session(&line_refs)
-    } else {
-        parse_claude_session(&line_refs)
-    };
+    let messages = parse_claude_session(&line_refs);
 
     // 直接写到 BufWriter，避免先构建一整段 Markdown String 再 write。
-    let out_file = File::create(&canonical_out)
-        .map_err(|e| format!("Cannot create markdown file: {}", e))?;
+    let out_file =
+        File::create(&canonical_out).map_err(|e| format!("Cannot create markdown file: {}", e))?;
     let mut writer = BufWriter::new(out_file);
     write_export_markdown(&mut writer, meta, &messages)
         .map_err(|e| format!("Cannot write markdown file: {}", e))?;
@@ -2157,7 +1434,11 @@ fn write_export_markdown<W: Write>(
     // Metadata
     writeln!(out, "## Metadata\n")?;
     writeln!(out, "- **Agent**: {}", sanitize_md_inline(&meta.agent))?;
-    writeln!(out, "- **Created**: {}", format_timestamp_ms(meta.created_at))?;
+    writeln!(
+        out,
+        "- **Created**: {}",
+        format_timestamp_ms(meta.created_at)
+    )?;
     if let Some(sid) = &meta.session_id {
         if !sid.is_empty() {
             writeln!(out, "- **Session ID**: `{}`", sanitize_md_code_span(sid))?;
@@ -2176,11 +1457,7 @@ fn write_export_markdown<W: Write>(
     }
     if let Some(reason) = &meta.failure_reason {
         if !reason.is_empty() {
-            writeln!(
-                out,
-                "- **Failure reason**: {}",
-                sanitize_md_inline(reason)
-            )?;
+            writeln!(out, "- **Failure reason**: {}", sanitize_md_inline(reason))?;
         }
     }
     writeln!(out)?;
@@ -2288,15 +1565,16 @@ mod tests {
 
     #[test]
     fn session_search_path_requires_agent_session_directory() {
-        assert!(is_allowed_session_search_path(Path::new(
-            "/tmp/project/.codex/sessions/2026/10/session.jsonl"
-        )));
+        let home = crate::platform::home_dir().expect("home dir");
+        assert!(is_allowed_session_search_path(
+            &home.join(".claude/projects/p/session.jsonl")
+        ));
         assert!(!is_allowed_session_search_path(Path::new(
-            "/tmp/project/.codex/other/session.jsonl"
+            "/tmp/project/.other-agent/sessions/2026/10/session.jsonl"
         )));
-        assert!(!is_allowed_session_search_path(Path::new(
-            "/tmp/project/.codex/sessions/session.txt"
-        )));
+        assert!(!is_allowed_session_search_path(
+            &home.join(".claude/projects/p/session.txt")
+        ));
     }
 
     #[test]
@@ -2360,156 +1638,22 @@ mod tests {
 
     #[test]
     fn extract_claude_status_session_id_returns_none_when_absent() {
-        assert_eq!(extract_claude_status_session_id("no session info here"), None);
-    }
-
-    #[test]
-    fn extract_codex_status_session_id_from_status_output() {
-        let output = "\r\n│  Session:                     019d247a-2a83-76f3-b5c6-e4a59955af3f                                │\r\n";
         assert_eq!(
-            extract_codex_status_session_id(output),
-            Some("019d247a-2a83-76f3-b5c6-e4a59955af3f".to_string())
+            extract_claude_status_session_id("no session info here"),
+            None
         );
-    }
-
-    #[test]
-    fn extract_codex_status_session_id_with_ansi() {
-        let output = "\x1b[0m\r\n\u{2502}  Session:                     019d0a3e-3cf7-7513-b7de-e3e9bc6c7f4d  \u{2502}\r\n\x1b[0m";
-        assert_eq!(
-            extract_codex_status_session_id(output),
-            Some("019d0a3e-3cf7-7513-b7de-e3e9bc6c7f4d".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_codex_status_session_id_cursor_positioned() {
-        // Codex renders /status using cursor-positioning sequences; after ANSI stripping
-        // all content collapses onto one line with no \r\n separators — same as Claude Code.
-        let output = "\x1b[1;1H  OpenAI Codex (v0.116.0)\x1b[3;1H  Session:                     019d28df-14c0-7d03-8209-07dd4ae22cd1\x1b[4;1H  Context window:  100% left";
-        assert_eq!(
-            extract_codex_status_session_id(output),
-            Some("019d28df-14c0-7d03-8209-07dd4ae22cd1".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_codex_status_session_id_returns_none_when_absent() {
-        assert_eq!(extract_codex_status_session_id("no session info here"), None);
-    }
-
-    #[test]
-    fn codex_status_waits_for_first_output_then_one_second() {
-        assert!(!should_send_status_command(
-            false,
-            true,
-            Duration::from_secs(2),
-            None,
-        ));
-        assert!(!should_send_status_command(
-            false,
-            true,
-            Duration::from_millis(2200),
-            Some(Duration::from_millis(900)),
-        ));
-        assert!(should_send_status_command(
-            false,
-            true,
-            Duration::from_millis(2200),
-            Some(Duration::from_secs(1)),
-        ));
-    }
-
-    #[test]
-    fn codex_status_has_global_timeout_fallback() {
-        assert!(should_send_status_command(
-            false,
-            true,
-            Duration::from_secs(8),
-            None,
-        ));
     }
 
     #[test]
     fn claude_status_keeps_original_delay() {
         assert!(!should_send_status_command(
             false,
-            false,
-            Duration::from_millis(1499),
-            None,
+            Duration::from_millis(1499)
         ));
         assert!(should_send_status_command(
             false,
-            false,
-            Duration::from_millis(1500),
-            None,
+            Duration::from_millis(1500)
         ));
-    }
-
-    #[test]
-    fn read_only_command_detection_is_conservative() {
-        assert!(looks_like_read_only_command("pwd && rg -n session src"));
-        assert!(looks_like_read_only_command(
-            "sed -n '1,120p' src-tauri/src/lib.rs"
-        ));
-        assert!(!looks_like_read_only_command(
-            "cargo test --manifest-path src-tauri/Cargo.toml"
-        ));
-        assert!(!looks_like_read_only_command("echo hello > out.txt"));
-    }
-
-    #[test]
-    fn powershell_read_only_commands_are_treated_as_safe() {
-        assert!(looks_like_read_only_command(
-            "Get-ChildItem -Force | Select-String -Pattern session"
-        ));
-        assert!(looks_like_read_only_command(
-            "Get-Content README.md | Select-Object -First 20"
-        ));
-        assert!(looks_like_read_only_command("git.exe status --short"));
-    }
-
-    #[test]
-    fn exec_command_confirmation_detection_matches_escalation_and_write_commands() {
-        assert!(exec_command_requires_confirmation(
-            r#"{"cmd":"rg -n session src","sandbox_permissions":"require_escalated"}"#
-        ));
-        assert!(exec_command_requires_confirmation(
-            r#"{"cmd":"cargo test --manifest-path src-tauri/Cargo.toml --lib"}"#
-        ));
-        assert!(!exec_command_requires_confirmation(
-            r#"{"cmd":"git status --short"}"#
-        ));
-    }
-
-    #[test]
-    fn apply_patch_confirmation_detection_only_flags_external_absolute_paths() {
-        let project_root = Path::new("/repo");
-
-        assert!(!apply_patch_requires_confirmation(
-            "*** Begin Patch\n*** Update File: src/main.rs\n*** End Patch",
-            project_root,
-        ));
-        assert!(!apply_patch_requires_confirmation(
-            "*** Begin Patch\n*** Update File: /repo/src/main.rs\n*** End Patch",
-            project_root,
-        ));
-        assert!(apply_patch_requires_confirmation(
-            "*** Begin Patch\n*** Update File: /tmp/outside.rs\n*** End Patch",
-            project_root,
-        ));
-    }
-
-    #[test]
-    fn final_assistant_question_is_treated_as_input_required() {
-        let payload = serde_json::json!({
-            "role": "assistant",
-            "phase": "final_answer",
-            "content": [
-                { "type": "output_text", "text": "继续按这个方案改吗？" }
-            ]
-        });
-
-        assert!(assistant_message_requests_user_input(Some(&payload)));
     }
 
     fn sample_meta() -> ExportTaskMeta {
@@ -2616,9 +1760,17 @@ mod tests {
         );
         // session_id / branch 在行内代码 span 里，反引号必须被替换掉
         assert!(md.contains("- **Session ID**: `abc'evil'123`"), "{}", md);
-        assert!(md.contains("- **Branch**: `feat/'branch` → `main`"), "{}", md);
+        assert!(
+            md.contains("- **Branch**: `feat/'branch` → `main`"),
+            "{}",
+            md
+        );
         // failure reason 的换行被折叠成单空格，不破坏列表项
-        assert!(md.contains("- **Failure reason**: first line second line"), "{}", md);
+        assert!(
+            md.contains("- **Failure reason**: first line second line"),
+            "{}",
+            md
+        );
     }
 
     #[test]
@@ -2630,10 +1782,9 @@ mod tests {
     #[test]
     fn validate_export_output_path_rejects_missing_parent() {
         // 极不可能存在的父目录
-        assert!(validate_export_output_path(
-            "/nonexistent-9c3a/__nezha_export_test__/out.md"
-        )
-        .is_err());
+        assert!(
+            validate_export_output_path("/nonexistent-9c3a/__nezha_export_test__/out.md").is_err()
+        );
     }
 
     #[test]
@@ -2683,9 +1834,14 @@ mod session_search_tests {
 
     #[test]
     fn session_search_text_caches_by_mtime() {
-        let path = write_temp_session("nezha-search-cache.jsonl", r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"第一版内容"}]}}"#);
+        let path = write_temp_session(
+            "nezha-search-cache.jsonl",
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"第一版内容"}]}}"#,
+        );
         let path_str = path.to_str().unwrap().to_string();
-        assert!(read_session_search_text(&path_str).unwrap().contains("第一版内容"));
+        assert!(read_session_search_text(&path_str)
+            .unwrap()
+            .contains("第一版内容"));
 
         // 改写文件（mtime 变）后要重新解析
         std::thread::sleep(std::time::Duration::from_millis(10));

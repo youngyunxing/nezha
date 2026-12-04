@@ -11,7 +11,7 @@ describe("effectiveTerminalScrollback", () => {
     expect(effectiveTerminalScrollback("claude", DEFAULT_TERMINAL_SCROLLBACK)).toBe(
       AGENT_TERMINAL_SCROLLBACK_FLOOR,
     );
-    expect(effectiveTerminalScrollback("codex", 500)).toBe(AGENT_TERMINAL_SCROLLBACK_FLOOR);
+    expect(effectiveTerminalScrollback("claude", 500)).toBe(AGENT_TERMINAL_SCROLLBACK_FLOOR);
     // 用户设置的上限（5000）也不该把 agent 终端的下限压下来
     expect(effectiveTerminalScrollback("claude", TERMINAL_SCROLLBACK_MAX)).toBe(
       AGENT_TERMINAL_SCROLLBACK_FLOOR,

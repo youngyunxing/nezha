@@ -41,8 +41,8 @@ export function sessionMessagesToText(
 }
 
 /**
- * 流转用的开场白：把源会话的上下文原样交给另一个 agent，并说明这是接手不是新任务。
- * 目标 agent 读不懂源会话的私有记录格式，所以只能靠这段文本接手。
+ * 流转用的开场白：把源会话的上下文原样交给新的 Claude Code 会话，并说明这是接手不是新任务。
+ * 新会话不直接加载源会话的私有记录，而是通过这段文本接手。
  */
 export function buildHandoffPrompt(options: {
   sourceLabel: string;

@@ -162,7 +162,7 @@ export function ProjectPage({
   /** 快捷创建按钮 */
   presets: TaskPreset[];
   onRunPreset: (preset: TaskPreset, repoPath: string) => void;
-  /** 把当前会话流转给另一个 agent（会话右下角）*/
+  /** 把当前会话流转到新的 Claude Code 会话（会话右下角）*/
   onHandoffTask: (taskId: string, options: HandoffOptions) => Promise<boolean>;
   /** 没有会话可续时重新开一个 */
   onRestartTask: (taskId: string) => void;

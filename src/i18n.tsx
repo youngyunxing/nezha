@@ -20,15 +20,14 @@ const translations: Record<string, string> = {
   "appSettings.fonts": "字体",
   "appSettings.hooks": "Hook 集成",
   "appSettings.hooks.description":
-    "Nezha 会向 Claude Code 与 Codex 的全局配置注入轻量 hook，用于获取更可靠的任务状态与会话关联。Hook 仅对 Nezha 启动的任务生效，从其它终端发起的调用不受影响。",
+    "Nezha 会向 Claude Code 的全局配置注入轻量 hook，用于获取更可靠的任务状态与会话关联。Hook 仅对 Nezha 启动的任务生效，从其它终端发起的调用不受影响。",
   "appSettings.hooks.nodeFound": "已检测到 Node:{path}",
   "appSettings.hooks.nodeMissing":
     "未在 PATH 中找到 Node。安装 Node 18+ 即可启用基于 hook 的任务状态与通知。",
   "appSettings.hooks.scriptPath": "Hook 脚本:{path}",
   "appSettings.hooks.claudeInstalled": "Claude Code hook 已安装",
   "appSettings.hooks.claudeMissing": "Claude Code hook 未安装",
-  "appSettings.hooks.codexInstalled": "Codex hook 已安装",
-  "appSettings.hooks.codexMissing": "Codex hook 未安装",
+
   "appSettings.hooks.effective": "已生效 — {agent} {detected} ≥ {min}",
   "appSettings.hooks.versionLow": "已回退轮询 — {agent} {detected} < {min}",
   "appSettings.hooks.error": "安装错误:{message}",
@@ -51,7 +50,7 @@ const translations: Record<string, string> = {
   "appSettings.terminalScrollbackHint":
     "每个任务终端最多保留的回滚行数,超出后旧行被丢弃。范围:500–5000,步长 500。仅对新打开的终端生效。",
   "appSettings.terminalScrollbackAgentEffective":
-    "agent 任务（Claude / Codex）实际按 {value} 行生效 —— 低于这条下限会截断长会话的历史。",
+    "agent 任务（Claude）实际按 {value} 行生效 —— 低于这条下限会截断长会话的历史。",
   "appSettings.terminalScrollbackWarning":
     "3000 行以上,内存与选区/复制耗时明显增加,多任务并发可能卡顿。",
   "appSettings.copyOnSelect": "框选自动复制",
@@ -65,9 +64,9 @@ const translations: Record<string, string> = {
   "appSettings.refreshVersions": "刷新版本",
   "appSettings.refreshing": "刷新中...",
   "appSettings.claudePath": "Claude Code 路径",
-  "appSettings.codexPath": "Codex 路径",
+
   "appSettings.claudePathHint": "留空则从系统 PATH 中使用 claude。",
-  "appSettings.codexPathHint": "留空则从系统 PATH 中使用 codex。",
+
   "appSettings.installedVersions": "已安装版本",
   "appSettings.versionsHint": "版本会从配置的可执行文件路径或系统 PATH 中检测。",
   "appSettings.claudeForceDefaultTui": "强制 Default TUI 模式",
@@ -232,8 +231,8 @@ const translations: Record<string, string> = {
     "把项目“{project}”从列表移除？\n\n任务和会话记录都不会删：正在跑的会话会先停掉，任务原样留在磁盘上，之后重新添加这个目录就都回来了。",
   "newTask.dialogTitle": "新建任务",
   "handoff.button": "流转会话",
-  "handoff.title": "流转到另一个智能体",
-  "handoff.description": "把当前会话（{source}）的上下文交给另一个 agent 接着做。跨 agent 没法恢复对方的会话记录，所以是把上下文原样写进新任务的提示词。",
+  "handoff.title": "流转到新会话",
+  "handoff.description": "把当前会话（{source}）的上下文交给新的 Claude Code 会话接着做。新任务通过提示词接手上下文，不直接恢复源会话记录。",
   "handoff.target": "交给谁",
   "handoff.context": "带上多少上下文",
   "handoff.contextAll": "全部会话",
@@ -295,7 +294,7 @@ const translations: Record<string, string> = {
   "preset.agent": "类型",
   "preset.command": "要执行的命令",
   "preset.commandPlaceholder": "比如 opencode、pnpm test",
-  "preset.commandHint": "留空 = 普通交互式终端。走终端方式创建的第三方 CLI 只有终端，没有 Nezha 的会话集成（状态、恢复、新回复都不跟踪）；要这些得做成 Claude/Codex 那样的类型。",
+  "preset.commandHint": "留空 = 普通交互式终端。走终端方式创建的第三方 CLI 只有终端，没有 Nezha 的会话集成（状态、恢复、新回复都不跟踪）；要这些得做成 Claude 那样的类型。",
   "preset.worktreeHint": "基于项目当前分支开独立副本",
   "preset.saved": "已保存快捷按钮「{name}」",
   "preset.deleted": "已删除快捷按钮",

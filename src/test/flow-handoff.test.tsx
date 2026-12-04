@@ -5,7 +5,7 @@ import { I18nProvider } from "../i18n";
 
 afterEach(cleanup);
 
-function renderHandoff(defaultTarget: "claude" | "codex") {
+function renderHandoff(defaultTarget: "claude") {
   render(
     <I18nProvider>
       <FlowHandoff
@@ -20,13 +20,13 @@ function renderHandoff(defaultTarget: "claude" | "codex") {
 }
 
 describe("流转会话的目标 agent", () => {
-  it("两个目标都在：Claude Code / Codex", () => {
-    expect(handoffTargets.map((target) => target.value)).toEqual(["claude", "codex"]);
-    expect(handoffTargets.map((target) => target.label)).toEqual(["Claude Code", "Codex"]);
+  it("目标只有 Claude Code", () => {
+    expect(handoffTargets.map((target) => target.value)).toEqual(["claude"]);
+    expect(handoffTargets.map((target) => target.label)).toEqual(["Claude Code"]);
   });
 
-  it("默认目标选 codex 时，弹窗里显示的就是 Codex", () => {
-    renderHandoff("codex");
-    expect(screen.getAllByText("Codex").length).toBeGreaterThan(0);
+  it("弹窗里显示 Claude Code", () => {
+    renderHandoff("claude");
+    expect(screen.getAllByText("Claude Code").length).toBeGreaterThan(0);
   });
 });

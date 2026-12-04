@@ -39,12 +39,10 @@ export function renderShortcutKeys(keys: string[], keyStyle = shortcutKeyStyle) 
   );
 }
 
-export function getAgentSettingsFilePath(agent: AgentKey): string {
-  return agent === "claude" ? "~/.claude/settings.json" : "~/.codex/config.toml";
+export function getAgentSettingsFilePath(_agent: AgentKey): string {
+  return "~/.claude/settings.json";
 }
 
-export function getAgentExecutablePlaceholder(agent: AgentKey): string {
-  return agent === "claude"
-    ? "claude or /opt/homebrew/bin/claude"
-    : "codex or /opt/homebrew/bin/codex";
+export function getAgentExecutablePlaceholder(_agent: AgentKey): string {
+  return "claude or /opt/homebrew/bin/claude";
 }

@@ -18,7 +18,7 @@ const PTY_READ_BUFFER_SIZE: usize = 32 * 1024;
 const PTY_EMIT_FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 const PTY_EMIT_MAX_BATCH_BYTES: usize = 64 * 1024;
 /// 有界 channel 容量：满时 reader 线程阻塞，反压传播至 OS 内核 PTY 缓冲区，
-/// 最终使写入进程（Claude/Codex）的 write() 系统调用阻塞，从源头限流。
+/// 最终使写入进程（Claude）的 write() 系统调用阻塞，从源头限流。
 const PTY_EMIT_CHANNEL_CAPACITY: usize = 32;
 
 /// 每个任务最后一次读到 PTY 输出的时间。
@@ -69,20 +69,17 @@ fn validate_task_project_path(project_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn has_task_session(app: &AppHandle, task_id: &str, is_codex: bool) -> bool {
+fn has_task_session(app: &AppHandle, task_id: &str) -> bool {
     let tm = app.state::<TaskManager>();
-    if is_codex {
-        tm.codex_sessions.lock().contains_key(task_id)
-    } else {
-        tm.claude_sessions.lock().contains_key(task_id)
-    }
+    let found = tm.claude_sessions.lock().contains_key(task_id);
+    found
 }
 
 /// 任务结束后，等待会话注册完成，最长等待 500ms。
-fn wait_for_session(app: &AppHandle, task_id: &str, is_codex: bool) {
+fn wait_for_session(app: &AppHandle, task_id: &str) {
     let deadline = Instant::now() + SESSION_WAIT_MAX;
     while Instant::now() < deadline {
-        if has_task_session(app, task_id, is_codex) {
+        if has_task_session(app, task_id) {
             return;
         }
         std::thread::sleep(SESSION_WAIT_POLL);
@@ -106,7 +103,6 @@ fn finalize_task_exit(
     app: &AppHandle,
     task_id: &str,
     project_path: &str,
-    is_codex: bool,
     exit_ok: bool,
     exit_code: Option<u32>,
 ) {
@@ -120,24 +116,15 @@ fn finalize_task_exit(
     {
         let tm = app.state::<TaskManager>();
         tm.remove_pty_handles(task_id);
-        let codex_info = tm.codex_sessions.lock().remove(task_id);
-        let codex_path = codex_info.map(|info| info.session_path);
         let claude_info = tm.claude_sessions.lock().remove(task_id);
         let claude_path = claude_info.as_ref().map(|info| info.session_path.clone());
-        had_agent_session = if is_codex {
-            codex_path.is_some()
-        } else {
-            // lazy attach 注入的占位条目不算"曾真正建立过会话"，
-            // 否则 Claude 异常退出会被误标为 done。
-            claude_info
-                .as_ref()
-                .map(|info| !info.is_placeholder)
-                .unwrap_or(false)
-        };
+        // lazy attach 注入的占位条目不算"曾真正建立过会话"，
+        // 否则 Claude 异常退出会被误标为 done。
+        had_agent_session = claude_info
+            .as_ref()
+            .map(|info| !info.is_placeholder)
+            .unwrap_or(false);
         let mut claimed = tm.claimed_session_paths.lock();
-        if let Some(path) = codex_path {
-            claimed.remove(&path);
-        }
         if let Some(path) = claude_path {
             claimed.remove(&path);
         }
@@ -235,20 +222,12 @@ fn save_task_texts(
 }
 
 fn release_claimed_session_paths(task_manager: &TaskManager, task_id: &str) {
-    let codex_path = task_manager
-        .codex_sessions
-        .lock()
-        .get(task_id)
-        .map(|info| info.session_path.clone());
     let claude_path = task_manager
         .claude_sessions
         .lock()
         .get(task_id)
         .map(|info| info.session_path.clone());
     let mut claimed = task_manager.claimed_session_paths.lock();
-    if let Some(path) = codex_path {
-        claimed.remove(&path);
-    }
     if let Some(path) = claude_path {
         claimed.remove(&path);
     }
@@ -286,7 +265,7 @@ fn setup_env(cmd: &mut CommandBuilder) {
         cmd.env("LC_CTYPE", "en_US.UTF-8");
     }
 
-    // 设置终端类型，使 Claude Code / Codex 输出正确的转义序列
+    // 设置终端类型，使 Claude Code 输出正确的转义序列
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
 }
@@ -519,7 +498,7 @@ fn spawn_pty_reader(
 }
 
 /// 在后台线程中轮询子进程退出状态，退出后调用 finalize_task_exit。
-fn spawn_exit_monitor(app: AppHandle, task_id: String, project_path: String, is_codex: bool) {
+fn spawn_exit_monitor(app: AppHandle, task_id: String, project_path: String) {
     tokio::task::spawn_blocking(move || loop {
         let exit_status = {
             let tm = app.state::<TaskManager>();
@@ -539,8 +518,8 @@ fn spawn_exit_monitor(app: AppHandle, task_id: String, project_path: String, is_
                 Some(status.exit_code())
             };
             // 等待会话注册完成
-            wait_for_session(&app, &task_id, is_codex);
-            finalize_task_exit(&app, &task_id, &project_path, is_codex, exit_ok, exit_code);
+            wait_for_session(&app, &task_id);
+            finalize_task_exit(&app, &task_id, &project_path, exit_ok, exit_code);
             return;
         }
 
@@ -571,35 +550,10 @@ fn build_claude_cmd(agent_bin: &str, permission_mode: &str) -> CommandBuilder {
     c
 }
 
-/// 为 Codex 命令构建 CommandBuilder，并添加权限标志。
-fn build_codex_cmd(agent_bin: &str, permission_mode: &str) -> CommandBuilder {
-    let mut c = CommandBuilder::new(agent_bin);
-    match permission_mode {
-        "auto_edit" => {
-            // 等价于已弃用的 --full-auto（codex >= 0.128 已移除该别名）：
-            // 工作区内自动写、越界命令才升级审批。
-            c.arg("--sandbox");
-            c.arg("workspace-write");
-            c.arg("-a");
-            c.arg("on-request");
-        }
-        "full_access" => {
-            c.arg("--dangerously-bypass-approvals-and-sandbox");
-        }
-        _ => {}
-    }
-    c
-}
-
-fn append_fork_session_args(command: &mut CommandBuilder, is_codex: bool, source_session_id: &str) {
-    if is_codex {
-        command.arg("fork");
-        command.arg(source_session_id);
-    } else {
-        command.arg("--resume");
-        command.arg(source_session_id);
-        command.arg("--fork-session");
-    }
+fn append_fork_session_args(command: &mut CommandBuilder, source_session_id: &str) {
+    command.arg("--resume");
+    command.arg(source_session_id);
+    command.arg("--fork-session");
 }
 
 struct SpawnedForkTask {
@@ -607,7 +561,6 @@ struct SpawnedForkTask {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
-    is_codex: bool,
     use_hooks: bool,
 }
 
@@ -624,43 +577,31 @@ fn spawn_fork_task_process(
 ) -> Result<SpawnedForkTask, String> {
     validate_task_project_path(project_path)?;
 
-    // claude 有 --fork-session，codex 有 exec resume 的派生语义；其他 agent 直接拒，
+    // 只有 claude 支持 --fork-session；其他 agent 直接拒，
     // 别把 claude 的参数塞给别的二进制起一个坏会话（前端也不给它们挂 Fork 按钮）。
-    if !matches!(agent, "claude" | "codex") {
+    if agent != "claude" {
         return Err(format!("Fork is not supported for agent: {}", agent));
     }
 
     let launch = crate::app_settings::get_agent_launch_spec(agent);
     let agent_bin = launch.program.clone();
-    let is_codex = agent == "codex";
-    let use_hooks = crate::hooks::usable_for(agent);
-    let claude_pass_settings = !is_codex
-        && (use_hooks || {
-            let settings = crate::app_settings::load_settings_internal();
-            settings.claude_force_default_tui
-                && crate::app_settings::claude_version_gte(crate::hooks::CLAUDE_TUI_MIN_VERSION)
-        });
+    let use_hooks = crate::hooks::claude_hooks_usable();
+    let claude_pass_settings = use_hooks || {
+        let settings = crate::app_settings::load_settings_internal();
+        settings.claude_force_default_tui
+            && crate::app_settings::claude_version_gte(crate::hooks::CLAUDE_TUI_MIN_VERSION)
+    };
 
-    let mut command = if is_codex {
-        let mut command = build_codex_cmd(&agent_bin, permission_mode);
-        if use_hooks {
-            command.arg("--dangerously-bypass-hook-trust");
-        }
-        append_fork_session_args(&mut command, true, source_session_id);
-        command
-    } else {
-        let mut command = build_claude_cmd(&agent_bin, permission_mode);
-        append_fork_session_args(&mut command, false, source_session_id);
-        if claude_pass_settings {
-            if let Ok(path) = crate::hooks::nezha_claude_settings_path() {
-                if path.exists() {
-                    command.arg("--settings");
-                    command.arg(path.to_string_lossy().as_ref());
-                }
+    let mut command = build_claude_cmd(&agent_bin, permission_mode);
+    append_fork_session_args(&mut command, source_session_id);
+    if claude_pass_settings {
+        if let Ok(path) = crate::hooks::nezha_claude_settings_path() {
+            if path.exists() {
+                command.arg("--settings");
+                command.arg(path.to_string_lossy().as_ref());
             }
         }
-        command
-    };
+    }
     command.cwd(project_path);
     setup_env(&mut command);
     if use_hooks {
@@ -704,7 +645,6 @@ fn spawn_fork_task_process(
         reader,
         writer,
         child,
-        is_codex,
         use_hooks,
     })
 }
@@ -791,24 +731,9 @@ mod fork_command_tests {
     }
 
     #[test]
-    fn builds_codex_fork_arguments() {
-        let mut command = CommandBuilder::new("codex");
-        append_fork_session_args(&mut command, true, "session-id");
-
-        assert_eq!(
-            command.get_argv(),
-            &vec![
-                OsStr::new("codex").to_owned(),
-                OsStr::new("fork").to_owned(),
-                OsStr::new("session-id").to_owned(),
-            ]
-        );
-    }
-
-    #[test]
     fn builds_claude_fork_arguments() {
         let mut command = CommandBuilder::new("claude");
-        append_fork_session_args(&mut command, false, "session-id");
+        append_fork_session_args(&mut command, "session-id");
 
         assert_eq!(
             command.get_argv(),
@@ -893,12 +818,10 @@ pub async fn run_task(
 
     let launch = crate::app_settings::get_agent_launch_spec(&agent);
     let agent_bin = launch.program.clone();
-    let is_codex = agent == "codex";
 
     // 版本统一走全局探测（带缓存），判断是否支持 --session-id。
     // 缓存未命中时 *_version_gte 会启子进程探测，故放进 spawn_blocking 避免阻塞 async runtime。
     let use_explicit_session = agent != "shell"
-        && !is_codex
         && tokio::task::spawn_blocking(|| crate::app_settings::claude_version_gte("2.1.87"))
             .await
             .unwrap_or(false);
@@ -914,26 +837,22 @@ pub async fn run_task(
     // 与状态全部由 event_watcher 驱动、跳过 /status 轮询 watcher;不可信(无 node /
     // 未安装 / 版本过低)则不注入 env、并回退轮询路径——否则旧版但仍支持 hook 的 agent
     // 会同时触发已安装 hook 与轮询 watcher,导致 session 注册/状态重复上报。
-    // 先于 cmd 构建计算,因为 Codex 的 --dangerously-bypass-hook-trust 必须加在
-    // `--`/positional prompt 之前。
     let use_hooks = {
-        let agent = agent.clone();
-        tokio::task::spawn_blocking(move || crate::hooks::usable_for(&agent))
+        tokio::task::spawn_blocking(crate::hooks::claude_hooks_usable)
             .await
             .unwrap_or(false)
     };
     // Claude 是否要传 --settings:hook 可信 或 (force_default_tui 开启且 Claude
     // 版本支持 tui 字段) 任一为真即需要。判断逻辑与 hooks::nezha_claude_settings_needed
     // 保持一致,使文件状态与命令行参数同步。
-    let claude_pass_settings = !is_codex
-        && (use_hooks
-            || tokio::task::spawn_blocking(|| {
-                let s = crate::app_settings::load_settings_internal();
-                s.claude_force_default_tui
-                    && crate::app_settings::claude_version_gte(crate::hooks::CLAUDE_TUI_MIN_VERSION)
-            })
-            .await
-            .unwrap_or(false));
+    let claude_pass_settings = use_hooks
+        || tokio::task::spawn_blocking(|| {
+            let s = crate::app_settings::load_settings_internal();
+            s.claude_force_default_tui
+                && crate::app_settings::claude_version_gte(crate::hooks::CLAUDE_TUI_MIN_VERSION)
+        })
+        .await
+        .unwrap_or(false);
 
     // 「终端」不是 agent：直接起用户的登录 shell（与内嵌 shell 面板同一条路径）——
     // 不注入 hook、不预置 session id、prompt 也不写进去。
@@ -948,19 +867,6 @@ pub async fn run_task(
         if let Some(command) = command.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
             c.arg("-lc");
             c.arg(command);
-        }
-        c
-    } else if is_codex {
-        let mut c = build_codex_cmd(&agent_bin, &permission_mode);
-        // Codex 对非 managed 的 command hook 默认要求 trust,Nezha 注入的是新 hash 会被
-        // skip;由 Nezha 注入、来源可信,这里免 trust 直接运行。必须在 `--`/prompt 之前。
-        if use_hooks {
-            c.arg("--dangerously-bypass-hook-trust");
-        }
-        // 空 prompt 时不传 positional arg，让 CLI 进入交互式 REPL
-        if !final_prompt.is_empty() {
-            c.arg("--");
-            c.arg(&final_prompt);
         }
         c
     } else {
@@ -1013,7 +919,7 @@ pub async fn run_task(
 
     // hook 可信时不创建 session 转发通道,也不拉起轮询 watcher。
     //
-    // shell（纯终端任务）也要跳过 —— 这条轮询是给 claude/codex 找会话文件用的，手段是
+    // shell（纯终端任务）也要跳过 —— 这条轮询是给 claude 找会话文件用的，手段是
     // **往 PTY 里敲 `/status`**（找不到就重试，最多 5 次）：shell 没有 `/status` 这回事，
     // 敲进去就是一条"command not found"，还会和鼠标上报之类的输入混在一起被 shell 当命令
     // 执行（实测刷屏 `45M/status`）。resume_task 里一直有这道守卫，run_task 这处漏了。
@@ -1025,7 +931,6 @@ pub async fn run_task(
             app.clone(),
             task_id.clone(),
             project_path.clone(),
-            is_codex,
             session_rx,
             pre_session_id,
             final_prompt.is_empty(),
@@ -1043,7 +948,7 @@ pub async fn run_task(
         session_tx,
         None,
     );
-    spawn_exit_monitor(app, task_id, project_path, is_codex);
+    spawn_exit_monitor(app, task_id, project_path);
 
     Ok(())
 }
@@ -1143,33 +1048,21 @@ pub async fn resume_task(
     // hook 可信时会话发现/状态由 event_watcher 驱动,跳过轮询 watcher;否则回退,
     // 且不注入 NEZHA_* 守卫变量,避免旧版但已安装 hook 的 agent 与轮询路径并行重复
     // 上报。版本统一走全局带缓存的探测。
-    // 先于 cmd 构建计算,因 Codex 的 bypass flag 需加在 `resume` 子命令之前。
     let use_hooks = {
-        let agent = agent.clone();
-        tokio::task::spawn_blocking(move || crate::hooks::usable_for(&agent))
+        tokio::task::spawn_blocking(crate::hooks::claude_hooks_usable)
             .await
             .unwrap_or(false)
     };
-    let claude_pass_settings = agent != "codex"
-        && (use_hooks
-            || tokio::task::spawn_blocking(|| {
-                let s = crate::app_settings::load_settings_internal();
-                s.claude_force_default_tui
-                    && crate::app_settings::claude_version_gte(crate::hooks::CLAUDE_TUI_MIN_VERSION)
-            })
-            .await
-            .unwrap_or(false));
+    let claude_pass_settings = use_hooks
+        || tokio::task::spawn_blocking(|| {
+            let s = crate::app_settings::load_settings_internal();
+            s.claude_force_default_tui
+                && crate::app_settings::claude_version_gte(crate::hooks::CLAUDE_TUI_MIN_VERSION)
+        })
+        .await
+        .unwrap_or(false);
 
-    let mut cmd = if agent == "codex" {
-        let mut c = build_codex_cmd(&agent_bin, &permission_mode);
-        // Nezha 注入的 hook 默认未信任会被 Codex skip;来源可信,免 trust 直接运行。
-        if use_hooks {
-            c.arg("--dangerously-bypass-hook-trust");
-        }
-        c.arg("resume");
-        c.arg(&session_id);
-        c
-    } else {
+    let mut cmd = {
         let mut c = build_claude_cmd(&agent_bin, &permission_mode);
         // 会话文件不存在、或者存在但是空的（任务刚建好就被崩溃/强退带走，CLI 一次都没落过盘）：
         // --resume 会直接 `No conversation found with session ID` 退出 1，任务被标成「失败」。
@@ -1230,8 +1123,6 @@ pub async fn resume_task(
         serde_json::json!({ "task_id": task_id, "status": "idle" }),
     );
 
-    let is_codex = agent == "codex";
-
     // resume 时 session_id 已知，直接查找文件并开始监视(hook 可信时跳过)
     // 终端任务没有会话文件，跳过。
     if !use_hooks && agent != "shell" {
@@ -1240,7 +1131,6 @@ pub async fn resume_task(
             task_id.clone(),
             project_path.clone(),
             session_id,
-            is_codex,
         );
     }
     spawn_pty_reader(
@@ -1254,7 +1144,7 @@ pub async fn resume_task(
         None,
         None,
     );
-    spawn_exit_monitor(app, task_id, project_path, is_codex);
+    spawn_exit_monitor(app, task_id, project_path);
 
     Ok(())
 }
@@ -1302,7 +1192,6 @@ pub async fn fork_task(
         reader,
         writer,
         child,
-        is_codex,
         use_hooks,
     } = spawned;
     register_pty_handles(&task_manager, &task_id, master, writer, child, size)?;
@@ -1323,7 +1212,6 @@ pub async fn fork_task(
             app.clone(),
             task_id.clone(),
             project_path.clone(),
-            is_codex,
             session_rx,
             None,
             false,
@@ -1341,7 +1229,7 @@ pub async fn fork_task(
         session_tx,
         None,
     );
-    spawn_exit_monitor(app, task_id, project_path, is_codex);
+    spawn_exit_monitor(app, task_id, project_path);
 
     Ok(())
 }
@@ -1366,7 +1254,7 @@ pub async fn send_input(
 ///
 /// 前端有多条路径会发尺寸：挂载、字体就绪、首帧、ResizeObserver、spawn/resume 后的
 /// reapply。其中挂载类直发绕过了前端 1s 稳定窗口（实测 44~57ms 内 156→151→156 连续
-/// applied），每一次 applied 都是一次 SIGWINCH，Claude Code / Codex 收到就整屏重画，
+/// applied），每一次 applied 都是一次 SIGWINCH，Claude Code 收到就整屏重画，
 /// 旧帧留在回滚区 → 重复渲染、色块宽度不一。所以防抖必须在这里收口：窗口内的新请求
 /// 替换旧请求，只有最后一个尺寸会被应用；应用前再与 PTY 当前尺寸比对，相同则跳过，
 /// 快速来回抖动因此一次 SIGWINCH 都不发。
@@ -1502,7 +1390,7 @@ pub async fn resize_pty(
     source: Option<String>,
 ) -> Result<(), String> {
     // 兜底：拒绝畸形尺寸。FitAddon 在容器 display:none 时可能算出 cols=2，前端
-    // 三层防御漏掉的话，会把 Claude Code / Codex 这类全屏 TUI 通过 SIGWINCH
+    // 三层防御漏掉的话，会把 Claude Code 这类全屏 TUI 通过 SIGWINCH
     // 排版打散到一字一行且不可恢复。前端任何路径有 bug，这里也得挡住。
     if cols < 2 || rows < 2 || cols > 10_000 || rows > 10_000 {
         return Ok(());

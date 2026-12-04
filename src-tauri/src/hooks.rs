@@ -5,9 +5,6 @@
 //! - Claude:解析 `~/.claude/settings.json`,在每个 event 的数组里追加一个
 //!   带 `_nezha_managed: "1"` 字段的对象。Claude 对未知字段 ignore,我们靠
 //!   这个 marker 实现幂等升级与精确卸载。
-//! - Codex:在 `~/.codex/config.toml` 中用 `# >>> nezha-managed-begin >>>` /
-//!   `# <<< nezha-managed-end <<<` 注释包裹的区域整体替换。区域外的用户内容
-//!   按字符串切片完整保留。
 //! - hook 脚本依靠 NEZHA_TASK_ID + NEZHA_EVENT_DIR 环境变量守卫;用户手动跑
 //!   agent 时 hook 立即 exit 0,无任何副作用。
 
@@ -22,9 +19,6 @@ use serde_json::{Map, Value};
 use crate::storage::atomic_write;
 
 /// hook 链路可信所需的 agent 最低版本。
-/// Codex 门槛取 0.131.0:该版本才加入 `--dangerously-bypass-hook-trust`,
-/// 低于此版本注入的 hook 会被 trust 模型 skip 或拼 flag 报错,回退轮询 watcher。
-const CODEX_HOOK_MIN_VERSION: &str = "0.131.0";
 const CLAUDE_HOOK_MIN_VERSION: &str = "2.1.87";
 /// Claude settings.json 中 `tui` 字段引入版本(v2.1.110+ 才识别)。低于此版本时
 /// 不在 Nezha settings 文件里写 tui 字段、也不在命令行传 --settings,避免向旧版
@@ -37,9 +31,6 @@ const NEZHA_MARKER_FIELD: &str = "_nezha_managed";
 /// marker 的值（uninject 只要求它是字符串；带上值便于将来区分版本）
 const NEZHA_MARKER_VERSION: &str = "1";
 
-const CODEX_BEGIN: &str = "# >>> nezha-managed-begin (do not edit; managed by Nezha) >>>";
-const CODEX_END: &str = "# <<< nezha-managed-end <<<";
-
 const CLAUDE_EVENTS: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
@@ -51,22 +42,11 @@ const CLAUDE_EVENTS: &[&str] = &[
     "SubagentStop",
 ];
 
-const CODEX_EVENTS: &[&str] = &[
-    "SessionStart",
-    "UserPromptSubmit",
-    "PermissionRequest",
-    // 见 CLAUDE_EVENTS 的 PostToolUse 说明;Codex 自 0.124 起同样支持。
-    "PostToolUse",
-    "Stop",
-    "SubagentStop",
-];
-
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct HookInstallStatus {
     pub node_path: String,
     pub script_path: String,
     pub claude_installed: bool,
-    pub codex_installed: bool,
     /// 安装期间发生的错误说明(展示给用户,可选)
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub error: String,
@@ -96,10 +76,6 @@ pub fn events_dir_for(task_id: &str) -> Result<PathBuf, String> {
 
 fn claude_settings_path() -> Result<PathBuf, String> {
     Ok(home_dir()?.join(".claude").join("settings.json"))
-}
-
-fn codex_config_path() -> Result<PathBuf, String> {
-    Ok(home_dir()?.join(".codex").join("config.toml"))
 }
 
 // ── Node 检测 ───────────────────────────────────────────────────────────────
@@ -138,16 +114,16 @@ pub fn nezha_claude_settings_path() -> Result<PathBuf, String> {
     Ok(hooks_dir()?.join("claude-settings.json"))
 }
 
-/// 构造跨 shell 安全的 hook 调用命令字符串,Claude / Codex 共用。
+/// 构造跨 shell 安全的 hook 调用命令字符串。
 ///
 /// 形态固定为 `node "<script>"`:**裸命令名 `node` 作为首个 token**,cmd.exe /
 /// PowerShell / Git Bash / sh 都把它解析成「调用 PATH 上的 node」;脚本路径用
 /// 双引号包裹以容纳空格。
 ///
 /// **不要**改回带引号的 node 全路径(`"C:\…\node.exe" "<script>"`):那样首个
-/// token 是带引号的字符串,PowerShell(Claude 无 Git Bash 时、以及部分 Codex 版本
+/// token 是带引号的字符串,PowerShell(Claude 无 Git Bash 时
 /// 的兜底 shell)会把它当字符串字面量,在第二个路径处报 `UnexpectedToken`。
-/// 裸 node 也是社区注入器(claude-code-hooks 等)与 Claude/Codex 官方示例的通行写法。
+/// 裸 node 也是社区注入器(claude-code-hooks 等)与 Claude 官方示例的通行写法。
 /// node 必在 PATH——`detect_node()` 本就从登录 shell 的 PATH 探测,agent 进程及其
 /// 派生的 hook 子 shell 都继承同一 PATH。
 fn hook_command(script: &str) -> String {
@@ -205,7 +181,7 @@ fn write_claude_settings(
 /// 当前 Nezha 自有 settings 文件是否需要存在。两个来源任一为真就需要:
 /// hook 链路可用 或 (AppSettings 开启 force_default_tui 且 Claude 版本支持 tui 字段)。
 fn nezha_claude_settings_needed() -> (bool, bool) {
-    let hooks_ok = usable_for("claude");
+    let hooks_ok = claude_hooks_usable();
     let force_tui = crate::app_settings::load_settings_internal().claude_force_default_tui
         && crate::app_settings::claude_version_gte(CLAUDE_TUI_MIN_VERSION);
     (hooks_ok, force_tui)
@@ -334,161 +310,9 @@ fn uninject_claude_settings_at(path: &Path) -> Result<(), String> {
     atomic_write(path, &raw)
 }
 
-// ── Codex (TOML) 注入与卸载 ──────────────────────────────────────────────────
-
-fn build_codex_block(_node_path: &str, script: &str) -> String {
-    let mut out = String::new();
-    out.push_str(CODEX_BEGIN);
-    out.push('\n');
-    for event in CODEX_EVENTS {
-        out.push_str(&format!("[[hooks.{}]]\n", event));
-        out.push_str(&format!("[[hooks.{}.hooks]]\n", event));
-        out.push_str("type = \"command\"\n");
-        // Codex 的 `command` 只能是字符串(无 args 数组),在 Windows 上经
-        // `cmd.exe /C` 执行、Unix 经 `/bin/sh -lc` 执行;裸 `node "<script>"`
-        // 两边都成立。toml_quote 负责把内层的 `"` 与路径反斜杠转义成合法 TOML。
-        out.push_str(&format!(
-            "command = {}\n",
-            toml_quote(&hook_command(script))
-        ));
-        out.push('\n');
-    }
-    out.push_str(CODEX_END);
-    out.push('\n');
-    out
-}
-
-/// 安全地把字符串转成 TOML basic string 字面量。
-fn toml_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// 将 Nezha 块写入(或更新)指定 TOML 内容（codex 用）。
-fn inject_toml_block(existing: &str, begin_marker: &str, end_marker: &str, block: &str) -> String {
-    if let (Some(begin), Some(end)) = (existing.find(begin_marker), existing.find(end_marker)) {
-        if begin < end {
-            let end_line_end = existing[end..]
-                .find('\n')
-                .map(|n| end + n + 1)
-                .unwrap_or(existing.len());
-            // 计算 begin 之前需要保留的部分(剔除紧邻的换行让结果整洁)
-            let before = &existing[..begin];
-            let after = &existing[end_line_end..];
-            let mut out = String::with_capacity(before.len() + block.len() + after.len());
-            out.push_str(before);
-            if !before.is_empty() && !before.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str(&block);
-            if !after.is_empty() && !after.starts_with('\n') {
-                out.push('\n');
-            }
-            out.push_str(after);
-            return out;
-        }
-    }
-
-    // 没有 marker,追加在文件末尾
-    let mut out = String::with_capacity(existing.len() + block.len() + 2);
-    out.push_str(existing);
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        out.push('\n');
-    }
-    if !existing.is_empty() {
-        out.push('\n');
-    }
-    out.push_str(&block);
-    out
-}
-
-fn inject_codex_text(existing: &str, node_path: &str, script: &str) -> String {
-    let block = build_codex_block(node_path, script);
-    inject_toml_block(existing, CODEX_BEGIN, CODEX_END, &block)
-}
-
-/// 从 TOML 内容里移除 Nezha 块（codex 用）。
-fn uninject_toml_block(existing: &str, begin_marker: &str, end_marker: &str) -> String {
-    let (Some(begin), Some(end)) = (existing.find(begin_marker), existing.find(end_marker)) else {
-        return existing.to_string();
-    };
-    if begin >= end {
-        return existing.to_string();
-    }
-    let end_line_end = existing[end..]
-        .find('\n')
-        .map(|n| end + n + 1)
-        .unwrap_or(existing.len());
-    let before = &existing[..begin];
-    let after = &existing[end_line_end..];
-    let mut out = String::with_capacity(before.len() + after.len());
-    out.push_str(before);
-    // 跳过 before 末尾若有多余空行,保持文件整洁
-    while out.ends_with("\n\n") {
-        out.pop();
-    }
-    if !after.is_empty() {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(after.trim_start_matches('\n'));
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-    } else if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out
-}
-
-fn uninject_codex_text(existing: &str) -> String {
-    uninject_toml_block(existing, CODEX_BEGIN, CODEX_END)
-}
-
-fn inject_codex_config_at(path: &Path, node_path: &str, script: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create {}: {}", parent.display(), e))?;
-    }
-    let existing = if path.exists() {
-        fs::read_to_string(path).map_err(|e| e.to_string())?
-    } else {
-        String::new()
-    };
-    let updated = inject_codex_text(&existing, node_path, script);
-    // 校验合法 TOML
-    toml::from_str::<toml::Value>(&updated)
-        .map_err(|e| format!("Nezha-injected TOML parse error: {}", e))?;
-    atomic_write(path, &updated)
-}
-
-fn uninject_codex_config_at(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-    let existing = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let updated = uninject_codex_text(&existing);
-    if updated == existing {
-        return Ok(());
-    }
-    atomic_write(path, &updated)
-}
-
 // ── 安装状态缓存 + 信任检查 ───────────────────────────────────────────────────
 
-/// 缓存最近一次安装/查询得到的状态,供 `usable_for` 在任务启动时零阻塞读取
+/// 缓存最近一次安装/查询得到的状态,供 `claude_hooks_usable` 在任务启动时零阻塞读取
 /// (避免每次启动任务都跑 `which node` 子进程)。
 static CACHED_STATUS: OnceLock<Mutex<HookInstallStatus>> = OnceLock::new();
 
@@ -514,26 +338,11 @@ pub struct HookAgentReadiness {
 }
 
 fn readiness_for(agent: &str, status: &HookInstallStatus) -> HookAgentReadiness {
-    let (installed, min_version, detected) = if agent == "codex" {
-        (
-            status.codex_installed,
-            CODEX_HOOK_MIN_VERSION,
-            crate::app_settings::detect_codex_version().unwrap_or_default(),
-        )
-    } else {
-        (
-            status.claude_installed,
-            CLAUDE_HOOK_MIN_VERSION,
-            crate::app_settings::detect_claude_version().unwrap_or_default(),
-        )
-    };
+    let installed = status.claude_installed;
+    let min_version = CLAUDE_HOOK_MIN_VERSION;
+    let detected = crate::app_settings::detect_claude_version().unwrap_or_default();
 
-    let version_ok = !detected.is_empty()
-        && if agent == "codex" {
-            crate::app_settings::codex_version_gte(min_version)
-        } else {
-            crate::app_settings::claude_version_gte(min_version)
-        };
+    let version_ok = !detected.is_empty() && crate::app_settings::claude_version_gte(min_version);
 
     let reason = if status.node_path.is_empty() {
         "no_node"
@@ -554,21 +363,17 @@ fn readiness_for(agent: &str, status: &HookInstallStatus) -> HookAgentReadiness 
     }
 }
 
-/// 判断给定 agent 的 hook 链路是否可信、可替代轮询。
-/// 三条同时满足:node 可用 + 对应 agent 已安装 hook + agent 版本 ≥ 门槛。
+/// 判断 Claude 的 hook 链路是否可信、可替代轮询。
+/// 三条同时满足:node 可用 + Claude hook 已安装 + Claude 版本 ≥ 门槛。
 /// 任一不满足返回 false,调用方应回退到 `/status` 轮询路径。
 ///
-/// 版本号统一走 `*_version_gte` 的全局带缓存探测,不再读取项目级 config 中的版本字段。
-pub fn usable_for(agent: &str) -> bool {
+/// 版本号统一走全局带缓存探测,不再读取项目级 config 中的版本字段。
+pub fn claude_hooks_usable() -> bool {
     let status = status_cache().lock().clone();
     if status.node_path.is_empty() {
         return false;
     }
-    if agent == "codex" {
-        status.codex_installed && crate::app_settings::codex_version_gte(CODEX_HOOK_MIN_VERSION)
-    } else {
-        status.claude_installed && crate::app_settings::claude_version_gte(CLAUDE_HOOK_MIN_VERSION)
-    }
+    status.claude_installed && crate::app_settings::claude_version_gte(CLAUDE_HOOK_MIN_VERSION)
 }
 
 // ── 对外入口 ────────────────────────────────────────────────────────────────
@@ -619,17 +424,6 @@ pub fn ensure_installed() -> HookInstallStatus {
         }
     }
 
-    match codex_config_path().and_then(|p| inject_codex_config_at(&p, &node, &script)) {
-        Ok(_) => status.codex_installed = true,
-        Err(e) => {
-            if status.error.is_empty() {
-                status.error = format!("codex config: {}", e);
-            } else {
-                status.error = format!("{}; codex config: {}", status.error, e);
-            }
-        }
-    }
-
     status
 }
 
@@ -638,7 +432,7 @@ pub fn uninstall() -> Result<(), String> {
     // Claude:settings 文件由 regenerate 按 AppSettings 决定——若 force_default_tui
     // 仍开启则保留 tui 字段、移除 hooks 字段;否则删文件。同时清理旧版本可能残留在
     // 用户 ~/.claude/settings.json 里的注入条目。
-    // 先刷新 cache,使 usable_for("claude") 返回 false,regenerate 不再写 hooks。
+    // 先刷新 cache,使 claude_hooks_usable() 返回 false,regenerate 不再写 hooks。
     cache_status(HookInstallStatus {
         node_path: detect_node().unwrap_or_default(),
         script_path: script_path()
@@ -647,14 +441,11 @@ pub fn uninstall() -> Result<(), String> {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default(),
         claude_installed: false,
-        codex_installed: false,
         error: String::new(),
     });
     regenerate_claude_settings()?;
     let claude = claude_settings_path()?;
     uninject_claude_settings_at(&claude)?;
-    let codex = codex_config_path()?;
-    uninject_codex_config_at(&codex)?;
     Ok(())
 }
 
@@ -674,9 +465,6 @@ pub fn current_status() -> HookInstallStatus {
     if let Ok(p) = nezha_claude_settings_path() {
         status.claude_installed = claude_settings_has_hooks(&p);
     }
-    if let Ok(p) = codex_config_path() {
-        status.codex_installed = codex_config_has_nezha(&p);
-    }
     status
 }
 
@@ -693,13 +481,6 @@ fn claude_settings_has_hooks(path: &Path) -> bool {
         .is_some_and(|h| !h.is_empty())
 }
 
-fn codex_config_has_nezha(path: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return false;
-    };
-    raw.contains(CODEX_BEGIN) && raw.contains(CODEX_END)
-}
-
 // ── Tauri 命令 ──────────────────────────────────────────────────────────────
 
 #[tauri::command]
@@ -709,18 +490,15 @@ pub async fn get_hook_status() -> Result<HookInstallStatus, String> {
         .map_err(|e| e.to_string())
 }
 
-/// 返回 claude / codex 两个 agent 的 hook 就绪状态(node + 安装 + 版本)。
+/// 返回 Claude 的 hook 就绪状态(node + 安装 + 版本)。
 #[tauri::command]
 pub async fn get_hook_readiness() -> Result<Vec<HookAgentReadiness>, String> {
     tokio::task::spawn_blocking(|| {
         let status = current_status();
-        // 顺手刷新缓存:使任务启动时 `usable_for` 读到的 node/安装状态
+        // 顺手刷新缓存:使任务启动时 `claude_hooks_usable` 读到的 node/安装状态
         // 与此处展示给用户的实时状态保持一致(覆盖启动后才装 node 等场景)。
         cache_status(status.clone());
-        vec![
-            readiness_for("claude", &status),
-            readiness_for("codex", &status),
-        ]
+        vec![readiness_for("claude", &status)]
     })
     .await
     .map_err(|e| e.to_string())
@@ -836,103 +614,6 @@ mod tests {
         let restored = uninject_claude_value(user_only.clone());
         assert_eq!(restored, user_only);
     }
-
-    // ── Codex TOML 注入 ─────────────────────────────────────────────────────
-
-    #[test]
-    fn codex_inject_into_empty_creates_block() {
-        let out = inject_codex_text("", "/node", "/script.mjs");
-        assert!(out.contains(CODEX_BEGIN));
-        assert!(out.contains(CODEX_END));
-        for event in CODEX_EVENTS {
-            assert!(
-                out.contains(&format!("[[hooks.{}]]", event)),
-                "missing event {}",
-                event
-            );
-        }
-        // 必须是合法 TOML
-        toml::from_str::<toml::Value>(&out).expect("valid toml");
-    }
-
-    #[test]
-    fn codex_inject_preserves_user_content() {
-        let original = "model = \"o4-mini\"\n[tui]\nnotifications = [\"agent-turn-complete\"]\n";
-        let out = inject_codex_text(original, "/node", "/script.mjs");
-        // 用户原内容应在 marker 块前完整保留
-        let begin = out.find(CODEX_BEGIN).unwrap();
-        assert!(out[..begin].contains("model = \"o4-mini\""));
-        assert!(out[..begin].contains("[tui]"));
-        toml::from_str::<toml::Value>(&out).expect("valid toml");
-    }
-
-    #[test]
-    fn codex_inject_idempotent_upgrade() {
-        let v1 = inject_codex_text("", "/oldnode", "/oldscript.mjs");
-        let v2 = inject_codex_text(&v1, "/newnode", "/newscript.mjs");
-        // 只应该有一对 marker
-        assert_eq!(v2.matches(CODEX_BEGIN).count(), 1);
-        assert_eq!(v2.matches(CODEX_END).count(), 1);
-        // 命令是裸 node + 脚本路径(不含 node 全路径),升级后只剩新脚本路径。
-        assert!(v2.contains("newscript"));
-        assert!(!v2.contains("oldscript"));
-    }
-
-    #[test]
-    fn codex_inject_preserves_user_hooks_via_toml_merge() {
-        // 用户在 marker 块之外定义自己的 hooks,确保保留
-        let original = "\
-[[hooks.Stop]]\n\
-[[hooks.Stop.hooks]]\n\
-type = \"command\"\n\
-command = \"echo user-stop\"\n";
-        let out = inject_codex_text(original, "/node", "/script.mjs");
-        // 用户的 hooks.Stop 应该在文件中保留(在 marker 块前)
-        let begin = out.find(CODEX_BEGIN).unwrap();
-        assert!(out[..begin].contains("echo user-stop"));
-        toml::from_str::<toml::Value>(&out).expect("valid toml");
-    }
-
-    #[test]
-    fn codex_uninject_removes_block_only() {
-        let original = "model = \"o4-mini\"\n";
-        let injected = inject_codex_text(original, "/node", "/script.mjs");
-        let restored = uninject_codex_text(&injected);
-        assert!(!restored.contains(CODEX_BEGIN));
-        assert!(!restored.contains(CODEX_END));
-        assert!(restored.contains("model = \"o4-mini\""));
-    }
-
-    #[test]
-    fn codex_uninject_no_marker_is_noop() {
-        let original = "model = \"o4-mini\"\n[tui]\n";
-        assert_eq!(uninject_codex_text(original), original);
-    }
-
-    #[test]
-    fn toml_quote_escapes_special() {
-        assert_eq!(toml_quote("plain"), "\"plain\"");
-        assert_eq!(toml_quote("with \"quote\""), "\"with \\\"quote\\\"\"");
-        assert_eq!(toml_quote("with\\back"), "\"with\\\\back\"");
-    }
-
-    // ── 文件级集成 ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn codex_inject_file_round_trip() {
-        let tmp = std::env::temp_dir().join(format!("nezha-codex-{}.toml", std::process::id()));
-        let _ = fs::remove_file(&tmp);
-
-        inject_codex_config_at(&tmp, "/node", "/script.mjs").expect("inject");
-        let raw = fs::read_to_string(&tmp).unwrap();
-        assert!(raw.contains(CODEX_BEGIN));
-
-        uninject_codex_config_at(&tmp).expect("uninject");
-        let raw = fs::read_to_string(&tmp).unwrap();
-        assert!(!raw.contains(CODEX_BEGIN));
-
-        let _ = fs::remove_file(&tmp);
-    }
 }
 
 #[cfg(test)]
@@ -1005,32 +686,34 @@ mod hook_script_tests {
     }
 
     #[test]
-    fn nested_claude_start_cannot_replace_codex_session() {
-        let fixture = Fixture::new("nested-claude");
-        // codex 任务里嵌套启动的 claude：它的 SessionStart 必须被丢弃，
-        // 不能覆盖这个任务自己的 codex 会话绑定。
+    fn unsupported_agent_events_are_dropped() {
+        let fixture = Fixture::new("unsupported-agent");
+        // 非 Claude 的 hook 事件一律丢弃，不能污染父任务的会话绑定。
         fixture.run(
-            "codex",
+            "claude",
+            json!({
+                "event_name": "SessionStart",
+                "conversation_id": "other-session-1",
+                "rollout_path": "/tmp/other-agent.jsonl"
+            }),
+        );
+        assert!(!fixture.events.exists());
+
+        fixture.run(
+            "claude",
             json!({
                 "hook_event_name": "SessionStart",
                 "session_id": "1a545ec9-6528-4fb6-ba9b-83b097325667",
                 "transcript_path": "/tmp/claude.jsonl"
             }),
         );
-        assert!(!fixture.events.exists());
-
-        fixture.run(
-            "codex",
-            json!({
-                "event_name": "SessionStart",
-                "conversation_id": "codex-session-1",
-                "rollout_path": "/tmp/codex.jsonl"
-            }),
-        );
         let events = fixture.events();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["agent"], "codex");
-        assert_eq!(events[0]["session_id"], "codex-session-1");
+        assert_eq!(events[0]["agent"], "claude");
+        assert_eq!(
+            events[0]["session_id"],
+            "1a545ec9-6528-4fb6-ba9b-83b097325667"
+        );
     }
 
     #[test]

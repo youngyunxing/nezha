@@ -43,7 +43,7 @@ const REST: readonly SlashCommand[] = [
   { name: "fork", usage: "<指令>", zh: "派生一个继承完整对话的后台 agent" },
   { name: "goal", usage: "[<条件> | clear]", zh: "设一个目标，Claude 想停下时会先自查" },
   { name: "ide", usage: "[open]", zh: "管理 IDE 集成并查看状态" },
-  { name: "import", usage: "[codex|gemini|cursor] [--dry-run]", zh: "从其它 AI 编程助手导入配置" },
+  { name: "import", usage: "[来源] [--dry-run]", zh: "从其它 AI 编程助手导入配置" },
   { name: "list-agents", usage: "", zh: "列出能发消息的子 agent、队友和其它会话", aliases: ["peers"] },
   { name: "login", usage: "", zh: "登录 Anthropic 账号 / 切换账号" },
   { name: "logout", usage: "", zh: "退出登录" },
@@ -99,7 +99,7 @@ export const CLAUDE_SLASH_COMMANDS: readonly SlashCommand[] = [
 
 const EMPTY: readonly SlashCommand[] = [];
 
-/** 某个 agent 用哪张表。codex / 纯终端还没有对照表 —— 空表 = 不显示提示。 */
+/** 某个 agent 用哪张表。纯终端还没有对照表 —— 空表 = 不显示提示。 */
 export function slashCommandsFor(agent: AgentType): readonly SlashCommand[] {
   return agent === "claude" ? CLAUDE_SLASH_COMMANDS : EMPTY;
 }

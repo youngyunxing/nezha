@@ -142,7 +142,7 @@ export function TaskList({
     // 纯终端任务没有会话文件，不参与去重。
     const seenSessions = new Set<string>();
     return sorted.filter((task) => {
-      // 按 agent 取对应会话 id（claude / codex 各存一套），同一条会话只留一条
+      // 按 agent 取对应会话 id，同一条会话只留一条
       const sessionId = taskSessionId(task);
       if (!sessionId) return true;
       if (seenSessions.has(sessionId)) return false;

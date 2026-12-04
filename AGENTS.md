@@ -5,7 +5,7 @@
 | 读者 / 场景 | 首先读 | 说明 |
 |---|---|---|
 | 产品介绍、安装、功能 | `README.md` / `README_EN.md` | 对外文档 |
-| WorkBuddy / Codex / 通用 agent | `AGENTS.md` | 当前工程规范与架构的唯一入口；WorkBuddy 会自动注入 |
+| WorkBuddy / 通用 agent | `AGENTS.md` | 当前工程规范与架构的唯一入口；WorkBuddy 会自动注入 |
 | Claude Code | `CLAUDE.md` | 只有一行 `@AGENTS.md`，避免两套规范漂移 |
 | 任务状态与列表分组 | `docs/状态机.md` | 状态语义、触发条件和流转 |
 | Hook 链路开发 / 排查 | `knowledge/references/agent-hooks-support.md` | 事件、payload、版本门槛与映射 |
@@ -15,7 +15,7 @@
 
 ## 项目概述
 
-Nezha 是一款面向 AI 编程智能体（Claude Code、Codex）的桌面任务管理器，提供多项目工作区、实时终端输出、会话自动发现、权限感知执行、Git 集成和用量分析等核心功能。
+Nezha 是一款面向 AI 编程智能体（Claude Code）的桌面任务管理器，提供多项目工作区、实时终端输出、会话自动发现、权限感知执行、Git 集成和用量分析等核心功能。
 
 **技术栈：** React 19 + TypeScript + Vite（前端） · Tauri 2 + Rust（桌面壳） · xterm.js（终端） · Shiki（语法高亮）
 
@@ -79,7 +79,7 @@ ErrorBoundary  (全局兜底)
             └── GitHistory → GitDiffViewer     — 提交日志、提交差异查看器
 ```
 
-> **参考资料**：`knowledge/references/agent-hooks-support.md` 记录了 Claude Code / Codex 的 hook 事件、payload 字段与配置方式的对照，改 hook 链路前先读它。分支、签名打包与发版约定见 `README.md` 的「开发与构建」。
+> **参考资料**：`knowledge/references/agent-hooks-support.md` 记录了 Claude Code 的 hook 事件、payload 字段与配置方式，改 hook 链路前先读它。分支、签名打包与发版约定见 `README.md` 的「开发与构建」。
 >
 > **复用小组件**（被多处引用）：`StatusIcon` / `IconButton` / `ProjectAvatar`。
 >
@@ -90,7 +90,7 @@ ErrorBoundary  (全局兜底)
 > - **任务列表**里活跃档（running / idle / pending）由最近活动时间决定，`order` 在那儿不生效 —— 因此那一档不给拖（`taskDrag.canDragTaskRow`）。拖了会写盘却不生效，比不给拖更糟。活跃任务统一进「活跃」组，**不能**按 `updatedAt` 落进「今天 / 较早」；否则恢复出来的旧会话会被整组压在今天的已完成任务下面。已完成才按日期分组沉底。
 > - **启动自动恢复不算新活动**：串行恢复时后端每起来一个就发 idle，若顺手把 `updatedAt` 盖成 now，后恢复的会依次顶到最前，列表和项目栏顺序都会反过来。恢复阶段用 `applyTaskStatusChange(..., { preserveActivityTime: true })` 只改状态、不碰活跃时间；用户真正输入 / 手动恢复 / 重开后释放。回归见 `test/task-status.test.ts`。
 >
-> **终端尺寸不能「量一次就发」**：容器布局会闪出一个窄宽度再弹回（实测切任务 156→151→156，两次 apply 只隔 76ms；过渡可持续约 200ms），每抖一次就是一次 SIGINT→SIGWINCH，Claude Code / Codex 收到就整屏重画，旧帧留在回滚区 → 同一段回复显示两三遍。所有非启动路径（含切任务、字体变化、后台挂载）的 fit 必须走 `createFitStabilizer`，确认窗口 1000ms；确认前只能用 `proposeSafeFit` 测量，不能先 `fit` 改网格。后台 `visibility:hidden` 的 RunningView 仍有 rect，禁止给它发 resize；只有前台挂载 / 字体就绪可直接发启动尺寸。回归见 `test/terminal-resize-stabilizer.test.ts`。
+> **终端尺寸不能「量一次就发」**：容器布局会闪出一个窄宽度再弹回（实测切任务 156→151→156，两次 apply 只隔 76ms；过渡可持续约 200ms），每抖一次就是一次 SIGINT→SIGWINCH，Claude Code 收到就整屏重画，旧帧留在回滚区 → 同一段回复显示两三遍。所有非启动路径（含切任务、字体变化、后台挂载）的 fit 必须走 `createFitStabilizer`，确认窗口 1000ms；确认前只能用 `proposeSafeFit` 测量，不能先 `fit` 改网格。后台 `visibility:hidden` 的 RunningView 仍有 rect，禁止给它发 resize；只有前台挂载 / 字体就绪可直接发启动尺寸。回归见 `test/terminal-resize-stabilizer.test.ts`。
 >
 > **真正写 PTY 前还有后端统一闸门**：前端路径再多（挂载 / 字体 / 首帧直发都曾绕过前端闸门，实测 44~57ms 内 156→151→156 连续 applied），最终都必须经过 Rust `resize_pty` 的 300ms 合并——窗口内新请求替换旧请求，只有最后一个尺寸落地，落地前再与 PTY 当前尺寸去重；快速来回抖动因此一次 SIGWINCH 都不发。任务销毁时取消未落地的尺寸（`cancel_pending_pty_resize`）。诊断日志 `~/.nezha/diagnostics/pty/<taskId>.events.log` 记录 `phase`（request / coalesced / applied / skip-same-size）与 `source`（mount / mount-raf / font / observer / reapply），回归见 `pty_resize_gate_tests`。
 >
@@ -109,7 +109,7 @@ ErrorBoundary  (全局兜底)
 | 模块 | 职责 |
 |--------|---------------|
 | `pty.rs` | 任务 / Shell 的 PTY 创建/读写、生命周期（`run_task` / `resume_task` / `cancel_task` / `complete_task` / `send_input` / `resize_pty` / `open_shell` / `kill_shell` / `reset_task_process` / `get_active_task_ids`） |
-| `session.rs` | Claude、Codex 的会话文件监听；终端输出兜底提取；`read_session_messages` / `export_session_markdown` |
+| `session.rs` | Claude 的会话文件监听；终端输出兜底提取；`read_session_messages` / `export_session_markdown` |
 | `storage.rs` | 基于文件的持久化（`load_projects` / `save_projects` / `load_project_tasks` / `save_project_tasks`） |
 | `fs.rs` | 文件系统命令（`read_dir_entries` / `read_file_content` / `read_image_preview` / `write_file_content` / `create_file` / `create_directory` / `delete_path` / `list_project_files` / `search_project_files` / `open_in_system_file_manager`），gitignore 标灰走进程内 `ignore` crate 匹配 |
 | `fs_watcher.rs` | 文件树的 fs 事件监听（`watch_dir` / `unwatch_dir`）：按「项目根 + 可见展开目录」挂**非递归** watch，防抖合并后按目录 emit `fs-changed`；watcher 不可用时前端回退固定间隔轮询。**禁止改成对项目根递归 watch**——Linux inotify 会给 node_modules 数万子目录各挂一个 watch 撞 `max_user_watches` 上限 |
@@ -117,7 +117,7 @@ ErrorBoundary  (全局兜底)
 | `analytics.rs` | 解析会话 JSONL 获取 token / 工具调用指标（`read_session_metrics`，供 RunningView 轮询） |
 | `config.rs` | 智能体本地配置文件读写（`read_agent_config_file` / `write_agent_config_file` / `get_agent_config_file_path`），供应用设置里的「智能体配置」用。**项目级 `.nezha/config.toml` 已废弃** |
 | `app_settings.rs` | 应用级智能体路径、版本、UI 偏好（`load_app_settings` / `save_app_settings` / `save_agent_paths` / `save_send_shortcut` / `save_shift_enter_newline` / `save_claude_force_default_tui` / `save_terminal_scrollback` / `detect_agent_paths` / `detect_agent_versions_for_settings` / `get_system_fonts`） |
-| `hooks.rs` + `nezha-hook.mjs` | Claude Code / Codex 的 hook 集成（能力探测、注入、事件回传、`regenerate_claude_settings`） |
+| `hooks.rs` + `nezha-hook.mjs` | Claude Code 的 hook 集成（能力探测、注入、事件回传、`regenerate_claude_settings`） |
 | `event_watcher.rs` | 监听 `.nezha/events/<taskId>/events.jsonl`，把 hook 事件回投到前端 |
 | `agent_assist.rs` | 智能体辅助调用：headless 命令生成任务名、commit message 等 |
 | `subprocess.rs` | 子进程通用封装（带超时 / kill_on_drop） |
@@ -128,11 +128,11 @@ ErrorBoundary  (全局兜底)
 
 **权限模式 → CLI 标志映射：**
 
-| 模式 | Claude Code (`build_claude_cmd`) | Codex (`build_codex_cmd`) |
-|------|----------------------------------|---------------------------|
-| `ask` | `--permission-mode default` | （默认，无额外标志） |
-| `auto_edit` | `--permission-mode acceptEdits` | `--sandbox workspace-write -a on-request` |
-| `full_access` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` |
+| 模式 | Claude Code (`build_claude_cmd`) |
+|------|----------------------------------|
+| `ask` | `--permission-mode default` |
+| `auto_edit` | `--permission-mode acceptEdits` |
+| `full_access` | `--dangerously-skip-permissions` |
 
 ---
 
@@ -151,7 +151,7 @@ interface Task {
   projectId: string;
   name?: string;
   prompt: string;
-  agent: "claude" | "codex";
+  agent: "claude" | "shell";
   permissionMode: "ask" | "auto_edit" | "full_access";
   status: TaskStatus;
   createdAt: number;
@@ -162,8 +162,7 @@ interface Task {
   processAlive?: boolean;    // interrupted 时区分重连（true）与恢复（false）
   claudeSessionId?: string;
   claudeSessionPath?: string;
-  codexSessionId?: string;
-  codexSessionPath?: string;
+
   // Worktree 集成（一任务一分支一 worktree）
   worktreePath?: string;
   worktreeBranch?: string;
@@ -276,7 +275,7 @@ interface Task {
   1. `container.getBoundingClientRect()` 宽高任一为 0 → 跳过（容器在 `display:none` 子树里，多项目挂载日常状态）
   2. `fitAddon.proposeDimensions()` 返回非有限值 → 跳过
   3. `cols < 2 || rows < 2` → 跳过
-- **Why**：`FitAddon` 在 0 尺寸容器上**不返回 NaN**，而是退化到 `Math.max(MINIMUM_COLS=2, Math.floor(0/cell)) = 2`。放过 → `resize_pty` → `SIGWINCH` → Claude Code / Codex 等全屏 TUI 按 `cols=2` 重排，buffer **永久打散成一字一行不可恢复**。
+- **Why**：`FitAddon` 在 0 尺寸容器上**不返回 NaN**，而是退化到 `Math.max(MINIMUM_COLS=2, Math.floor(0/cell)) = 2`。放过 → `resize_pty` → `SIGWINCH` → Claude Code 等全屏 TUI 按 `cols=2` 重排，buffer **永久打散成一字一行不可恢复**。
 - **后端 `resize_pty` 必须保留畸形尺寸兜底**——前端三层防御漏掉的话也得在这里挡住，防御纵深不允许只剩前端一层。
 - **窗口缩放保持原版的单链路实现**——ResizeObserver 50ms 防抖后执行 `safeFit` + `notifyResize`，不再叠加输出等待、方向相关顺序或只缩 xterm 的实验逻辑；同尺寸请求由后端 `pty_sizes` 去重。隐藏终端仍不得决定 PTY 尺寸。
 
@@ -339,7 +338,7 @@ interface Task {
 遵循 [Conventional Commits](https://www.conventionalcommits.org/)：`<type>(<scope>): <subject>`
 
 - 常用 type：`feat` / `fix` / `chore` / `style` / `refactor` / `docs` / `perf`
-- 常用 scope（参考历史 commit）：`agent` / `git` / `terminal` / `settings` / `notification` / `codex` / `rail` / `hooks` / `window` / `theme` / `shortcuts` / `markdown` / `project`
+- 常用 scope（参考历史 commit）：`agent` / `git` / `terminal` / `settings` / `notification` / `rail` / `hooks` / `window` / `theme` / `shortcuts` / `markdown` / `project`
 - subject 用祈使句、小写开头、不加句号
 
 示例（来自历史）：`fix(git): unstage before first commit and auto-collapse dirs once`、`feat(notification): poll for new notifications every 6h`、`fix(terminal): allow native selection while agent runs`。
@@ -386,6 +385,5 @@ interface Task {
 
 后端监听智能体创建的新会话文件：
 - **Claude Code**：`~/.claude/projects/<encoded-path>/*.jsonl`
-- **Codex**：`<project-path>/.codex/sessions/*.jsonl`
 
 会话通过项目路径、提示词文本和创建时间戳与任务进行匹配。兜底方案是从智能体退出时打印的终端输出中提取会话 ID。这是 UI 在无需直接 API 集成的情况下，将已启动进程与其会话日志关联起来的实现方式。

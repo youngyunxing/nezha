@@ -124,9 +124,9 @@ export function RunningView({
   onReconnect: () => void;
   /** 这一轮的新回复已被看到：把「有新回复」落回「空闲待命」 */
   onMarkRead?: () => void;
-  /** 把当前会话流转给另一个 agent；resolve true = 完成，弹窗自己关 */
+  /** 把当前会话流转到新的 Claude Code 会话；resolve true = 完成，弹窗自己关 */
   onHandoff: (options: HandoffOptions) => Promise<boolean>;
-  /** 没有会话可续时（比如 codex 没留下会话记录）重新开一个，而不是给个死路 */
+  /** 没有会话可续时重新开一个，而不是给个死路 */
   onRestart: () => void;
   /** 会话右下角的快捷输入 */
   quickInputs: QuickInputItem[];
@@ -165,7 +165,7 @@ export function RunningView({
   const resumeSessionId = taskSessionId(task);
   // 纯终端没有会话 id 可 resume：恢复 = 重开一个 shell（屏幕内容由终端快照/输出缓冲带回）。
   const canResume = task.agent === "shell" || !!resumeSessionId;
-  // 没有会话可续（例如 codex 这一版把会话存进 SQLite、没留 rollout）：允许重新开始
+  // 没有会话可续时允许重新开始
   const canRestart = !canResume;
   const restoreState = getRestoreState?.() ?? {};
 
@@ -240,14 +240,13 @@ export function RunningView({
       await invoke<void>("export_session_markdown", {
         sessionPath,
         projectPath,
-        isCodex: task.agent === "codex",
         outputPath,
         taskMeta: {
           name: task.name,
           prompt: task.prompt,
           agent: task.agent,
           createdAt: task.createdAt,
-          sessionId: task.agent === "codex" ? task.codexSessionId : task.claudeSessionId,
+          sessionId: task.claudeSessionId,
           worktreeBranch: task.worktreeBranch,
           baseBranch: task.baseBranch,
           additions: task.additions,
@@ -526,7 +525,7 @@ export function RunningView({
         <FlowHandoff
           open={handoffOpen}
           sourceLabel={agentLabel(task.agent)}
-          defaultTarget={task.agent === "codex" ? "claude" : "codex"}
+          defaultTarget="claude"
           onOpenChange={setHandoffOpen}
           onHandoff={onHandoff}
         />

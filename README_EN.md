@@ -52,21 +52,21 @@ Nezha is a lightweight cross-platform IDE purpose-built for AI coding. It brings
 
 Traditional IDEs and editors like VS Code are fundamentally built around the human developer. In the era of manual programming, features such as plugin ecosystems, refactoring tools, and variable autocomplete were all designed to boost individual productivity. But today, humans write less code while AI writes more. Coding itself is becoming inherently parallel — something that was unimaginable before. Human attention, however, remains limited. Quickly tracking tasks across multiple projects is precisely the problem Nezha sets out to solve.
 
-Nezha is designed with an Agent-First philosophy. Its built-in terminal directly integrates native Claude Code and Codex, and on top of that it incorporates a task system, Git, Git Worktree, terminal, and code editor. For lighter workflows you no longer need to fire up a heavyweight IDE — you can close the loop on task dispatch, code review, and commits without interrupting your in-progress work on other projects.
+Nezha is designed with an Agent-First philosophy. Its built-in terminal directly integrates native Claude Code, and on top of that it incorporates a task system, Git, Git Worktree, terminal, and code editor. For lighter workflows you no longer need to fire up a heavyweight IDE — you can close the loop on task dispatch, code review, and commits without interrupting your in-progress work on other projects.
 
 
 ## Installing Nezha
 
-Before using Nezha, make sure Claude Code / Codex is already installed. On the first launch you may see *"“NeZha” is damaged and can’t be opened. You should move it to the Trash."* This is caused by the installer being unsigned. Resolve it with the following command:
+Before using Nezha, make sure Claude Code is already installed. On the first launch you may see *"“NeZha” is damaged and can’t be opened. You should move it to the Trash."* This is caused by the installer being unsigned. Resolve it with the following command:
 
 ``` bash
 xattr -rd com.apple.quarantine /Applications/nezha.app
 ```
 
 ## Core Features
-- Manage multiple Claude Code and Codex sessions across multiple projects inside a single application, boosting your coding throughput 5× and freeing up your attention.
-- Built-in notifications: when Claude Code or Codex needs human intervention, system notifications and an app badge surface the prompt automatically.
-- Visualized sessions: review the full details of every Claude Code / Codex session directly in the UI, and resume any task at any time.
+- Manage multiple Claude Code sessions across multiple projects inside a single application, boosting your coding throughput 5× and freeing up your attention.
+- Built-in notifications: when Claude Code needs human intervention, system notifications and an app badge surface the prompt automatically.
+- Visualized sessions: review the full details of every Claude Code session directly in the UI, and resume any task at any time.
 - A carefully polished UI style with built-in light, dark, and eye-care modes.
 - Native Git integration with AI-generated Git messages, with first-class support for Git Worktree workflows underneath.
 - A built-in lightweight code editor and Markdown editor with syntax highlighting for every common programming language.

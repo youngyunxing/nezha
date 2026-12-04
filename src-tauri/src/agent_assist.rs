@@ -64,34 +64,20 @@ async fn read_pipe_to_end<R: AsyncRead + Unpin>(
 
 /// 异步启动命名 agent 子进程。超时后通过 `start_kill()` 终止子进程，
 /// 避免阻塞线程和后台 agent 持续运行（M-2 修复）。
-/// 一次性调用各 agent 的参数（提示词直接当参数传，不走 stdin）。
-///
-/// - claude：`-p` + 只读（plan 模式 + 关掉工具）+ 不落会话文件；
-/// - codex：`exec` + read-only 沙箱 + `--ephemeral`（同样不落会话）；
-fn assist_agent_args(agent: &str, prompt: &str) -> Vec<String> {
-    if agent == "codex" {
-        vec![
-            "exec".into(),
-            "--sandbox".into(),
-            "read-only".into(),
-            "--ephemeral".into(),
-            "-c".into(),
-            "approval_policy=\"never\"".into(),
-            prompt.into(),
-        ]
-    } else {
-        vec![
-            "-p".into(),
-            prompt.into(),
-            "--output-format".into(),
-            "text".into(),
-            "--permission-mode".into(),
-            "plan".into(),
-            "--tools".into(),
-            "".into(),
-            "--no-session-persistence".into(),
-        ]
-    }
+/// Claude 一次性辅助调用的参数（提示词直接当参数传，不走 stdin）：
+/// `-p` + 只读（plan 模式 + 关掉工具）+ 不落会话文件。
+fn claude_assist_args(prompt: &str) -> Vec<String> {
+    vec![
+        "-p".into(),
+        prompt.into(),
+        "--output-format".into(),
+        "text".into(),
+        "--permission-mode".into(),
+        "plan".into(),
+        "--tools".into(),
+        "".into(),
+        "--no-session-persistence".into(),
+    ]
 }
 
 async fn run_assist_agent_with_timeout(
@@ -104,7 +90,7 @@ async fn run_assist_agent_with_timeout(
     let login_env: Vec<(String, String)> = crate::app_settings::get_login_shell_env().to_vec();
 
     let mut cmd = tokio::process::Command::new(&launch.program);
-    cmd.args(assist_agent_args(agent, prompt));
+    cmd.args(claude_assist_args(prompt));
     cmd.current_dir(project_path);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
@@ -198,66 +184,6 @@ fn extract_summary_answer(stdout: &str) -> Option<String> {
     }
 }
 
-/// Codex 非交互模式可能先回显 user prompt，prompt 内也包含 `<TITLE>` 示例。
-/// 因此只在最后一个 `codex` 输出段中接受标题标签，避免把 prompt 示例当作答案。
-fn extract_codex_titled_answer(stdout: &str) -> Option<String> {
-    let mut section_start = None;
-    let mut offset = 0;
-
-    for line in stdout.split_inclusive('\n') {
-        if line.trim() == "codex" {
-            section_start = Some(offset + line.len());
-        }
-        offset += line.len();
-    }
-
-    extract_titled_answer(&stdout[section_start?..])
-}
-
-/// Codex 非交互模式 stdout 中包含 banner、user/codex 标签和 token 计数等噪音，
-/// 取最后一行非噪音文本作为模型实际答复。
-fn extract_codex_final_message(stdout: &str) -> String {
-    for line in stdout.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if matches!(trimmed, "user" | "codex" | "thinking") {
-            continue;
-        }
-        if trimmed.chars().all(|c| c == '-') {
-            continue;
-        }
-        if trimmed.starts_with("OpenAI Codex") {
-            continue;
-        }
-        if trimmed.starts_with("hook:") {
-            continue;
-        }
-        if trimmed.starts_with("workdir:")
-            || trimmed.starts_with("model:")
-            || trimmed.starts_with("provider:")
-            || trimmed.starts_with("approval:")
-            || trimmed.starts_with("sandbox:")
-            || trimmed.starts_with("session id:")
-            || trimmed.starts_with("reasoning effort:")
-            || trimmed.starts_with("reasoning summaries:")
-            || trimmed.starts_with("tokens used")
-        {
-            continue;
-        }
-        // 跳过纯数字（含逗号）的 token 计数行，例如 "16,330"
-        if trimmed
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == ',' || c.is_whitespace())
-        {
-            continue;
-        }
-        return trimmed.to_string();
-    }
-    String::new()
-}
-
 fn sanitize_title(raw: &str) -> String {
     let trimmed = raw.trim();
     let trimmed = trimmed
@@ -310,10 +236,9 @@ pub async fn generate_task_name(
     session_path: Option<String>,
     original_prompt: String,
 ) -> Result<String, String> {
-    if !matches!(agent.as_str(), "claude" | "codex") {
+    if agent != "claude" {
         return Err(format!("Unsupported agent: {}", agent));
     }
-    let is_codex = agent == "codex";
 
     // 1. 校验 project_path 合法（M-3）
     let project_for_validation = project_path.clone();
@@ -325,7 +250,7 @@ pub async fn generate_task_name(
     let summary = if let Some(raw_path) = session_path {
         let project_for_summary = project_path.clone();
         tokio::task::spawn_blocking(move || {
-            match crate::session::validate_session_path(&raw_path, &project_for_summary, is_codex) {
+            match crate::session::validate_session_path(&raw_path, &project_for_summary) {
                 Ok(canonical) => {
                     crate::session::extract_session_summary_text(&canonical.to_string_lossy(), 7000)
                 }
@@ -356,13 +281,7 @@ pub async fn generate_task_name(
     }
 
     let raw = String::from_utf8_lossy(&output.stdout).into_owned();
-    // Codex 只接受最后一个 `codex` 输出段里的 <TITLE>，避免命中 prompt 回显里的示例；
-    // 未命中再回退到 banner 过滤。
-    let answer = if is_codex {
-        extract_codex_titled_answer(&raw).unwrap_or_else(|| extract_codex_final_message(&raw))
-    } else {
-        extract_titled_answer(&raw).unwrap_or_else(|| raw.trim().to_string())
-    };
+    let answer = extract_titled_answer(&raw).unwrap_or_else(|| raw.trim().to_string());
 
     let sanitized = sanitize_title(&answer);
     if sanitized.is_empty() {
@@ -376,19 +295,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn assist_args_per_agent() {
-        let claude = assist_agent_args("claude", "写个摘要");
+    fn claude_assist_args_use_read_only_ephemeral_session() {
+        let claude = claude_assist_args("写个摘要");
         assert!(claude.contains(&"--permission-mode".to_string()));
         assert!(claude.contains(&"--no-session-persistence".to_string()));
-
-        let codex = assist_agent_args("codex", "写个摘要");
-        assert_eq!(codex[0], "exec");
-        assert!(codex.contains(&"read-only".to_string()));
     }
 
     #[test]
     fn extracts_titled_answer_from_wrapped_output() {
-        let stdout = "OpenAI Codex v0.128\nuser\n...\ncodex\n<TITLE>修复登录页 token 过期</TITLE>\ntokens used\n12,345\n";
+        let stdout = "Claude Code v2.1.87\n<TITLE>修复登录页 token 过期</TITLE>\n";
         assert_eq!(
             extract_titled_answer(stdout).as_deref(),
             Some("修复登录页 token 过期")
@@ -397,29 +312,11 @@ mod tests {
 
     #[test]
     fn extract_titled_takes_last_match_avoiding_prompt_echo() {
-        // 模拟 Codex stdout 中 prompt 被回显（含 prompt 内嵌示例标签），随后才是模型实际答复
-        let stdout = "user\n...例如：<TITLE>修复登录页 token 过期</TITLE> 是示例\nhook: SessionStart\ncodex\n<TITLE>重构 PTY 缓冲区到 64KB</TITLE>\ntokens used\n";
+        // prompt 被回显（含 prompt 内嵌示例标签），随后才是模型实际答复
+        let stdout = "user\n...例如：<TITLE>修复登录页 token 过期</TITLE> 是示例\n<TITLE>重构 PTY 缓冲区到 64KB</TITLE>\n";
         assert_eq!(
             extract_titled_answer(stdout).as_deref(),
             Some("重构 PTY 缓冲区到 64KB")
-        );
-        assert_eq!(
-            extract_codex_titled_answer(stdout).as_deref(),
-            Some("重构 PTY 缓冲区到 64KB")
-        );
-    }
-
-    #[test]
-    fn extract_codex_titled_answer_ignores_prompt_echo_sample() {
-        let stdout = "OpenAI Codex v0.128\nuser\n正确示例：<TITLE>修复登录页 token 过期</TITLE>\nhook: SessionStart\ncodex\n重命名任务标题生成逻辑\ntokens used\n1,234\n";
-        assert_eq!(
-            extract_titled_answer(stdout).as_deref(),
-            Some("修复登录页 token 过期")
-        );
-        assert_eq!(extract_codex_titled_answer(stdout), None);
-        assert_eq!(
-            extract_codex_final_message(stdout),
-            "重命名任务标题生成逻辑"
         );
     }
 
@@ -437,15 +334,6 @@ mod tests {
         assert_eq!(extract_titled_answer("plain output without tags"), None);
         assert_eq!(extract_titled_answer("<TITLE></TITLE>"), None);
         assert_eq!(extract_titled_answer("<TITLE>  </TITLE>"), None);
-    }
-
-    #[test]
-    fn extracts_codex_final_message_skipping_banner_and_tokens() {
-        let stdout = "OpenAI Codex v0.128.0 (research preview)\n--------\nworkdir: /tmp\nmodel: gpt-5.5\nprovider: openai\nsession id: 019e\n--------\nuser\nReply with hi\nhook: SessionStart\nhook: SessionStart Completed\ncodex\n修复登录页 token 过期问题\ntokens used\n16,330\n";
-        assert_eq!(
-            extract_codex_final_message(stdout),
-            "修复登录页 token 过期问题"
-        );
     }
 
     #[test]
@@ -515,7 +403,7 @@ pub async fn compress_session_context(
     agent: String,
     session_path: Option<String>,
 ) -> Result<String, String> {
-    if !matches!(agent.as_str(), "claude" | "codex") {
+    if agent != "claude" {
         return Err(format!("Unsupported agent: {}", agent));
     }
 
@@ -526,24 +414,26 @@ pub async fn compress_session_context(
 
     let raw_path = session_path.ok_or_else(|| "缺少会话文件路径".to_string())?;
     let project_for_summary = project_path.clone();
-    let transcript = tokio::task::spawn_blocking(move || {
-        match crate::session::validate_session_path(&raw_path, &project_for_summary, false) {
-            Ok(canonical) => crate::session::extract_session_summary_text(
-                &canonical.to_string_lossy(),
-                COMPRESS_SUMMARY_CHARS,
-            ),
-            Err(e) => {
-                eprintln!("[compress_session_context] session_path 校验失败：{}", e);
-                None
+    let transcript =
+        tokio::task::spawn_blocking(move || {
+            match crate::session::validate_session_path(&raw_path, &project_for_summary) {
+                Ok(canonical) => crate::session::extract_session_summary_text(
+                    &canonical.to_string_lossy(),
+                    COMPRESS_SUMMARY_CHARS,
+                ),
+                Err(e) => {
+                    eprintln!("[compress_session_context] session_path 校验失败：{}", e);
+                    None
+                }
             }
-        }
-    })
-    .await
-    .map_err(|e| format!("摘要线程错误: {}", e))?
-    .ok_or_else(|| "读不到会话内容".to_string())?;
+        })
+        .await
+        .map_err(|e| format!("摘要线程错误: {}", e))?
+        .ok_or_else(|| "读不到会话内容".to_string())?;
 
     let prompt = COMPRESS_PROMPT_TEMPLATE.replace("{summary}", &transcript);
-    let output = run_assist_agent_with_timeout(&agent, &project_path, &prompt, COMPRESS_TIMEOUT).await?;
+    let output =
+        run_assist_agent_with_timeout(&agent, &project_path, &prompt, COMPRESS_TIMEOUT).await?;
 
     if !output.status.success() {
         return Err(format!(

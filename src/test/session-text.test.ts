@@ -52,7 +52,7 @@ describe("流转的开场白", () => {
   });
 
   it("没写交接说明时给一句默认指令，不留空", () => {
-    const prompt = buildHandoffPrompt({ sourceLabel: "Codex", contextText: "x", note: "   " });
+    const prompt = buildHandoffPrompt({ sourceLabel: "Claude Code", contextText: "x", note: "   " });
     expect(prompt).toContain("请先看懂上面的上下文");
     expect(prompt).not.toContain("交接说明：");
   });
