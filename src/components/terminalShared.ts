@@ -969,8 +969,13 @@ export function createFitStabilizer(options: {
     pending = setTimeout(() => {
       pending = null;
       const again = options.measure();
-      // 两次不一致 = 这一瞬间的布局在抖，丢掉；真正的尺寸变化会再来一次 request
-      if (!again || again.cols !== first.cols || again.rows !== first.rows) return;
+      // 两次不一致 = 布局还在变化。以最新测量重新开始确认，不能直接丢掉：
+      // ResizeObserver 可能只通知这一次，丢掉后手动缩放就永远不会应用最终尺寸。
+      if (!again) return;
+      if (again.cols !== first.cols || again.rows !== first.rows) {
+        request();
+        return;
+      }
       options.apply(again);
     }, options.confirmMs);
   };

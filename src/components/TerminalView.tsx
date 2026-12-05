@@ -155,7 +155,6 @@ export function TerminalView({
   const onReadyRef = useRef(onReady);
   const onSnapshotRef = useRef(onSnapshot);
   const fitStabilizerRef = useRef<{ request: () => void; cancel: () => void } | null>(null);
-  const lastSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const shiftEnterNewlineRef = useRef<boolean>(DEFAULT_SHIFT_ENTER_NEWLINE);
   onReadyRef.current = onReady;
   onSnapshotRef.current = onSnapshot;
@@ -165,12 +164,9 @@ export function TerminalView({
   onResizeRef.current = onResize;
   onRegisterRef.current = onRegisterTerminal;
 
-  // 仅在 cols/rows 真正变化时回调；否则会触发 resize_pty → SIGWINCH →
-  // 下游 TUI（Claude Code）全屏重绘，导致每次切回都看到一次多余重画。
+  // 相同尺寸也交给后端：它只会去重真正写 PTY 的操作，并会取消此前排队的旧尺寸。
+  // 前端若自行去重，一旦 PTY 被旧请求改错，后续同尺寸纠正就永远发不出去。
   const notifyResize = useCallback((cols: number, rows: number, source: string) => {
-    const last = lastSizeRef.current;
-    if (last && last.cols === cols && last.rows === rows) return;
-    lastSizeRef.current = { cols, rows };
     onResizeRef.current(cols, rows, source);
   }, []);
 

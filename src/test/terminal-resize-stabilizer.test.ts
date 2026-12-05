@@ -141,7 +141,7 @@ describe("终端尺寸抖动闸门", () => {
     expect(h.applied).toEqual([]);
   });
 
-  it("抖动被丢掉后，真实尺寸变化仍能在下一次 request 发出去", () => {
+  it("两次测量不一致会继续确认，无需再依赖新的 ResizeObserver 通知", () => {
     const h = harness({ cols: 151, rows: 60 });
     h.stabilizer.request();
     vi.advanceTimersByTime(60);
@@ -149,10 +149,8 @@ describe("终端尺寸抖动闸门", () => {
     vi.advanceTimersByTime(60);
     expect(h.applied).toEqual([]);
 
-    // 用户真的把窗口拖宽了
-    h.setSize({ cols: 170, rows: 60 });
-    h.stabilizer.request();
+    // 第一次确认发现 151→156；以 156 再确认一轮后必须落地。
     vi.advanceTimersByTime(120);
-    expect(h.applied).toEqual([{ cols: 170, rows: 60 }]);
+    expect(h.applied).toEqual([{ cols: 156, rows: 60 }]);
   });
 });

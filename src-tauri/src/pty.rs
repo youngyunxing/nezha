@@ -1279,6 +1279,26 @@ fn pty_resize_gate() -> &'static PtyResizeGate {
 }
 
 impl PtyResizeGate {
+    /// 提交最新尺寸。若它已经等于 PTY 当前尺寸，也必须取消此前排队的旧尺寸：
+    /// 否则 mount=84 → font=87（当前已是 87）时，font 被去重跳过，旧的 84 却仍会落地。
+    fn submit<F>(
+        &self,
+        task_id: &str,
+        current: Option<(u16, u16)>,
+        next: (u16, u16),
+        source: &str,
+        debounce: Duration,
+        apply: F,
+    ) where
+        F: FnOnce(String, (u16, u16), String) + Send + 'static,
+    {
+        if !should_apply_pty_resize(current, next) {
+            self.cancel(task_id);
+            return;
+        }
+        self.schedule(task_id, next, source, debounce, apply);
+    }
+
     /// 登记一次尺寸请求并重启 debounce 定时器；apply 只会拿到窗口结束时的最后尺寸。
     fn schedule<F>(
         &self,
@@ -1403,13 +1423,11 @@ pub async fn resize_pty(
     let source = source.unwrap_or_else(|| "unknown".to_string());
     let current = task_manager.pty_sizes.lock().get(&task_id).copied();
     record_pty_resize(&task_id, current, next, false, &source, "request");
-    if !should_apply_pty_resize(current, next) {
-        return Ok(());
-    }
     // 真正的 resize 统一走闸门：前端任何路径（含挂载/字体/首帧直发）都一样要等
-    // 窗口结束，窗口内被更新尺寸替换掉的请求永远不会触发 SIGWINCH。
-    pty_resize_gate().schedule(
+    // 窗口结束。即使 next 与当前尺寸相同，也要让 submit 取消此前排队的旧尺寸。
+    pty_resize_gate().submit(
         &task_id,
+        current,
         next,
         &source,
         PTY_RESIZE_DEBOUNCE,
@@ -1517,6 +1535,36 @@ mod pty_resize_gate_tests {
         gate.cancel("task");
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(applied.lock().is_empty());
+        assert!(gate.pending.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn same_as_current_request_cancels_stale_pending_size() {
+        let gate = PtyResizeGate::default();
+        let applied = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&applied);
+        // 实测：mount 先报 84；font 随后报 87，而 PTY 当前本来就是 87。
+        gate.schedule(
+            "task",
+            (84, 48),
+            "mount",
+            Duration::from_millis(30),
+            move |_id, next, _source| {
+                sink.lock().push(next);
+            },
+        );
+        gate.submit(
+            "task",
+            Some((87, 48)),
+            (87, 48),
+            "font",
+            Duration::from_millis(30),
+            move |_id, next, _source| {
+                panic!("同尺寸请求不应安排新的 resize: {next:?}");
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(applied.lock().is_empty(), "旧的 84 列不能再落地");
         assert!(gate.pending.lock().is_empty());
     }
 }
