@@ -371,7 +371,12 @@ function FilePreviewPane({
             isMarkdown && previewMode ? (
               <div className="md-preview-pane">
                 <div ref={scrollRef} className="md-preview-scroll">
-                  <MarkdownPreviewContent html={markdownHtml} onJump={jumpToHeading} />
+                  <MarkdownPreviewContent
+                    html={markdownHtml}
+                    onJump={jumpToHeading}
+                    filePath={filePath}
+                    projectPath={projectPath}
+                  />
                 </div>
                 {toc.length > 0 && (
                   <MarkdownToc toc={toc} activeId={activeHeadingId} onJump={jumpToHeading} />

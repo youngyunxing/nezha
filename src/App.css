@@ -808,6 +808,19 @@ body {
   max-width: 100%;
   border-radius: 6px;
 }
+.md-preview img.md-image-loading {
+  opacity: 0.35;
+}
+.md-preview img.md-image-load-error {
+  opacity: 0.55;
+  min-width: 48px;
+  min-height: 24px;
+  padding: 4px 8px;
+  border: 1px dashed var(--border-medium);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 12px;
+}
 .md-preview table {
   border-collapse: collapse;
   width: 100%;

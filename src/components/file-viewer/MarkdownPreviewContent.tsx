@@ -1,6 +1,8 @@
-import type { MouseEvent } from "react";
+import { useEffect, useRef, type MouseEvent } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { normalizeExternalHttpUrl } from "../../utils/externalUrl";
+import { resolveMarkdownImagePath } from "./markdownImages";
 
 export type MarkdownLinkAction =
   | { kind: "external"; url: string }
@@ -29,10 +31,61 @@ export function classifyMarkdownHref(rawHref: string | null): MarkdownLinkAction
 export function MarkdownPreviewContent({
   html,
   onJump,
+  filePath,
+  projectPath,
 }: {
   html: string;
   onJump: (id: string) => void;
+  filePath?: string;
+  projectPath?: string;
 }) {
+  const previewRef = useRef<HTMLDivElement>(null);
+  const imageCacheRef = useRef(new Map<string, Promise<string>>());
+
+  useEffect(() => {
+    const root = previewRef.current;
+    if (!root || !filePath || !projectPath) return;
+    let cancelled = false;
+
+    for (const image of Array.from(root.querySelectorAll("img"))) {
+      const rawSrc = image.getAttribute("src");
+      const resolved = resolveMarkdownImagePath(rawSrc, filePath);
+      if (!resolved) continue;
+
+      image.dataset.mdLocalSrc = resolved;
+      image.classList.add("md-image-loading");
+
+      let request = imageCacheRef.current.get(resolved);
+      if (!request) {
+        request = invoke<{ dataUrl: string }>("read_image_preview", {
+          path: resolved,
+          projectPath,
+        }).then((preview) => preview.dataUrl);
+        imageCacheRef.current.set(resolved, request);
+      }
+
+      request
+        .then((dataUrl) => {
+          if (cancelled) return;
+          image.src = dataUrl;
+          image.classList.remove("md-image-loading", "md-image-load-error");
+          image.removeAttribute("data-md-image-error");
+        })
+        .catch(() => {
+          if (cancelled) return;
+          imageCacheRef.current.delete(resolved);
+          image.classList.remove("md-image-loading");
+          image.classList.add("md-image-load-error");
+          image.dataset.mdImageError = "true";
+          image.title = `Image unavailable: ${resolved}`;
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [html, filePath, projectPath]);
+
   const handleClick = (event: MouseEvent<HTMLDivElement>) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
@@ -56,6 +109,6 @@ export function MarkdownPreviewContent({
   };
 
   return (
-    <div className="md-preview" onClick={handleClick} dangerouslySetInnerHTML={{ __html: html }} />
+    <div ref={previewRef} className="md-preview" onClick={handleClick} dangerouslySetInnerHTML={{ __html: html }} />
   );
 }
