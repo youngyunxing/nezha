@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Marked } from "marked";
 import DOMPurify from "dompurify";
@@ -9,6 +9,7 @@ import { githubDark, githubLight } from "@uiw/codemirror-theme-github";
 import { solarizedLight } from "@uiw/codemirror-theme-solarized";
 import { ImagePreviewPane } from "./file-viewer/ImagePreviewPane";
 import { MarkdownPreviewContent } from "./file-viewer/MarkdownPreviewContent";
+import { inlineMarkdownImages } from "./file-viewer/markdownImages";
 import { useLanguageExtension } from "./file-viewer/languageExtensions";
 import type { OpenFileTab } from "../hooks/useProjectPanels";
 import type { ThemeVariant } from "../types";
@@ -199,10 +200,38 @@ function FilePreviewPane({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
   const showMarkdownPreview = isMarkdown && previewMode && content !== null;
-  const { html: markdownHtml, toc } = useMemo(
+  const { html: rawMarkdownHtml, toc } = useMemo(
     () => (isMarkdown && content !== null ? renderMarkdownWithToc(content) : { html: "", toc: [] }),
     [isMarkdown, content],
   );
+  const [markdownHtml, setMarkdownHtml] = useState("");
+  const markdownImageCacheRef = useRef(new Map<string, Promise<string>>());
+
+  const loadMarkdownImage = useCallback((path: string) => {
+    const cached = markdownImageCacheRef.current.get(path);
+    if (cached) return cached;
+    const request = invoke<ImagePreviewData>("read_image_preview", {
+      path,
+      projectPath,
+    }).then((preview) => preview.dataUrl);
+    markdownImageCacheRef.current.set(path, request);
+    void request.catch(() => markdownImageCacheRef.current.delete(path));
+    return request;
+  }, [projectPath]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setMarkdownHtml(rawMarkdownHtml);
+    if (!showMarkdownPreview || !rawMarkdownHtml) return;
+
+    void inlineMarkdownImages(rawMarkdownHtml, filePath, loadMarkdownImage)
+      .then((resolvedHtml) => {
+        if (!cancelled) setMarkdownHtml(resolvedHtml);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [rawMarkdownHtml, showMarkdownPreview, filePath, loadMarkdownImage]);
 
   const jumpToHeading = (id: string) => {
     const target = scrollRef.current?.querySelector<HTMLElement>(`#${CSS.escape(id)}`);
@@ -374,8 +403,6 @@ function FilePreviewPane({
                   <MarkdownPreviewContent
                     html={markdownHtml}
                     onJump={jumpToHeading}
-                    filePath={filePath}
-                    projectPath={projectPath}
                   />
                 </div>
                 {toc.length > 0 && (

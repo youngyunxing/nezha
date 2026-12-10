@@ -100,3 +100,44 @@ export function resolveMarkdownImagePath(
   const base = dirname(markdownFilePath);
   return normalizePath(base ? `${base}/${src}` : src);
 }
+
+export type MarkdownImageLoader = (path: string) => Promise<string>;
+
+/**
+ * Inline project-local images into the HTML string before React renders it.
+ *
+ * Mutating <img> nodes after `dangerouslySetInnerHTML` is fragile: any later
+ * parent re-render can recreate the nodes and discard the data URLs. Rewriting
+ * the HTML makes the resolved src part of React's own render input.
+ */
+export async function inlineMarkdownImages(
+  html: string,
+  markdownFilePath: string,
+  loadImage: MarkdownImageLoader,
+): Promise<string> {
+  if (typeof DOMParser === "undefined" || !html.includes("<img")) return html;
+
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const images = Array.from(doc.querySelectorAll("img"));
+  if (images.length === 0) return html;
+
+  await Promise.all(images.map(async (image) => {
+    const rawSrc = image.getAttribute("src");
+    const resolved = resolveMarkdownImagePath(rawSrc, markdownFilePath);
+    if (!resolved) return;
+
+    image.setAttribute("data-md-local-src", resolved);
+    image.classList.add("md-image-loading");
+    try {
+      image.setAttribute("src", await loadImage(resolved));
+      image.classList.remove("md-image-loading", "md-image-load-error");
+    } catch {
+      image.classList.remove("md-image-loading");
+      image.classList.add("md-image-load-error");
+      image.setAttribute("data-md-image-error", "true");
+      image.setAttribute("title", `Image unavailable: ${resolved}`);
+    }
+  }));
+
+  return doc.body.innerHTML;
+}
