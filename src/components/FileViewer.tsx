@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Marked } from "marked";
 import DOMPurify from "dompurify";
@@ -10,6 +10,7 @@ import { solarizedLight } from "@uiw/codemirror-theme-solarized";
 import { ImagePreviewPane } from "./file-viewer/ImagePreviewPane";
 import { MarkdownPreviewContent } from "./file-viewer/MarkdownPreviewContent";
 import { inlineMarkdownImages } from "./file-viewer/markdownImages";
+import { loadMarkdownScroll, markdownScrollTarget, saveMarkdownScroll } from "./file-viewer/markdownScroll";
 import { useLanguageExtension } from "./file-viewer/languageExtensions";
 import type { OpenFileTab } from "../hooks/useProjectPanels";
 import type { ThemeVariant } from "../types";
@@ -198,6 +199,9 @@ function FilePreviewPane({
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const savedResetRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const restorePendingRef = useRef(true);
+  const restoringScrollRef = useRef(false);
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
   const showMarkdownPreview = isMarkdown && previewMode && content !== null;
   const { html: rawMarkdownHtml, toc } = useMemo(
@@ -232,6 +236,74 @@ function FilePreviewPane({
       cancelled = true;
     };
   }, [rawMarkdownHtml, showMarkdownPreview, filePath, loadMarkdownImage]);
+
+  const persistMarkdownScroll = useCallback(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    saveMarkdownScroll(
+      filePath,
+      element.scrollTop,
+      element.scrollHeight - element.clientHeight,
+    );
+  }, [filePath]);
+
+  const handleMarkdownScroll = useCallback(() => {
+    if (restoringScrollRef.current) return;
+    restorePendingRef.current = false;
+    if (scrollPersistTimerRef.current) clearTimeout(scrollPersistTimerRef.current);
+    scrollPersistTimerRef.current = setTimeout(persistMarkdownScroll, 150);
+  }, [persistMarkdownScroll]);
+
+  useLayoutEffect(() => {
+    if (!showMarkdownPreview) return;
+    const element = scrollRef.current;
+    if (!element) return;
+    const saved = loadMarkdownScroll(filePath);
+    if (!saved) return;
+
+    restorePendingRef.current = true;
+    let followUpFrame = 0;
+    const applyPosition = () => {
+      if (!restorePendingRef.current) return;
+      const maxScroll = element.scrollHeight - element.clientHeight;
+      restoringScrollRef.current = true;
+      element.scrollTop = markdownScrollTarget(saved, maxScroll);
+      followUpFrame = requestAnimationFrame(() => {
+        restoringScrollRef.current = false;
+      });
+    };
+
+    applyPosition();
+    const frame = requestAnimationFrame(applyPosition);
+    const images = Array.from(element.querySelectorAll("img"));
+    const onImageLoad = () => {
+      if (restorePendingRef.current) applyPosition();
+    };
+    images.forEach((image) => {
+      if (!image.complete) image.addEventListener("load", onImageLoad);
+    });
+
+    return () => {
+      cancelAnimationFrame(frame);
+      cancelAnimationFrame(followUpFrame);
+      restoringScrollRef.current = false;
+      images.forEach((image) => image.removeEventListener("load", onImageLoad));
+    };
+  }, [markdownHtml, showMarkdownPreview, filePath]);
+
+  useEffect(() => {
+    if (!showMarkdownPreview) return;
+    return () => {
+      if (scrollPersistTimerRef.current) clearTimeout(scrollPersistTimerRef.current);
+      persistMarkdownScroll();
+    };
+  }, [showMarkdownPreview, persistMarkdownScroll]);
+
+  useEffect(() => {
+    const flush = () => persistMarkdownScroll();
+    window.addEventListener("pagehide", flush);
+    return () => window.removeEventListener("pagehide", flush);
+  }, [persistMarkdownScroll]);
 
   const jumpToHeading = (id: string) => {
     const target = scrollRef.current?.querySelector<HTMLElement>(`#${CSS.escape(id)}`);
@@ -295,6 +367,7 @@ function FilePreviewPane({
     () => () => {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       if (savedResetRef.current) clearTimeout(savedResetRef.current);
+      if (scrollPersistTimerRef.current) clearTimeout(scrollPersistTimerRef.current);
     },
     [],
   );
@@ -399,7 +472,7 @@ function FilePreviewPane({
           ) : content !== null ? (
             isMarkdown && previewMode ? (
               <div className="md-preview-pane">
-                <div ref={scrollRef} className="md-preview-scroll">
+                <div ref={scrollRef} className="md-preview-scroll" onScroll={handleMarkdownScroll}>
                   <MarkdownPreviewContent
                     html={markdownHtml}
                     onJump={jumpToHeading}

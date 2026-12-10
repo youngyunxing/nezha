@@ -1,7 +1,8 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { inlineMarkdownImages } from "../components/file-viewer/markdownImages";
+import { loadMarkdownScroll } from "../components/file-viewer/markdownScroll";
 import { FileViewer } from "../components/FileViewer";
 import { I18nProvider } from "../i18n";
 
@@ -22,6 +23,7 @@ const preview = {
 describe("Markdown preview images", () => {
   beforeEach(() => {
     vi.mocked(invoke).mockReset();
+    window.localStorage.clear();
   });
 
   it("rewrites a local image to a data URL inside the HTML string", async () => {
@@ -85,5 +87,41 @@ describe("Markdown preview images", () => {
       path: "/repo/docs/guide/figs/nav.png",
       projectPath: "/repo",
     });
+  });
+
+  it("saves the reading position when the Markdown preview scrolls", async () => {
+    const filePath = "/repo/docs/guide/长文.md";
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === "read_file_content") {
+        return Promise.resolve("正文\n\n下一段");
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    const { container } = render(
+      <I18nProvider>
+        <FileViewer
+          tabs={[{ path: filePath, name: "长文.md" }]}
+          activeFilePath={filePath}
+          projectPath="/repo"
+          themeVariant="light"
+          previewModes={{ [filePath]: true }}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("下一段")).toBeInTheDocument());
+    const scroller = container.querySelector<HTMLElement>(".md-preview-scroll");
+    expect(scroller).not.toBeNull();
+    Object.defineProperties(scroller!, {
+      scrollHeight: { configurable: true, value: 2000 },
+      clientHeight: { configurable: true, value: 1000 },
+      scrollTop: { configurable: true, writable: true, value: 500 },
+    });
+
+    fireEvent.scroll(scroller!);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    expect(loadMarkdownScroll(filePath)?.ratio).toBeCloseTo(0.5);
   });
 });
