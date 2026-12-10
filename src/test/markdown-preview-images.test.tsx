@@ -124,4 +124,37 @@ describe("Markdown preview images", () => {
 
     expect(loadMarkdownScroll(filePath)?.ratio).toBeCloseTo(0.5);
   });
+
+  it("saves immediately when switching away before the debounce fires", async () => {
+    const filePath = "/repo/docs/guide/快速切换.md";
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === "read_file_content") return Promise.resolve("正文");
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    const { container, unmount } = render(
+      <I18nProvider>
+        <FileViewer
+          tabs={[{ path: filePath, name: "快速切换.md" }]}
+          activeFilePath={filePath}
+          projectPath="/repo"
+          themeVariant="light"
+          previewModes={{ [filePath]: true }}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("正文")).toBeInTheDocument());
+    const scroller = container.querySelector<HTMLElement>(".md-preview-scroll")!;
+    Object.defineProperties(scroller, {
+      scrollHeight: { configurable: true, value: 2000 },
+      clientHeight: { configurable: true, value: 1000 },
+      scrollTop: { configurable: true, writable: true, value: 600 },
+    });
+
+    fireEvent.scroll(scroller);
+    unmount();
+
+    expect(loadMarkdownScroll(filePath)?.ratio).toBeCloseTo(0.6);
+  });
 });

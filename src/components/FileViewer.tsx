@@ -200,6 +200,7 @@ function FilePreviewPane({
   const savedResetRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const scrollPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollMetricsRef = useRef({ top: 0, maxScroll: 0 });
   const restorePendingRef = useRef(true);
   const restoringScrollRef = useRef(false);
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
@@ -238,18 +239,19 @@ function FilePreviewPane({
   }, [rawMarkdownHtml, showMarkdownPreview, filePath, loadMarkdownImage]);
 
   const persistMarkdownScroll = useCallback(() => {
-    const element = scrollRef.current;
-    if (!element) return;
-    saveMarkdownScroll(
-      filePath,
-      element.scrollTop,
-      element.scrollHeight - element.clientHeight,
-    );
+    const { top, maxScroll } = scrollMetricsRef.current;
+    saveMarkdownScroll(filePath, top, maxScroll);
   }, [filePath]);
 
   const handleMarkdownScroll = useCallback(() => {
     if (restoringScrollRef.current) return;
+    const element = scrollRef.current;
+    if (!element) return;
     restorePendingRef.current = false;
+    scrollMetricsRef.current = {
+      top: element.scrollTop,
+      maxScroll: Math.max(0, element.scrollHeight - element.clientHeight),
+    };
     if (scrollPersistTimerRef.current) clearTimeout(scrollPersistTimerRef.current);
     scrollPersistTimerRef.current = setTimeout(persistMarkdownScroll, 150);
   }, [persistMarkdownScroll]);
@@ -268,6 +270,10 @@ function FilePreviewPane({
       const maxScroll = element.scrollHeight - element.clientHeight;
       restoringScrollRef.current = true;
       element.scrollTop = markdownScrollTarget(saved, maxScroll);
+      scrollMetricsRef.current = {
+        top: element.scrollTop,
+        maxScroll: Math.max(0, maxScroll),
+      };
       followUpFrame = requestAnimationFrame(() => {
         restoringScrollRef.current = false;
       });
@@ -298,6 +304,14 @@ function FilePreviewPane({
       persistMarkdownScroll();
     };
   }, [showMarkdownPreview, persistMarkdownScroll]);
+
+  // Switching from a file to a session unmounts this component. Layout-effect
+  // cleanup still has the last scroll metrics, so an immediate switch never
+  // loses the position to the 150ms debounce.
+  useLayoutEffect(() => () => {
+    if (scrollPersistTimerRef.current) clearTimeout(scrollPersistTimerRef.current);
+    persistMarkdownScroll();
+  }, [persistMarkdownScroll]);
 
   useEffect(() => {
     const flush = () => persistMarkdownScroll();
