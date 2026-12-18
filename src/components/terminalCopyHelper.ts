@@ -165,17 +165,17 @@ export async function smartCopy(terminal: Terminal): Promise<boolean> {
 }
 
 // --- copy-on-select 应用级开关：懒启动的模块级单例,跟随设置弹窗的 CHANGED 事件刷新。
-// 默认 false(加载失败也回落 false),与后端 default 一致——功能宁可迟开不可误开。
-let copyOnSelectEnabled = false;
+// 默认开启；加载失败也保留开启，因为用户明确希望“选中即复制”。
+let copyOnSelectEnabled = true;
 let copyOnSelectWatcherStarted = false;
 
 function refreshCopyOnSelectSetting() {
   invoke<{ terminal_copy_on_select?: unknown }>("load_app_settings")
     .then((settings) => {
-      copyOnSelectEnabled = settings.terminal_copy_on_select === true;
+      copyOnSelectEnabled = settings.terminal_copy_on_select !== false;
     })
     .catch(() => {
-      copyOnSelectEnabled = false;
+      copyOnSelectEnabled = true;
     });
 }
 
@@ -186,49 +186,151 @@ function ensureCopyOnSelectWatcher() {
   window.addEventListener(APP_SETTINGS_CHANGED_EVENT, refreshCopyOnSelectSetting);
 }
 
+export interface SelectionCopyController {
+  /** Selection coordinates changed (drag or keyboard). */
+  selectionChanged: () => void;
+  pointerDown: () => void;
+  pointerUp: () => void;
+  cancel: () => void;
+}
+
 /**
- * 框选松手后自动复制选区（copy-on-select）。
+ * Debounced copy-on-select state machine.
  *
- * 触发点必须是 pointerup 一次性动作，绝不能挂在 onSelectionChange 上：
- * 拖选过程中 selection change 连续触发，大选区反复 getSelection() 会产生
- * 长任务（smartCopy 的分块读取正是为规避它而存在）。
+ * Selection changes fire continuously while dragging, so copying immediately
+ * would hammer the clipboard. Wait for a quiet period instead; while the mouse
+ * is still down, do nothing until pointerup. The key is cheap (selection
+ * coordinates), never the full selected text — large selections must still go
+ * through smartCopy's chunked reader.
+ */
+export function createSelectionCopyController(options: {
+  delayMs: number;
+  isEnabled: () => boolean;
+  getSelectionKey: () => string;
+  copy: () => Promise<boolean>;
+}): SelectionCopyController {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pointerActive = false;
+  let lastCopiedKey = "";
+  let copyInProgress = false;
+  let copyAgain = false;
+
+  const clearTimer = () => {
+    if (timer === null) return;
+    clearTimeout(timer);
+    timer = null;
+  };
+
+  const schedule = () => {
+    clearTimer();
+    if (!options.isEnabled()) {
+      lastCopiedKey = "";
+      return;
+    }
+    const key = options.getSelectionKey();
+    if (!key) {
+      lastCopiedKey = "";
+      return;
+    }
+    if (key === lastCopiedKey) return;
+
+    timer = setTimeout(() => {
+      timer = null;
+      if (!options.isEnabled()) return;
+      const currentKey = options.getSelectionKey();
+      if (!currentKey || currentKey === lastCopiedKey) return;
+      if (copyInProgress) {
+        copyAgain = true;
+        return;
+      }
+
+      copyInProgress = true;
+      Promise.resolve()
+        .then(() => options.copy())
+        .then((copied) => {
+          if (copied) lastCopiedKey = currentKey;
+        })
+        .catch(() => {})
+        .finally(() => {
+          copyInProgress = false;
+          if (copyAgain) {
+            copyAgain = false;
+            schedule();
+          }
+        });
+    }, options.delayMs);
+  };
+
+  return {
+    selectionChanged: () => {
+      // Dragging: wait for pointerup so intermediate selections never reach
+      // the clipboard.
+      if (pointerActive) {
+        clearTimer();
+        return;
+      }
+      schedule();
+    },
+    pointerDown: () => {
+      pointerActive = true;
+      clearTimer();
+    },
+    pointerUp: () => {
+      if (!pointerActive) return;
+      pointerActive = false;
+      schedule();
+    },
+    cancel: () => {
+      pointerActive = false;
+      copyAgain = false;
+      clearTimer();
+    },
+  };
+}
+
+/**
+ * 框选 / 键盘选区停顿后自动复制（copy-on-select）。
+ *
+ * 绝不能每次 onSelectionChange 都直接 getSelection()：拖选过程中事件连续触发，
+ * 大选区会反复产生长任务。这里只读取轻量的选区坐标做去重，停顿后交给 smartCopy。
  */
 export function attachCopyOnSelect(terminal: Terminal, container: HTMLElement): () => void {
   ensureCopyOnSelectWatcher();
 
-  let selecting = false;
-  let copyInProgress = false;
+  const controller = createSelectionCopyController({
+    delayMs: 220,
+    isEnabled: () => copyOnSelectEnabled,
+    getSelectionKey: () => {
+      if (!terminal.hasSelection()) return "";
+      const sel = getSelectionService(terminal);
+      if (!sel?.selectionStart || !sel?.selectionEnd) return "selection";
+      const { selectionStart: start, selectionEnd: end } = sel;
+      return `${start[0]},${start[1]}:${end[0]},${end[1]}`;
+    },
+    copy: () => smartCopy(terminal),
+  });
 
   const handlePointerDown = (e: PointerEvent) => {
-    if (e.button !== 0) return;
-    selecting = true;
+    if (e.button === 0) controller.pointerDown();
   };
-
-  const completeSelection = () => {
-    // document 级监听：必须先确认拖选起点在终端容器内，否则会响应页面
-    // 其他区域的选择手势（与 attachMacWebKitTerminalGuard 同款守卫）。
-    if (!selecting) return;
-    selecting = false;
-    if (!copyOnSelectEnabled || copyInProgress || !terminal.hasSelection()) return;
-    copyInProgress = true;
-    smartCopy(terminal).finally(() => {
-      copyInProgress = false;
-    });
-  };
-
   const handlePointerUp = (e: PointerEvent) => {
-    if (e.button !== 0) return;
-    completeSelection();
+    if (e.button === 0) controller.pointerUp();
   };
+
+  const selectionDisposable = terminal.onSelectionChange(() => {
+    controller.selectionChanged();
+  });
 
   container.addEventListener("pointerdown", handlePointerDown);
   document.addEventListener("pointerup", handlePointerUp);
-  document.addEventListener("pointercancel", completeSelection);
+  document.addEventListener("pointercancel", controller.cancel);
 
   return () => {
+    controller.cancel();
+    selectionDisposable.dispose();
     container.removeEventListener("pointerdown", handlePointerDown);
     document.removeEventListener("pointerup", handlePointerUp);
-    document.removeEventListener("pointercancel", completeSelection);
+    document.removeEventListener("pointercancel", controller.cancel);
   };
 }
 

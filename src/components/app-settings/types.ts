@@ -31,7 +31,7 @@ export interface AppSettings {
   terminal_shift_enter_newline: boolean;
   claude_force_default_tui: boolean;
   terminal_scrollback: number;
-  /** 终端框选松手后自动把选区复制到剪贴板（copy-on-select） */
+  /** 终端选中并停顿后自动把选区复制到剪贴板（copy-on-select） */
   terminal_copy_on_select: boolean;
 }
 
@@ -45,7 +45,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   terminal_shift_enter_newline: DEFAULT_SHIFT_ENTER_NEWLINE,
   claude_force_default_tui: true,
   terminal_scrollback: DEFAULT_TERMINAL_SCROLLBACK,
-  terminal_copy_on_select: false,
+  terminal_copy_on_select: true,
 };
 
 export interface AgentVersions {

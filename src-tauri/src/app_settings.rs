@@ -31,6 +31,10 @@ fn default_terminal_scrollback() -> u32 {
     1000
 }
 
+fn default_terminal_copy_on_select() -> bool {
+    true
+}
+
 /// scrollback 必须在 [500, 5000] 之间且为 500 的倍数；越界或非整步则就近 snap。
 fn clamp_terminal_scrollback(value: u32) -> u32 {
     let clamped = value.clamp(500, 5000);
@@ -63,9 +67,9 @@ pub struct AppSettings {
     pub claude_force_default_tui: bool,
     #[serde(default = "default_terminal_scrollback")]
     pub terminal_scrollback: u32,
-    /// 终端框选松手后自动把选区复制到剪贴板（copy-on-select）。默认关闭：
-    /// 每次框选都会覆盖剪贴板，对部分用户是反直觉行为。
-    #[serde(default)]
+    /// 终端选中文本并停顿后自动复制（copy-on-select）。默认开启；
+    /// 用户可在设置里关闭。
+    #[serde(default = "default_terminal_copy_on_select")]
     pub terminal_copy_on_select: bool,
 }
 
@@ -77,7 +81,7 @@ impl Default for AppSettings {
             terminal_shift_enter_newline: default_shift_enter_newline(),
             claude_force_default_tui: default_claude_force_default_tui(),
             terminal_scrollback: default_terminal_scrollback(),
-            terminal_copy_on_select: false,
+            terminal_copy_on_select: default_terminal_copy_on_select(),
         }
     }
 }
@@ -173,7 +177,7 @@ fn load_settings_unlocked() -> AppSettings {
             terminal_shift_enter_newline: default_shift_enter_newline(),
             claude_force_default_tui: default_claude_force_default_tui(),
             terminal_scrollback: default_terminal_scrollback(),
-            terminal_copy_on_select: false,
+            terminal_copy_on_select: default_terminal_copy_on_select(),
         });
         if let Ok(dir) = nezha_dir() {
             let _ = fs::create_dir_all(&dir);

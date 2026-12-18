@@ -56,7 +56,7 @@ const translations: Record<string, string> = {
   "appSettings.copyOnSelect": "框选自动复制",
   "appSettings.copyOnSelectToggle": "终端选中文本后自动复制到剪贴板",
   "appSettings.copyOnSelectHint":
-    "开启后,在终端中框选文本、松开鼠标即复制到剪贴板,无需再按 Cmd/Ctrl+C。注意:每次框选都会覆盖剪贴板内容。",
+    "开启后，在终端中选中文本并停顿约 0.2 秒，即自动复制到剪贴板，无需再按 Cmd/Ctrl+C；拖选过程中不会反复覆盖剪贴板。",
   "appSettings.installation": "安装",
   "appSettings.configFile": "配置文件",
   "appSettings.autoDetect": "自动检测",
