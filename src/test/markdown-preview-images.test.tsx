@@ -61,8 +61,8 @@ describe("Markdown preview images", () => {
   it("keeps local images through the full Markdown rendering pipeline", async () => {
     const filePath = "/repo/docs/guide/文章.md";
     vi.mocked(invoke).mockImplementation((command) => {
-      if (command === "read_file_content") {
-        return Promise.resolve("正文\n\n![累计净值](figs/nav.png)");
+      if (command === "read_text_file") {
+        return Promise.resolve({ content: "正文\n\n![累计净值](figs/nav.png)", encoding: "utf-8" });
       }
       if (command === "read_image_preview") return Promise.resolve(preview);
       return Promise.reject(new Error(`Unexpected command: ${command}`));
@@ -92,8 +92,8 @@ describe("Markdown preview images", () => {
   it("saves the reading position when the Markdown preview scrolls", async () => {
     const filePath = "/repo/docs/guide/长文.md";
     vi.mocked(invoke).mockImplementation((command) => {
-      if (command === "read_file_content") {
-        return Promise.resolve("正文\n\n下一段");
+      if (command === "read_text_file") {
+        return Promise.resolve({ content: "正文\n\n下一段", encoding: "utf-8" });
       }
       return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
@@ -125,10 +125,37 @@ describe("Markdown preview images", () => {
     expect(loadMarkdownScroll(filePath)?.ratio).toBeCloseTo(0.5);
   });
 
+  it("shows the detected GBK encoding in the status bar", async () => {
+    const filePath = "/repo/docs/GBK说明.md";
+    vi.mocked(invoke).mockImplementation((command) => {
+      if (command === "read_text_file") {
+        return Promise.resolve({ content: "# 中文标题\n\n正文", encoding: "gb18030" });
+      }
+      return Promise.reject(new Error(`Unexpected command: ${command}`));
+    });
+
+    render(
+      <I18nProvider>
+        <FileViewer
+          tabs={[{ path: filePath, name: "GBK说明.md" }]}
+          activeFilePath={filePath}
+          projectPath="/repo"
+          themeVariant="light"
+          previewModes={{ [filePath]: true }}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByText("中文标题")).toBeInTheDocument());
+    expect(screen.getByText("GBK/GB18030")).toBeInTheDocument();
+  });
+
   it("saves immediately when switching away before the debounce fires", async () => {
     const filePath = "/repo/docs/guide/快速切换.md";
     vi.mocked(invoke).mockImplementation((command) => {
-      if (command === "read_file_content") return Promise.resolve("正文");
+      if (command === "read_text_file") {
+        return Promise.resolve({ content: "正文", encoding: "utf-8" });
+      }
       return Promise.reject(new Error(`Unexpected command: ${command}`));
     });
 

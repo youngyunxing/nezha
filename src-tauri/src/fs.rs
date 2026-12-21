@@ -12,6 +12,13 @@ pub(crate) struct FsEntry {
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TextFileData {
+    content: String,
+    encoding: String,
+}
+
+#[derive(serde::Serialize)]
 pub(crate) struct ProjectFileSearchResult {
     path: String,
     name: String,
@@ -383,24 +390,90 @@ fn mark_gitignored(result: &mut [FsEntry], dir: &str) {
     }
 }
 
+fn decode_text_bytes(bytes: &[u8]) -> (String, &'static str) {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let (decoded, _, _) = encoding_rs::UTF_8.decode(&bytes[3..]);
+        return (decoded.into_owned(), "utf-8-bom");
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return (text.to_string(), "utf-8");
+    }
+    // GB18030 is a superset of GBK/GB2312. A GBK source file is therefore
+    // readable with the same decoder and can be written back losslessly.
+    let (decoded, _, _) = encoding_rs::GB18030.decode(bytes);
+    (decoded.into_owned(), "gb18030")
+}
+
+fn encode_text_content(content: &str, encoding: &str) -> Result<Vec<u8>, String> {
+    match encoding {
+        "utf-8" => Ok(content.as_bytes().to_vec()),
+        "utf-8-bom" => {
+            let mut bytes = vec![0xEF, 0xBB, 0xBF];
+            bytes.extend_from_slice(content.as_bytes());
+            Ok(bytes)
+        }
+        "gb18030" | "gbk" => {
+            let (bytes, _, had_errors) = encoding_rs::GB18030.encode(content);
+            if had_errors {
+                return Err("内容包含 GBK/GB18030 无法表示的字符".to_string());
+            }
+            Ok(bytes.into_owned())
+        }
+        other => Err(format!("Unsupported text encoding: {other}")),
+    }
+}
+
+#[tauri::command]
+pub async fn read_text_file(path: String, project_path: String) -> Result<TextFileData, String> {
+    let validated_path = validate_path_within(&path, &project_path, true)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = std::fs::metadata(&validated_path).map_err(|e| e.to_string())?;
+        if meta.len() > 2 * 1024 * 1024 {
+            return Err(format!(
+                "File too large ({:.1} MB)",
+                meta.len() as f64 / 1024.0 / 1024.0
+            ));
+        }
+        let bytes = std::fs::read(&validated_path).map_err(|e| e.to_string())?;
+        let (content, encoding) = decode_text_bytes(&bytes);
+        Ok(TextFileData {
+            content,
+            encoding: encoding.to_string(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn read_file_content(path: String, project_path: String) -> Result<String, String> {
     validate_path_within(&path, &project_path, true)?;
 
-    use std::io::Read;
-    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-    let meta = file.metadata().map_err(|e| e.to_string())?;
+    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
     if meta.len() > 2 * 1024 * 1024 {
         return Err(format!(
             "File too large ({:.1} MB)",
             meta.len() as f64 / 1024.0 / 1024.0
         ));
     }
-    let mut buf = String::with_capacity(meta.len() as usize);
-    std::io::BufReader::new(file)
-        .read_to_string(&mut buf)
-        .map_err(|e| e.to_string())?;
-    Ok(buf)
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    Ok(decode_text_bytes(&bytes).0)
+}
+
+#[tauri::command]
+pub async fn write_text_file(
+    path: String,
+    content: String,
+    project_path: String,
+    encoding: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        validate_path_within(&path, &project_path, false)?;
+        let bytes = encode_text_content(&content, &encoding)?;
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -771,6 +844,32 @@ mod tests {
         assert!(matcher.is_ignored(&nested.join("generated"), true));
 
         std::fs::remove_dir_all(&workspace).ok();
+    }
+
+    #[test]
+    fn gbk_text_is_decoded_and_written_back_without_changing_encoding() {
+        let source = "中文 GBK 编码测试，包含逗号。";
+        let (bytes, _, had_errors) = encoding_rs::GB18030.encode(source);
+        assert!(!had_errors);
+
+        let (decoded, encoding) = decode_text_bytes(bytes.as_ref());
+        assert_eq!(decoded, source);
+        assert_eq!(encoding, "gb18030");
+
+        let round_trip = encode_text_content(&decoded, encoding).unwrap();
+        assert_eq!(round_trip, bytes.as_ref());
+    }
+
+    #[test]
+    fn utf8_bom_is_preserved() {
+        let source = "UTF-8 BOM 文件";
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(source.as_bytes());
+
+        let (decoded, encoding) = decode_text_bytes(&bytes);
+        assert_eq!(decoded, source);
+        assert_eq!(encoding, "utf-8-bom");
+        assert_eq!(encode_text_content(&decoded, encoding).unwrap(), bytes);
     }
 }
 

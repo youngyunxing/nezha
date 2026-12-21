@@ -103,6 +103,11 @@ type ImagePreviewData = {
   byteLength: number;
 };
 
+type TextFileData = {
+  content: string;
+  encoding: string;
+};
+
 const TOC_OPEN_STORAGE_KEY = "nezha:md-toc-open";
 
 function MarkdownToc({
@@ -194,6 +199,7 @@ function FilePreviewPane({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>("idle");
+  const [textEncoding, setTextEncoding] = useState<string | null>(null);
   const isMarkdown = isMarkdownFile(fileName);
   const isPreviewableImage = isPreviewableImageFile(fileName);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -352,6 +358,7 @@ function FilePreviewPane({
     setImagePreview(null);
     setError(null);
     setSaveStatus("idle");
+    setTextEncoding(null);
 
     const loadFile = isPreviewableImage
       ? invoke<ImagePreviewData>("read_image_preview", { path: filePath, projectPath }).then((preview) => {
@@ -359,9 +366,10 @@ function FilePreviewPane({
           setImagePreview(preview);
           setLoading(false);
         })
-      : invoke<string>("read_file_content", { path: filePath, projectPath }).then((nextContent) => {
+      : invoke<TextFileData>("read_text_file", { path: filePath, projectPath }).then((file) => {
           if (cancelled) return;
-          setContent(nextContent);
+          setContent(file.content);
+          setTextEncoding(file.encoding);
           setLoading(false);
         });
 
@@ -395,7 +403,12 @@ function FilePreviewPane({
     setSaveStatus("saving");
     saveTimerRef.current = setTimeout(async () => {
       try {
-        await invoke("write_file_content", { path: filePath, content: value, projectPath });
+        await invoke("write_text_file", {
+          path: filePath,
+          content: value,
+          projectPath,
+          encoding: textEncoding ?? "utf-8",
+        });
         setSaveStatus("saved");
         savedResetRef.current = setTimeout(() => setSaveStatus("idle"), 2000);
       } catch {
@@ -415,11 +428,19 @@ function FilePreviewPane({
         : saveStatus === "error"
           ? t("file.saveFailed")
           : null;
+  const encodingLabel =
+    !isPreviewableImage && textEncoding && textEncoding !== "utf-8"
+      ? textEncoding === "gb18030"
+        ? "GBK/GB18030"
+        : textEncoding === "utf-8-bom"
+          ? "UTF-8 BOM"
+          : textEncoding
+      : null;
   const statusLabel = isPreviewableImage
     ? imagePreview
       ? `${imagePreview.mimeType} · ${t("file.readOnly")}`
       : t("file.imagePreview")
-    : saveLabel;
+    : [saveLabel, encodingLabel].filter(Boolean).join(" · ") || null;
 
   return (
     <div
