@@ -2,7 +2,8 @@
 //! 边界：
 //! - Adapter 只负责收发、白名单、幂等、绑定与卡片；路由决策复用 `crate::dispatcher::dispatcher_decide`，执行复用前端单例 `DispatchExecutor`；
 //! - 凭证只落 `~/.nezha/channels/feishu/config.json`（0600），不进 `AppSettings`/telemetry/日志；长连接只在飞流 App 运行期间响应（B5）；
-//! - `parking_lot::MutexGuard` 绝不跨 `.await` 持有；后台处理全部 `tokio::spawn` 离开 WS 读循环，ACK 立即发出。
+//! - `parking_lot::MutexGuard` 绝不跨 `.await` 持有；WS 读循环内后台处理用 `tokio::spawn` 离开读循环，ACK 立即发出；
+//! - supervisor 启动统一用 `tauri::async_runtime::spawn`（`spawn_supervisor`），支持从 Tauri `setup` 同步主线程无 Tokio 上下文调用。
 
 pub(crate) mod cards;
 pub(crate) mod config;
@@ -938,6 +939,16 @@ fn stop_connection_inner() {
     }
 }
 
+/// 统一经 Tauri 全局 async runtime 启动后台任务：不依赖调用线程已处于 Tokio 上下文，
+/// 因此从 Tauri `setup` 同步主线程（`feishu::init` 自动连接）调用也不会 panic（`there is no reactor running`）。
+pub(crate) fn spawn_supervisor<F, T>(fut: F) -> tauri::async_runtime::JoinHandle<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    tauri::async_runtime::spawn(fut)
+}
+
 fn start_connection_inner(app: AppHandle, cfg: FeishuConfig) {
     stop_connection_inner();
     let (tx, mut rx) = tokio::sync::watch::channel(false);
@@ -950,7 +961,7 @@ fn start_connection_inner(app: AppHandle, cfg: FeishuConfig) {
         g.status.connected_at = None;
     }
 
-    tokio::spawn(async move {
+    spawn_supervisor(async move {
         let mut backoff_ms: u64 = 3_000;
         let mut pending_reconnect_notice = false;
         loop {
@@ -1441,6 +1452,21 @@ pub async fn feishu_list_activity() -> Result<Vec<model::FeishuActivityItem>, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supervisor_spawn_works_without_ambient_tokio_context_like_setup() {
+        // 普通 #[test] 同步线程默认没有 Tokio reactor 上下文，等价于 Tauri setup 主线程：
+        // 裸 tokio::spawn 在这里必 panic（2026-12-25 启动崩溃根因），spawn_supervisor 必须正常工作。
+        assert!(tokio::runtime::Handle::try_current().is_err(), "测试前提：当前线程无 ambient Tokio 上下文");
+        let h = spawn_supervisor(async { 40_u32 + 2 });
+        assert_eq!(tauri::async_runtime::block_on(h).unwrap(), 42);
+        // supervisor task 内部再调 tokio::spawn（ws.rs 的 writer 与入站任务）也必须有真实 Tokio runtime
+        let h2 = spawn_supervisor(async {
+            let inner = tokio::spawn(async { 7_u32 });
+            inner.await.unwrap()
+        });
+        assert_eq!(tauri::async_runtime::block_on(h2).unwrap(), 7);
+    }
 
     fn fixture_task(id: &str, status: &str, session: Option<&str>) -> Task {
         Task {
