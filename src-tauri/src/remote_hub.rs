@@ -1,10 +1,10 @@
 //! 远程统一入口中枢（`docs/dispatcher-prd.md` §9.0）：微信与飞书「只对接这一个地方」。
 //! - 入站统一走 `handle_incoming` → `dispatcher_decide`（统一入口）→ emit `remote-hub:execute` 给前端 `DispatchExecutor`；
 //! - 执行结果经 `remote_hub_execution_result` 回报，按 `taskId` FIFO 登记期望回复；目标会话 `Stop` 后把回复发回原渠道；
-//! - 纯文字远程权限审批（Allow `\r` / AllowAll `\x1b[B\r` / Deny `\x1b`），仅在任务实时 `input_required` 时写 PTY；
+//! - 纯文字远程权限审批（Allow `\r` / AllowAll `\x1b[B\r` / Deny ESC 温和取消），仅对「当前聊天推过权限提醒、且权限框此刻仍在屏幕上」的任务写 PTY；
 //! - 全部状态与附件 0700/0600 私有存储，`parking_lot::MutexGuard` 绝不跨 `.await`。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::autonomy::store::{ensure_private_dir, ensure_private_file, read_json_from, truncate_chars, write_json_atomic};
 use crate::dispatcher::types::DispatchRequest;
@@ -24,6 +24,7 @@ const CLARIFY_TTL_MS: i64 = 10 * 60 * 1000;
 const OWNER_BIND_TTL_MS: i64 = 10 * 60 * 1000;
 const PERM_PEER_RECENT_MS: i64 = 30 * 60 * 1000;
 const PERM_NOTIFY_DEDUP_MS: i64 = 10 * 60 * 1000;
+const PERM_PUSH_TTL_MS: i64 = 2 * 60 * 60 * 1000;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -74,6 +75,22 @@ pub struct RemoteHubState {
     /// 首次配置本人白名单绑定窗口：channel（"wechat" / "feishu"）→ 过期时间戳(ms)；窗口内首条私聊/本人消息自动写入白名单并消费一次
     #[serde(default)]
     pub owner_bind_windows: BTreeMap<String, i64>,
+    /// 持久化每个任务的 attention kind（permission_prompt / elicitation_dialog），重启后仍不丢「提问不能批」信息
+    #[serde(default)]
+    pub attention_kinds: BTreeMap<String, String>,
+    /// 给具体 (channel, chatKey) 推送过的权限审批记录：远程「允许/拒绝」只允许操作绑定的任务，绝不跨聊天/跨会话乱写
+    #[serde(default)]
+    pub perm_pushes: Vec<PermPushEntry>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PermPushEntry {
+    pub task_id: String,
+    pub channel: String,
+    pub chat_key: String,
+    pub kind: String,
+    pub notified_at: i64,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -120,10 +137,11 @@ pub(crate) fn parse_perm_intent(text: &str) -> Option<PermIntent> {
     if matches!(trimmed.as_str(), "全部允许" | "允许所有" | "允许全部" | "所有允许" | "全部同意" | "allowall") {
         return Some(PermIntent::AllowAll);
     }
-    if matches!(trimmed.as_str(), "拒绝" | "不允许" | "不行" | "不同意" | "不要执行" | "取消" | "deny" | "no" | "n" | "reject") {
+    // 收紧为无歧义审批动词：去掉「好/好的/是/可以/n/no/取消」等日常口语，避免有任务挂起时随口一句「好」被吞去按终端
+    if matches!(trimmed.as_str(), "拒绝" | "不允许" | "不同意" | "拒绝本次" | "拒绝执行" | "deny" | "reject") {
         return Some(PermIntent::Deny);
     }
-    if matches!(trimmed.as_str(), "允许" | "同意" | "可以" | "好" | "好的" | "确认" | "是" | "允许执行" | "allow" | "yes" | "y" | "ok" | "approve") {
+    if matches!(trimmed.as_str(), "允许" | "允许执行" | "允许本次" | "同意" | "批准" | "批准本次" | "allow" | "approve" | "yes") {
         return Some(PermIntent::Allow);
     }
     None
@@ -188,12 +206,54 @@ pub(crate) fn upsert_peer_clarify(st: &mut RemoteHubState, pc: PendingClarify) {
     st.pending_clarifies.push(pc);
 }
 
-/// 纯函数：超时治理。仍在活跃处理中的任务满 15 分钟只推一次进度提示不丢期望（最多 2h 硬上限）；
-/// 已离开活跃态满 15 分钟的孤儿期望才清理并通知超时。返回 `(expired, slow_newly_notified)`。
+/// 纯函数：给某 (channel, chatKey) 登记一次权限推送（仅 permission_prompt 调用方会调用）。
+pub(crate) fn record_perm_push_in(st: &mut RemoteHubState, task_id: &str, channel: &str, chat_key: &str, kind: &str, now: i64) {
+    st.perm_pushes.retain(|e| now.saturating_sub(e.notified_at) <= PERM_PUSH_TTL_MS);
+    if let Some(e) = st.perm_pushes.iter_mut().find(|e| e.task_id == task_id && e.channel == channel && e.chat_key == chat_key) {
+        e.notified_at = now;
+        e.kind = kind.to_string();
+    } else {
+        st.perm_pushes.push(PermPushEntry {
+            task_id: task_id.to_string(),
+            channel: channel.to_string(),
+            chat_key: chat_key.to_string(),
+            kind: kind.to_string(),
+            notified_at: now,
+        });
+    }
+    if st.perm_pushes.len() > 100 {
+        let excess = st.perm_pushes.len() - 100;
+        st.perm_pushes.drain(0..excess);
+    }
+}
+
+/// 纯函数：取当前聊天最近收到过权限推送的候选 taskId（按推送时间从新到旧，去重）。
+pub(crate) fn peer_perm_candidate_tasks_in(st: &RemoteHubState, channel: &str, chat_key: &str, now: i64) -> Vec<String> {
+    let mut items: Vec<&PermPushEntry> = st
+        .perm_pushes
+        .iter()
+        .filter(|e| e.channel == channel && e.chat_key == chat_key && e.kind == "permission_prompt" && now.saturating_sub(e.notified_at) <= PERM_PUSH_TTL_MS)
+        .collect();
+    items.sort_by_key(|e| std::cmp::Reverse(e.notified_at));
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for e in items {
+        if seen.insert(e.task_id.clone()) {
+            out.push(e.task_id.clone());
+        }
+    }
+    out
+}
+
+/// 纯函数：超时治理。
+/// - 满 2h 硬上限：一律过期清理并通知（同时由调用方关闭统一会话卡片）；
+/// - 满 15 分钟：若任务正在等你批权限（仍在屏幕上弹窗）则安静保留不打扰；若仍在 running 只推一次进度；
+///   若已离开运行态（非 running 也非 input_required）则清理孤儿期望并通知。
 pub(crate) fn apply_timeout_rules(
     st: &mut RemoteHubState,
     now: i64,
-    is_task_active: &dyn Fn(&str) -> bool,
+    is_task_running: &dyn Fn(&str) -> bool,
+    is_task_waiting_user: &dyn Fn(&str) -> bool,
 ) -> (Vec<PendingReply>, Vec<PendingReply>) {
     let mut expired = Vec::new();
     let mut slow = Vec::new();
@@ -204,7 +264,10 @@ pub(crate) fn apply_timeout_rules(
             return false;
         }
         if age > PENDING_REPLY_SLOW_MS {
-            if is_task_active(&p.task_id) {
+            if is_task_waiting_user(&p.task_id) {
+                return true;
+            }
+            if is_task_running(&p.task_id) {
                 if !p.slow_notified {
                     p.slow_notified = true;
                     slow.push(p.clone());
@@ -404,18 +467,111 @@ fn upsert_peer(channel: &str, chat_key: &str, context_token: Option<String>, now
     });
 }
 
+/// 纯函数：去掉 ANSI CSI/OSC 控制序列与全部空白字符并转小写，适配 Claude TUI 省略空格的终端重绘文本。
+pub(crate) fn strip_ansi_and_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek().copied() == Some('\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch.is_whitespace() || ch.is_control() {
+            continue;
+        }
+        for lc in ch.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+/// 纯函数：判断压缩尾帧里权限弹窗是否仍显示在屏幕上（排除其后已出现中断/完成/继续执行 spinner 的情况）。
+pub(crate) fn compact_tail_has_permission_dialog(compact: &str) -> bool {
+    let Some(pos) = compact.rfind("doyouwanttoproceed") else {
+        return false;
+    };
+    let after = &compact[pos..];
+    for closed in ["interrupted", "workedfor", "requestinterrupted", "esctointerrupt", "clauding"] {
+        if after.contains(closed) {
+            return false;
+        }
+    }
+    after.contains("yes") && (after.contains("no") || after.contains("esctocancel") || after.contains("tabtoamend"))
+}
+
+pub(crate) fn screen_tail_has_permission_dialog(raw_tail: &str) -> bool {
+    compact_tail_has_permission_dialog(&strip_ansi_and_whitespace(raw_tail))
+}
+
+/// 纯函数：判断压缩尾帧末尾是否已回到空闲输入框（最后一个 `❯` 后不是数字序号——排除权限菜单里的 `❯1.Yes` 选项光标）。
+pub(crate) fn compact_tail_shows_idle_prompt(compact: &str) -> bool {
+    let chars: Vec<char> = compact.chars().collect();
+    let total = chars.len();
+    for i in (0..total).rev() {
+        if total - i > 400 {
+            break;
+        }
+        if chars[i] == '❯' {
+            let next = chars.get(i + 1).copied();
+            return !next.map(|c| c.is_ascii_digit()).unwrap_or(false);
+        }
+    }
+    false
+}
+
+fn resolve_attention_kind_in(mem: &HashMap<String, String>, persisted: &BTreeMap<String, String>, task_id: &str) -> String {
+    if let Some(k) = mem.get(task_id).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return k.to_string();
+    }
+    if let Some(k) = persisted.get(task_id).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        return k.to_string();
+    }
+    // fail-closed：重启后无记录或未知来源绝不默认当权限框，防止往提问菜单写回车
+    "unknown".to_string()
+}
+
 fn task_attention_kind(task_id: &str) -> String {
-    crate::event_watcher::attention_kind()
-        .lock()
-        .get(task_id)
-        .cloned()
-        .unwrap_or_else(|| "permission_prompt".to_string())
+    {
+        let mem = crate::event_watcher::attention_kind().lock();
+        if let Some(k) = mem.get(task_id).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return k.to_string();
+        }
+    }
+    let st = read_state();
+    resolve_attention_kind_in(&HashMap::new(), &st.attention_kinds, task_id)
 }
 
 /// 收集当前所有 `input_required` 任务 `(task_id, label, attention_kind)`（按 task_id 排序保证确定性）。
 fn collect_live_attention_tasks() -> Vec<(String, String, String)> {
     let live_map = crate::event_watcher::last_status().lock().clone();
     let kind_map = crate::event_watcher::attention_kind().lock().clone();
+    let persisted_kinds = read_state().attention_kinds;
     let mut candidates: Vec<(String, String, String)> = Vec::new();
     if let Ok(projects) = crate::storage::load_projects() {
         for p in projects {
@@ -426,7 +582,7 @@ fn collect_live_attention_tasks() -> Vec<(String, String, String)> {
                     }
                     if live_map.get(&t.id).map(String::as_str) == Some("input_required") || (t.status == "input_required" && !live_map.contains_key(&t.id)) {
                         let label = t.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| truncate_chars(&t.prompt, 18).0);
-                        let kind = kind_map.get(&t.id).map(String::as_str).unwrap_or("permission_prompt").to_string();
+                        let kind = resolve_attention_kind_in(&kind_map, &persisted_kinds, &t.id);
                         candidates.push((t.id, label, kind));
                     }
                 }
@@ -437,11 +593,18 @@ fn collect_live_attention_tasks() -> Vec<(String, String, String)> {
     candidates
 }
 
-fn find_live_permission_prompt_task() -> Option<(String, String)> {
-    collect_live_attention_tasks()
-        .into_iter()
-        .find(|(_, _, k)| k == "permission_prompt")
-        .map(|(id, label, _)| (id, label))
+/// 只允许审批「本会话（channel + chat_key）最近收到过权限推送、且此刻屏幕尾帧里权限框确实还在」的任务。
+fn find_peer_live_permission_task(channel: &str, chat_key: &str) -> Option<(String, String)> {
+    let now = chrono::Local::now().timestamp_millis();
+    let st = read_state();
+    let cands = peer_perm_candidate_tasks_in(&st, channel, chat_key, now);
+    for tid in cands {
+        if task_is_still_permission_prompt(&tid) {
+            let label = resolve_task_label(&tid, None);
+            return Some((tid, label));
+        }
+    }
+    None
 }
 
 fn find_live_non_permission_attention_task() -> Option<(String, String)> {
@@ -460,7 +623,14 @@ fn task_is_still_permission_prompt(task_id: &str) -> bool {
             ps.iter().any(|p| crate::storage::load_project_tasks(p.id.clone()).ok().map(|ts| ts.iter().any(|t| t.id == task_id && t.status == "input_required")).unwrap_or(false))
         }).unwrap_or(false),
     };
-    still_ir && task_attention_kind(task_id) == "permission_prompt"
+    if !still_ir || task_attention_kind(task_id) != "permission_prompt" {
+        return false;
+    }
+    // 屏幕硬门：后端 PTY 尾帧必须仍含权限确认框（僵尸 input_required / 桌面已处理绝不写审批键）
+    match crate::pty::recent_pty_tail_text(task_id) {
+        Some(tail) if !tail.trim().is_empty() => screen_tail_has_permission_dialog(&tail),
+        _ => false,
+    }
 }
 
 fn write_pty_approval_bytes(app: &AppHandle, task_id: &str, bytes: &[u8]) -> bool {
@@ -514,38 +684,51 @@ pub(crate) async fn handle_incoming(
     upsert_peer(channel, chat_key, context_token, now);
     let text_trim = user_text.trim();
 
-    // 1) 纯文字远程权限审批（仅对有实时 permission_prompt 权限确认的任务生效；提问菜单绝不写审批键）
+    // 1) 纯文字远程权限审批：只对「本聊天收到过推送 + 屏幕尾帧仍有权限框 + 类型为 permission_prompt」的任务生效。
+    //    找不到已验证弹窗时绝不写任何 PTY，也不静默吞掉消息（明确回执告知没有写终端）。
     if !text_trim.is_empty() && image_paths.is_empty() {
         if let Some(intent) = parse_perm_intent(text_trim) {
-            if let Some((task_id, label)) = find_live_permission_prompt_task() {
+            if let Some((task_id, label)) = find_peer_live_permission_task(channel, chat_key) {
                 let bytes: &[u8] = match intent {
                     PermIntent::Allow => b"\r",
                     PermIntent::AllowAll => b"\x1b[B\r",
+                    // Deny 用 ESC：在「Yes / Yes, don't ask again / No」或两项菜单里都绝不会误选成允许
                     PermIntent::Deny => b"\x1b",
                 };
                 if write_pty_approval_bytes(app, &task_id, bytes) {
                     let _ = mutate_state(|st| st.perm_notified.remove(&task_id));
-                    let verb = match intent { PermIntent::Allow => "允许", PermIntent::AllowAll => "全部允许", PermIntent::Deny => "拒绝" };
-                    let _ = send_remote_text(channel, chat_key, &format!("✅ 已远程发送「{verb}」给会话「{label}」，任务继续处理。")).await;
+                    let reply_msg = match intent {
+                        PermIntent::Allow => format!("✅ 已向会话「{label}」发送「允许」，通过后它会继续执行，回复好了自动发回这里。"),
+                        PermIntent::AllowAll => format!("✅ 已向会话「{label}」发送「全部允许」，它会继续执行，回复好了自动发回这里。"),
+                        PermIntent::Deny => format!("✅ 已向会话「{label}」发送「拒绝」（取消本次操作）。它停下后你可以直接回复补充要求让它换个方式继续。"),
+                    };
+                    let _ = send_remote_text(channel, chat_key, &reply_msg).await;
+                    if intent == PermIntent::Deny {
+                        schedule_post_deny_reconcile(app, &task_id);
+                    }
                     return;
                 }
-                let _ = send_remote_text(channel, chat_key, &format!("未能向会话「{label}」发送审批按键（可能已在桌面处理或终端未就绪），请重试或打开桌面确认。")).await;
-                return;
-            } else if let Some((_qid, qlabel)) = find_live_non_permission_attention_task() {
-                let _ = send_remote_text(
-                    channel,
-                    chat_key,
-                    &format!("会话「{qlabel}」正在向你提问/等你选择选项（不是权限审批）。为避免远程误选菜单，本条「允许/拒绝」未写入；请打开飞流桌面窗口选择选项。"),
-                ).await;
+                let _ = send_remote_text(channel, chat_key, &format!("未能向会话「{label}」发送审批按键（权限框可能已在桌面处理或终端未就绪）。本次未写入终端；你可以重试或直接发补充要求。")).await;
                 return;
             }
+            // 没有本聊天绑定的、屏幕上仍存在的权限框：不把「允许/拒绝」当新需求乱塞进会话，也不往别的终端写
+            let extra = if let Some((_qid, qlabel)) = find_live_non_permission_attention_task() {
+                format!("（另注：会话「{qlabel}」正在向你提问/等你选选项，那类提问请到桌面选择，不支持远程「允许」代选。）")
+            } else {
+                String::new()
+            };
+            let msg = format!(
+                "当前没有你这条聊天对应的、仍在屏幕上等待的权限确认框（可能已处理、已拒绝停下或已超时重置）。本条「{text_trim}」未写入任何终端。\n                 • 想继续之前停下的任务：直接回复具体补充要求（例如「别删文件，换个目录继续测试」）或回「继续」；\n                 • 新需求直接描述要做什么即可。{extra}"
+            );
+            let _ = send_remote_text(channel, chat_key, &msg).await;
+            return;
         }
     }
 
     // 2) 基础帮助与状态指令（纯文本，不用卡片按钮）
     if image_paths.is_empty() {
         if text_trim == "/help" || text_trim == "帮助" {
-            let help = "你好！我是飞流统一入口远程助手（微信和飞书共用同一个统一入口）。\n\n直接说需求即可，我会自动转给对应会话、唤醒旧会话或新建会话，回复好了自动发回这里。\n小技巧：\n• 权限规则：普通权限自动放行不打扰你；只有删文件等敏感权限才发你审批，回「允许」「全部允许」或「拒绝」即可\n• 指定模型：直接说「用 Kimi」「用 DeepSeek」\n• 不用协同/协同：说「直接改」或「找人审查」\n• 自动提交代码：单独发「提交」\n• 查状态：发「状态」或 /status";
+            let help = "你好！我是飞流统一入口远程助手（微信和飞书共用同一个统一入口）。\n\n直接说需求即可，我会自动转给对应会话、唤醒旧会话或新建会话，回复好了自动发回这里。\n小技巧：\n• 权限规则：智能放权下所有操作自动执行不弹窗，删文件（rm）自动移入废纸篓（可从废纸篓找回），不再找你批权限\n• 指定模型：直接说「用 Kimi」「用 DeepSeek」\n• 不用协同/协同：说「直接改」或「找人审查」\n• 自动提交代码：单独发「提交」\n• 查状态：发「状态」或 /status";
             let _ = send_remote_text(channel, chat_key, help).await;
             return;
         }
@@ -733,27 +916,29 @@ pub(crate) fn on_task_turn_completed(task_id: &str, transcript_path_hint: &str) 
 
 pub(crate) fn on_task_input_required(task_id: &str) {
     let now = chrono::Local::now().timestamp_millis();
-    let should_notify = mutate_state(|st| {
-        if let Some(prev) = st.perm_notified.get(task_id) {
-            if now.saturating_sub(*prev) < PERM_NOTIFY_DEDUP_MS {
-                return false;
+    let kind = task_attention_kind(task_id);
+    // 持久化 attention kind + 给 30 分钟内活跃聊天的权限推送建立「聊天→任务」绑定（即便本次文案在 10min 去重期内不重发也要登记绑定）
+    let (should_notify, peers) = mutate_state(|st| {
+        st.attention_kinds.insert(task_id.to_string(), kind.clone());
+        st.peers.retain(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS + 24 * 3600 * 1000);
+        let recent_peers: Vec<RemotePeer> = st.peers.iter().filter(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS).cloned().collect();
+        if kind == "permission_prompt" {
+            for p in &recent_peers {
+                record_perm_push_in(st, task_id, &p.channel, &p.chat_key, "permission_prompt", now);
             }
         }
-        st.perm_notified.insert(task_id.to_string(), now);
-        true
+        let dedup = st.perm_notified.get(task_id).map(|prev| now.saturating_sub(*prev) < PERM_NOTIFY_DEDUP_MS).unwrap_or(false);
+        if !dedup {
+            st.perm_notified.insert(task_id.to_string(), now);
+        }
+        (!dedup, recent_peers)
     })
-    .unwrap_or(false);
+    .unwrap_or((false, Vec::new()));
     if !should_notify {
         return;
     }
-    let kind = task_attention_kind(task_id);
     let task_id = task_id.to_string();
     tauri::async_runtime::spawn(async move {
-        let peers = mutate_state(|st| {
-            st.peers.retain(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS + 24 * 3600 * 1000);
-            st.peers.iter().filter(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS).cloned().collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
         if peers.is_empty() {
             return;
         }
@@ -766,10 +951,15 @@ pub(crate) fn on_task_input_required(task_id: &str) {
             .await
             .ok()
             .flatten()
-            .unwrap_or_else(|| "敏感命令或文件操作".to_string());
-            format!("🔒 敏感权限请求（普通权限已自动放行，只有删文件等敏感操作才找你）。\n「{label}」待处理：{hint}\n\n直接回复文字即可远程审批：\n• 允许（批准本次）\n• 全部允许（本次会话后续同类也放行）\n• 拒绝（拒绝本次）")
-        } else {
+            .unwrap_or_else(|| "需确认的命令或操作".to_string());
+            format!(
+                "🔒 权限确认请求（智能放权下 rm 已自动入废纸篓，这类提醒通常来自非放权会话或特殊规则）。\n「{label}」待处理：{hint}\n\n\
+                 直接回复文字即可远程审批：\n• 允许（批准本次）\n• 全部允许（后续同类放行）\n• 拒绝（取消本次操作）"
+            )
+        } else if kind == "elicitation_dialog" {
             format!("❓ 提问待回答（非权限审批）\n「{label}」正在向你提问/等你选择选项。\n为避免远程误选菜单，请打开飞流桌面窗口选择选项；选择后任务会继续执行。")
+        } else {
+            format!("ℹ️ 会话「{label}」等待输入确认。回复「允许」仅在屏幕上存在权限确认框时生效；提问/选项请到桌面窗口选择。")
         };
         for p in peers {
             let _ = send_remote_text(&p.channel, &p.chat_key, &msg).await;
@@ -778,10 +968,15 @@ pub(crate) fn on_task_input_required(task_id: &str) {
 }
 
 pub(crate) fn on_task_left_input_required(task_id: &str) {
-    let _ = mutate_state(|st| st.perm_notified.remove(task_id));
+    let _ = mutate_state(|st| {
+        st.perm_notified.remove(task_id);
+        st.attention_kinds.remove(task_id);
+        st.perm_pushes.retain(|e| e.task_id != task_id);
+    });
 }
 
-pub(crate) fn on_task_failed(_app: &AppHandle, task_id: &str, reason: &str) {
+pub(crate) fn on_task_failed(app: &AppHandle, task_id: &str, reason: &str) {
+    on_task_left_input_required(task_id);
     let drained = mutate_state(|st| {
         let mut taken = Vec::new();
         st.pending_replies.retain(|p| {
@@ -795,30 +990,38 @@ pub(crate) fn on_task_failed(_app: &AppHandle, task_id: &str, reason: &str) {
         taken
     })
     .unwrap_or_default();
+    let r = truncate_chars(reason, 120).0;
+    let note = format!("本轮执行未正常完成（{r}），没有生成可回传的回复，请在桌面查看。");
+    // 不论是否有远程期望回复，统一会话里对应的等待卡片都要一并关掉，绝不永久 waiting_reply
+    crate::unified_session::close_task_waiting_records(app, task_id, &note);
     if drained.is_empty() {
         return;
     }
-    let r = truncate_chars(reason, 120).0;
+    let label = resolve_task_label(task_id, None);
     tauri::async_runtime::spawn(async move {
+        let mut sent_pairs: HashSet<(String, String)> = HashSet::new();
         for item in drained {
-            let label = resolve_task_label(&item.task_id, None);
-            let _ = send_remote_text(&item.channel, &item.chat_key, &format!("「{label}」这轮执行未正常完成（{r}），没有生成可回传的回复，请在桌面查看。")).await;
+            let pair = (item.channel.clone(), item.chat_key.clone());
+            if !sent_pairs.insert(pair) {
+                continue;
+            }
+            let _ = send_remote_text(&item.channel, &item.chat_key, &format!("「{label}」{note}")).await;
         }
     });
 }
 
-fn collect_active_task_ids() -> HashSet<String> {
+fn collect_task_ids_with_status(wanted: &dyn Fn(&str) -> bool) -> HashSet<String> {
     let live = crate::event_watcher::last_status().lock().clone();
     let mut out: HashSet<String> = live
         .iter()
-        .filter(|(_, s)| matches!(s.as_str(), "running" | "pending" | "input_required"))
+        .filter(|(_, s)| wanted(s.as_str()))
         .map(|(k, _)| k.clone())
         .collect();
     if let Ok(projects) = crate::storage::load_projects() {
         for p in projects {
             if let Ok(tasks) = crate::storage::load_project_tasks(p.id) {
                 for t in tasks {
-                    if !live.contains_key(&t.id) && matches!(t.status.as_str(), "running" | "pending" | "input_required") {
+                    if !live.contains_key(&t.id) && wanted(&t.status) {
                         out.insert(t.id);
                     }
                 }
@@ -828,36 +1031,209 @@ fn collect_active_task_ids() -> HashSet<String> {
     out
 }
 
-fn timeout_cleanup_once() -> (Vec<(String, String, String)>, Vec<(String, String, String)>) {
+fn timeout_cleanup_once(app: &AppHandle) -> (Vec<(String, String, String)>, Vec<(String, String, String)>) {
     let now = chrono::Local::now().timestamp_millis();
-    let active_ids = collect_active_task_ids();
-    mutate_state(|st| {
-        let (expired, slow) = apply_timeout_rules(st, now, &|tid| active_ids.contains(tid));
+    let running_ids = collect_task_ids_with_status(&|s| matches!(s, "running" | "pending"));
+    let waiting_ids = collect_task_ids_with_status(&|s| s == "input_required");
+    let (expired, slow) = mutate_state(|st| {
+        let (expired, slow) = apply_timeout_rules(
+            st,
+            now,
+            &|tid| running_ids.contains(tid),
+            &|tid| waiting_ids.contains(tid),
+        );
         st.pending_clarifies.retain(|c| now.saturating_sub(c.created_at) <= CLARIFY_TTL_MS);
-        let map_one = |p: PendingReply| (p.channel, p.chat_key, p.task_id);
-        (expired.into_iter().map(map_one).collect(), slow.into_iter().map(map_one).collect())
+        (expired, slow)
     })
-    .unwrap_or_default()
+    .unwrap_or_default();
+    // 超时清理期望时同步关闭统一会话未完成卡片，避免桌面卡片永远转圈
+    let note = "处理超时未收到完成回复，已停止自动等待。可在桌面查看进度，或稍后重发。";
+    let mut closed: HashSet<String> = HashSet::new();
+    for p in &expired {
+        if closed.insert(p.task_id.clone()) {
+            crate::unified_session::close_task_waiting_records(app, &p.task_id, note);
+        }
+    }
+    let map_one = |p: PendingReply| (p.channel, p.chat_key, p.task_id);
+    (expired.into_iter().map(map_one).collect(), slow.into_iter().map(map_one).collect())
+}
+
+fn find_task_record(task_id: &str) -> Option<(String, crate::storage::Task)> {
+    let projects = crate::storage::load_projects().ok()?;
+    for p in projects {
+        if let Ok(tasks) = crate::storage::load_project_tasks(p.id.clone()) {
+            if let Some(t) = tasks.into_iter().find(|t| t.id == task_id) {
+                return Some((p.id, t));
+            }
+        }
+    }
+    None
+}
+
+/// 定时/手动对账核心：检测「标记为 input_required，但屏幕上权限框早已不在、且终端已安静回到输入框（或被中断停下）」的僵尸状态并复位，
+/// 同时结算挂在该任务上的远程期望回复与统一会话等待卡片。
+pub(crate) fn reconcile_stale_attention_task(app: &AppHandle, task_id: &str, aggressive: bool) -> bool {
+    let live_status = crate::event_watcher::last_status().lock().get(task_id).cloned();
+    let found = find_task_record(task_id);
+    let current_status = live_status.clone().or_else(|| found.as_ref().map(|(_, t)| t.status.clone()));
+    if current_status.as_deref() != Some("input_required") {
+        return false;
+    }
+
+    let now = chrono::Local::now().timestamp_millis();
+    let since_ms = found
+        .as_ref()
+        .and_then(|(_, t)| t.attention_requested_at.or(t.updated_at))
+        .unwrap_or(now);
+    let age_ms = now.saturating_sub(since_ms);
+
+    let tm = app.state::<crate::TaskManager>();
+    let live_terminal = tm.child_handles.lock().contains_key(task_id) || tm.pty_writers.lock().contains_key(task_id);
+
+    let kind = task_attention_kind(task_id);
+    let raw_tail = crate::pty::recent_pty_tail_text(task_id).unwrap_or_default();
+    let compact = strip_ansi_and_whitespace(&raw_tail);
+    let quiet_req_ms = if aggressive { 1500_u128 } else { 8000_u128 };
+    let quiet_ok = crate::pty::pty_output_quiet_for(task_id)
+        .map(|d| d.as_millis() >= quiet_req_ms)
+        .unwrap_or(age_ms > 60_000 && !raw_tail.is_empty());
+    let dialog_open = compact_tail_has_permission_dialog(&compact);
+
+    let is_stale = if !live_terminal {
+        // 本进程已不持有该终端/子进程（如重启前残留的 input_required）：标为 interrupted，后续微信一句话即可 --resume 唤醒，不再被硬门拦截
+        age_ms > if aggressive { 2_000 } else { 30_000 }
+    } else if dialog_open {
+        // 权限框确实还在屏幕上：绝不清理
+        false
+    } else if kind == "elicitation_dialog" {
+        // 提问菜单非权限框，保守起见只在明确已中断/完成或长时间静止后复位
+        age_ms > 180_000 && quiet_ok && (compact_tail_shows_idle_prompt(&compact) || compact.contains("interrupted"))
+    } else {
+        let min_age = if aggressive { 2_000 } else { 20_000 };
+        age_ms > min_age
+            && quiet_ok
+            && (compact_tail_shows_idle_prompt(&compact) || compact.contains("interrupted") || age_ms > 120_000)
+    };
+
+    if !is_stale {
+        return false;
+    }
+
+    let next_status = if live_terminal { "awaiting_review" } else { "interrupted" };
+    crate::event_watcher::reconcile_clear_input_required(app, task_id, next_status);
+    let label = resolve_task_label(task_id, None);
+    let notice = if live_terminal {
+        format!(
+            "「{label}」刚才的操作已停下（可能被拒绝/取消或手动中断，当前已不在权限确认状态，不用再回「允许」）。\n\
+             • 想换个方式继续：直接回复具体补充要求（例如「换一个新目录重跑测试」）或发「继续」；\n\
+             • 想另开新会话：发「/new 你的需求」。"
+        )
+    } else {
+        format!(
+            "「{label}」之前卡在权限确认但进程已不在运行，我已帮你重置状态。\n直接回复「继续」或重发刚才的需求，即可自动唤醒该会话接着处理。"
+        )
+    };
+
+    // 取出该任务所有未回期望回复，并关闭统一会话里对应等待卡片（保证桌面和手机都不留死循环状态）
+    let drained = mutate_state(|st| {
+        let mut taken = Vec::new();
+        st.pending_replies.retain(|p| {
+            if p.task_id == task_id {
+                taken.push(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    })
+    .unwrap_or_default();
+
+    let card_note = if live_terminal {
+        format!("该轮操作在中途停下（可能已拒绝/取消权限或中断），未生成完成回复。可打开会话补充要求让它继续。")
+    } else {
+        format!("该会话在权限确认阶段已停止运行，状态已重置为可恢复。可重新发送需求唤醒继续。")
+    };
+    crate::unified_session::close_task_waiting_records(app, task_id, &card_note);
+
+    if !drained.is_empty() {
+        let app_for_send = app.clone();
+        let _ = app_for_send; // 消息发送只用 channel/chat_key 全局客户端
+        tauri::async_runtime::spawn(async move {
+            let mut by_pair: Vec<((String, String), Vec<String>)> = Vec::new();
+            for p in drained {
+                let key = (p.channel, p.chat_key);
+                if let Some(entry) = by_pair.iter_mut().find(|(k, _)| *k == key) {
+                    entry.1.push(p.user_text);
+                } else {
+                    by_pair.push((key, vec![p.user_text]));
+                }
+            }
+            for ((ch, ck), texts) in by_pair {
+                let first = texts.first().cloned().unwrap_or_default();
+                let first_short = truncate_chars(&first, 40).0;
+                let mut body = notice.clone();
+                if !first_short.trim().is_empty() {
+                    body.push_str(&format!("\n（涉及消息：「{first_short}」{}）", if texts.len() > 1 { format!(" 等 {} 条一并结束等待", texts.len()) } else { String::new() }));
+                }
+                let _ = send_remote_text(&ch, &ck, &body).await;
+            }
+        });
+    }
+    true
+}
+
+fn reconcile_stale_input_required_pass(app: &AppHandle) {
+    let ids = collect_task_ids_with_status(&|s| s == "input_required");
+    for tid in ids {
+        reconcile_stale_attention_task(app, &tid, false);
+    }
+}
+
+fn schedule_post_deny_reconcile(app: &AppHandle, task_id: &str) {
+    let app = app.clone();
+    let tid = task_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(4000)).await;
+        let _ = tokio::task::spawn_blocking(move || reconcile_stale_attention_task(&app, &tid, true)).await;
+    });
+}
+
+async fn run_housekeeping_once(app: &AppHandle) {
+    let app_for_block = app.clone();
+    let (expired, slow) = tokio::task::spawn_blocking(move || {
+        // 先对账僵尸审批，再跑超时清理（对账清理掉的期望不会再触发误报超时文案）
+        reconcile_stale_input_required_pass(&app_for_block);
+        timeout_cleanup_once(&app_for_block)
+    })
+    .await
+    .unwrap_or_default();
+    for (channel, chat_key, task_id) in expired {
+        let label = resolve_task_label(&task_id, None);
+        let _ = send_remote_text(&channel, &chat_key, &format!("「{label}」处理异常超时未收到完成回复，已停止自动等待。可在桌面查看进度，或稍后重发。")).await;
+    }
+    for (channel, chat_key, task_id) in slow {
+        let label = resolve_task_label(&task_id, None);
+        let _ = send_remote_text(&channel, &chat_key, &format!("「{label}」已处理超过 15 分钟仍在运行中，我会继续等它完成后把回复发给你（无需重发）。")).await;
+    }
 }
 
 static HOUSEKEEPING_STARTED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn init_remote_hub() {
+pub(crate) fn init_remote_hub(app: AppHandle) {
     if HOUSEKEEPING_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
+    // 启动 6 秒后立即做一次清理（上次退出遗留的孤儿期望/僵尸 input_required 不再挂到下次超时）
+    let app_boot = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+        run_housekeeping_once(&app_boot).await;
+    });
     tauri::async_runtime::spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            let (expired, slow) = timeout_cleanup_once();
-            for (channel, chat_key, task_id) in expired {
-                let label = resolve_task_label(&task_id, None);
-                let _ = send_remote_text(&channel, &chat_key, &format!("「{label}」处理异常超时未收到完成回复，已停止自动等待。可在桌面查看进度，或稍后重发。")).await;
-            }
-            for (channel, chat_key, task_id) in slow {
-                let label = resolve_task_label(&task_id, None);
-                let _ = send_remote_text(&channel, &chat_key, &format!("「{label}」已处理超过 15 分钟仍在运行中，我会继续等它完成后把回复发给你（无需重发）。")).await;
-            }
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            run_housekeeping_once(&app).await;
         }
     });
 }
@@ -915,18 +1291,61 @@ mod tests {
     }
 
     #[test]
-    fn perm_intent_exact_matching_does_not_swallow_normal_requests() {
+    fn perm_intent_strict_approval_words_only_never_swallow_casual_replies() {
         assert_eq!(parse_perm_intent("允许"), Some(PermIntent::Allow));
         assert_eq!(parse_perm_intent("allow"), Some(PermIntent::Allow));
         assert_eq!(parse_perm_intent("允许。"), Some(PermIntent::Allow));
+        assert_eq!(parse_perm_intent("批准"), Some(PermIntent::Allow));
         assert_eq!(parse_perm_intent("全部允许"), Some(PermIntent::AllowAll));
         assert_eq!(parse_perm_intent("允许所有"), Some(PermIntent::AllowAll));
         assert_eq!(parse_perm_intent("拒绝"), Some(PermIntent::Deny));
-        assert_eq!(parse_perm_intent("no"), Some(PermIntent::Deny));
-        // 长句里带「允许」的普通编程需求不被当审批吞掉
+        assert_eq!(parse_perm_intent("deny"), Some(PermIntent::Deny));
+        // 日常口语「好/是/可以/n/no/取消」不再当审批吞掉（哪怕有任务挂着 input_required）
+        for casual in ["好", "好的", "是", "可以", "确认", "ok", "y", "n", "no", "no.", "取消", "不行", "嗯"] {
+            assert_eq!(parse_perm_intent(casual), None, "日常口语必须进入正常路由：{casual}");
+        }
         assert_eq!(parse_perm_intent("写一个权限判断函数，允许管理员访问"), None);
         assert_eq!(parse_perm_intent("不要允许默认放开所有端口"), None);
         assert_eq!(parse_perm_intent(""), None);
+    }
+
+    #[test]
+    fn permission_dialog_screen_detection_handles_tui_spacing_and_post_interrupt() {
+        // 来自真实 19:20 屏幕快照的 TUI 省略空格样式 + 标准带空格样式
+        let active_compact_sample = "Bash command\ncat>/tmp/oa-test/bin/notify.py\nHookPreToolUse:Bashrequiresconfirmationforthiscommand:\n删除文件/目录属于敏感操作\nDo you want to proceed?\n\x1b[1A\x1b[K❯1.Yes\n2.No\nEsctocancel·Tabtoamend";
+        assert!(screen_tail_has_permission_dialog(active_compact_sample));
+        let spaced = "\x1b[32mDo you want to proceed?\x1b[0m\r\n  ❯ 1. Yes\r\n    2. Yes, and don't ask again\r\n    3. No\r\nEsc to cancel";
+        assert!(screen_tail_has_permission_dialog(spaced));
+
+        // 用户中断后同一屏幕：权限框文字仍在历史里，但后面已经出现 Interrupted / Worked for / 空闲输入框
+        let after_esc = "…Do you want to proceed?\n❯1.Yes\n2.No\nEsctocancel·Tabtoamend\n\n⏺\nInterrupted · What should Claude do instead?\n✻ Worked for 55s · done 7:20 PM\n─────\n❯ \n─────\n⏸ manual mode on · ? for shortcuts";
+        assert!(!screen_tail_has_permission_dialog(after_esc));
+        let compact_after = strip_ansi_and_whitespace(after_esc);
+        assert!(compact_tail_shows_idle_prompt(&compact_after), "中断后的 ❯ 空闲输入框可识别");
+        // 权限弹窗打开时最后一个 ❯ 是 ❯1.yes，不能误判为空闲输入框
+        assert!(!compact_tail_shows_idle_prompt(&strip_ansi_and_whitespace(active_compact_sample)));
+        // 继续执行 spinner 在权限文字后面时也不是弹窗中
+        let running_after = "Do you want to proceed?\n1.Yes\n2.No\nBash(rm ...)\n✶ Clauding… (54s · esc to interrupt)";
+        assert!(!screen_tail_has_permission_dialog(running_after));
+    }
+
+    #[test]
+    fn attention_kind_fail_closed_and_perm_push_bound_per_peer() {
+        let mem = HashMap::new();
+        let mut persisted = BTreeMap::new();
+        assert_eq!(resolve_attention_kind_in(&mem, &persisted, "t1"), "unknown", "重启后无记录 fail-closed 不当权限框");
+        persisted.insert("t1".to_string(), "elicitation_dialog".to_string());
+        assert_eq!(resolve_attention_kind_in(&mem, &persisted, "t1"), "elicitation_dialog", "持久化提问类型重启后仍保留");
+        let mut mem2 = HashMap::new();
+        mem2.insert("t1".to_string(), "permission_prompt".to_string());
+        assert_eq!(resolve_attention_kind_in(&mem2, &persisted, "t1"), "permission_prompt", "内存实时类型优先");
+
+        let mut st = RemoteHubState::default();
+        record_perm_push_in(&mut st, "task-old", "wechat", "chatA", "permission_prompt", 1000);
+        record_perm_push_in(&mut st, "task-new", "wechat", "chatA", "permission_prompt", 2000);
+        record_perm_push_in(&mut st, "task-other-chat", "wechat", "chatB", "permission_prompt", 3000);
+        assert_eq!(peer_perm_candidate_tasks_in(&st, "wechat", "chatA", 5000), vec!["task-new".to_string(), "task-old".to_string()], "只返回本聊天推送过的任务且最新优先");
+        assert_eq!(peer_perm_candidate_tasks_in(&st, "feishu", "chatA", 5000), Vec::<String>::new(), "飞书侧同名 chat 不串");
     }
 
     #[test]
@@ -986,16 +1405,19 @@ mod tests {
         st.pending_replies.push(pr("p1", "running-task", 0));
         st.pending_replies.push(pr("p2", "stuck-task", 0));
         st.pending_replies.push(pr("p3", "ancient-task", -PENDING_REPLY_HARD_TIMEOUT_MS - 1));
-        let is_active = |tid: &str| tid != "stuck-task";
-        let (expired, slow) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 10, &is_active);
+        st.pending_replies.push(pr("p4", "waiting-user-task", 0));
+        let is_running = |tid: &str| tid == "running-task";
+        let is_waiting_user = |tid: &str| tid == "waiting-user-task";
+        let (expired, slow) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 10, &is_running, &is_waiting_user);
         assert_eq!(expired.len(), 2); // stuck 满15min + ancient 超2h
         assert_eq!(slow.len(), 1);
         assert_eq!(slow[0].task_id, "running-task");
         assert!(st.pending_replies.iter().any(|p| p.task_id == "running-task"));
+        assert!(st.pending_replies.iter().any(|p| p.task_id == "waiting-user-task"), "真正还在等权限审批的任务 15min 不误清");
         // 下一轮仍然活跃但 slow_notified 已置位 → 不重复推送也不丢
-        let (expired2, slow2) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 20_000, &is_active);
+        let (expired2, slow2) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 20_000, &is_running, &is_waiting_user);
         assert!(expired2.is_empty() && slow2.is_empty());
-        assert_eq!(st.pending_replies.len(), 1);
+        assert_eq!(st.pending_replies.len(), 2, "running 与 waiting-user 两个都保留");
     }
 
     #[test]

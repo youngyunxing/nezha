@@ -320,6 +320,35 @@ pub(crate) fn record_turn_reply_in(list: &mut Vec<UnifiedSessionRecord>, t: &Tur
     false
 }
 
+/// 纯函数：把某任务仍处于 `queued` / `waiting_reply` 的记录统一关闭为 `completed` 并写入说明，
+/// 用于超时、失败、被中断/拒绝后停下等不会再触发正常 Stop 回填的场景，避免卡片永久转圈。
+pub(crate) fn close_waiting_records_for_task_in(
+    list: &mut Vec<UnifiedSessionRecord>,
+    task_id: &str,
+    note: &str,
+    now: i64,
+) -> bool {
+    let mut changed = false;
+    for r in list.iter_mut() {
+        if r.task_id.as_deref() == Some(task_id) && (r.status == "queued" || r.status == "waiting_reply") {
+            r.status = "completed".into();
+            r.reply_text = Some(note.to_string());
+            r.finished_at = Some(now);
+            r.updated_at = now;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 后台直接关闭某任务的统一会话未完成卡片并通知前端刷新（不阻塞主线程调用方时使用）。
+pub(crate) fn close_task_waiting_records(app: &AppHandle, task_id: &str, note: &str) {
+    let now = chrono::Local::now().timestamp_millis();
+    if let Ok(true) = mutate_records(|list| close_waiting_records_for_task_in(list, task_id, note, now)) {
+        notify_changed(app);
+    }
+}
+
 /// 纯函数：剔除历史遗留的 `source == "terminal"` 记录（统一会话只保留统一入口来源），返回是否剔除了条目。
 pub(crate) fn prune_terminal_records(list: &mut Vec<UnifiedSessionRecord>) -> bool {
     let before = list.len();
@@ -444,6 +473,21 @@ mod tests {
 
     fn by_rid<'a>(list: &'a [UnifiedSessionRecord], rid: &str) -> &'a UnifiedSessionRecord {
         list.iter().find(|r| r.request_id.as_deref() == Some(rid)).unwrap()
+    }
+
+    #[test]
+    fn close_waiting_records_for_task_closes_queued_and_waiting_only() {
+        let mut list: Vec<UnifiedSessionRecord> = Vec::new();
+        assert!(apply_activity_in(&mut list, &act("waiting_reply", "r1", "t1", "第一条"), 100));
+        assert!(apply_activity_in(&mut list, &act("waiting_reply", "r2", "t1", "第二条"), 200));
+        assert!(apply_activity_in(&mut list, &act("waiting_reply", "r3", "t2", "别的任务"), 300));
+        assert!(close_waiting_records_for_task_in(&mut list, "t1", "中途已停下，可补充继续", 500));
+        assert_eq!(by_rid(&list, "r1").status, "completed");
+        assert_eq!(by_rid(&list, "r2").status, "completed");
+        assert_eq!(by_rid(&list, "r2").reply_text.as_deref(), Some("中途已停下，可补充继续"));
+        assert_eq!(by_rid(&list, "r3").status, "waiting_reply", "其他任务的等待不受影响");
+        // 已关闭后再次关闭幂等返回 false
+        assert!(!close_waiting_records_for_task_in(&mut list, "t1", "重复", 600));
     }
 
     #[test]

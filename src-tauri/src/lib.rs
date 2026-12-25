@@ -175,7 +175,7 @@ pub fn run() {
             crate::autonomy::init();
             crate::feishu::init(app.handle().clone());
             crate::session_idle::init_idle_reaper(app.handle().clone());
-            crate::remote_hub::init_remote_hub();
+            crate::remote_hub::init_remote_hub(app.handle().clone());
             crate::wechat::init_wechat(app.handle().clone());
             // 纯同步文件操作：释放 flow-tool CLI、飞流 logo 固定副本与两个内置 Skills（失败绝不阻塞或 panic 启动）
             std::thread::spawn(|| {

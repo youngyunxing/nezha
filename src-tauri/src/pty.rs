@@ -29,6 +29,15 @@ const PTY_EMIT_CHANNEL_CAPACITY: usize = 32;
 /// 显示「空闲待命」。event_watcher 用它等输出真正静下来再收尾。
 static LAST_PTY_OUTPUT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
+/// 每个任务最近 32KB 原始 PTY 输出尾帧（后端自维护，窗口最小化/后台未挂载终端也能读到）。
+/// 供 remote_hub 写远程审批按键前校验权限框是否仍在屏幕上、以及定时对账清理僵尸 input_required。
+const PTY_TAIL_CAP_BYTES: usize = 32 * 1024;
+static PTY_TAIL: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+
+fn pty_tail() -> &'static Mutex<HashMap<String, Vec<u8>>> {
+    PTY_TAIL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn last_pty_output() -> &'static Mutex<HashMap<String, Instant>> {
     LAST_PTY_OUTPUT.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -39,6 +48,30 @@ pub(crate) fn note_pty_output(task_id: &str) {
         .insert(task_id.to_string(), Instant::now());
 }
 
+fn note_pty_tail(task_id: &str, bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut map = pty_tail().lock();
+    if map.len() >= 256 && !map.contains_key(task_id) {
+        return;
+    }
+    let entry = map.entry(task_id.to_string()).or_default();
+    entry.extend_from_slice(bytes);
+    if entry.len() > PTY_TAIL_CAP_BYTES {
+        let excess = entry.len() - PTY_TAIL_CAP_BYTES;
+        entry.drain(..excess);
+    }
+}
+
+/// 取该任务最近 32KB 原始 PTY 输出（宽松 UTF-8 解码）；未记录过返回 None。
+pub(crate) fn recent_pty_tail_text(task_id: &str) -> Option<String> {
+    pty_tail()
+        .lock()
+        .get(task_id)
+        .map(|v| String::from_utf8_lossy(v).into_owned())
+}
+
 /// 距离最后一次 PTY 输出过去了多久；从未记录过输出时返回 None。
 pub(crate) fn pty_output_quiet_for(task_id: &str) -> Option<Duration> {
     last_pty_output().lock().get(task_id).map(Instant::elapsed)
@@ -46,6 +79,7 @@ pub(crate) fn pty_output_quiet_for(task_id: &str) -> Option<Duration> {
 
 pub(crate) fn clear_pty_output_state(task_id: &str) {
     last_pty_output().lock().remove(task_id);
+    pty_tail().lock().remove(task_id);
 }
 
 fn task_attachments_dir(project_path: &str, task_id: &str) -> std::path::PathBuf {
@@ -600,6 +634,7 @@ fn spawn_pty_reader(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     note_pty_output(&task_id);
+                    note_pty_tail(&task_id, &buf[..n]);
                     if let Some(file) = diagnostic.as_mut() {
                         let remaining = PTY_DIAGNOSTIC_LIMIT.saturating_sub(diagnostic_bytes);
                         let count = remaining.min(n);

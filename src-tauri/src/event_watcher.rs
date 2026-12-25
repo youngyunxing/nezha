@@ -532,9 +532,38 @@ fn emit_active_status(app: &AppHandle, ev: &HookEvent, status: &str) {
     );
 }
 
+/// 由 remote_hub 定时对账调用：确认权限框已不在屏幕上（如 ESC 中断不发 Stop Hook 导致的僵尸 input_required）
+/// 时，把状态复位为 `awaiting_review`（进程仍存活空闲）或 `interrupted`（进程已不在本进程管理下，可被 --resume 唤醒），
+/// 同步内存状态与前端持久化 `tasks.json`，并触发 remote_hub 清理审批推送绑定。
+pub(crate) fn reconcile_clear_input_required(app: &AppHandle, task_id: &str, next_status: &str) {
+    if next_status == "input_required" {
+        return;
+    }
+    bump_activity_epoch(task_id);
+    attention_kind().lock().remove(task_id);
+    let prev = {
+        let mut last = last_status().lock();
+        last.insert(task_id.to_string(), next_status.to_string())
+    };
+    let _ = app.emit(
+        "task-status",
+        serde_json::json!({ "task_id": task_id, "status": next_status }),
+    );
+    crate::remote_hub::on_task_left_input_required(task_id);
+    crate::telemetry::emit(
+        crate::telemetry::catalog::kind::TASK_STATUS_CHANGED,
+        Some(task_id),
+        None,
+        None,
+        "host",
+        serde_json::json!({ "from": prev, "to": next_status, "source": "reconcile" }),
+    );
+}
+
 /// 任务终态后清理对应目录(由 finalize_task_exit 调用)。
 pub fn cleanup_task_events(task_id: &str) {
     last_status().lock().remove(task_id);
+    attention_kind().lock().remove(task_id);
     activity_epoch().lock().remove(task_id);
     crate::pty::clear_pty_output_state(task_id);
     if let Ok(dir) = crate::hooks::events_dir_for(task_id) {
