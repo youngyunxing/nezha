@@ -1,6 +1,6 @@
 [package]
 name = "nezha"
-version = "1.2.3"
+version = "1.3.0"
 description = "An agent-first vibe coding application"
 authors = ["hanshuaikang"]
 edition = "2021"
