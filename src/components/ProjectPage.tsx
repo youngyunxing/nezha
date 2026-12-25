@@ -1,7 +1,6 @@
 import { lazy, Suspense, useMemo, useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AutonomyPanel } from "./autonomy/AutonomyPanel";
-import { RemoteBridgePanel } from "./remote/RemoteBridgePanel";
 import { UnifiedSessionPanel, type UnifiedSessionOpenTarget } from "./unified/UnifiedSessionPanel";
 import type {
   Project,
@@ -684,13 +683,6 @@ export function ProjectPage({
                   onClosePanel={() => handleTogglePanel("unified")}
                   active={visible}
                 />
-              </ErrorBoundary>
-            </div>
-          )}
-          {rightPanel === "remote" && (
-            <div className="rb-panel-slot" style={{ width: rightPanelWidth }}>
-              <ErrorBoundary label="远程入口">
-                <RemoteBridgePanel />
               </ErrorBoundary>
             </div>
           )}

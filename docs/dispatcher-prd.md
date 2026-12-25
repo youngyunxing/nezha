@@ -625,7 +625,7 @@ interface RouteDecision {
       - 若存在 `input_required` 且 `attention_kind == "permission_prompt"` 的任务：二次确认仍实时满足后写 PTY（Allow `\r`、AllowAll `\x1b[B\r`、Deny `\x1b`），回执确认并清 `perm_notified`；
       - 若没有 `permission_prompt` 但存在 `elicitation_dialog` 提问任务：直接回复提示该会话在提问而非权限审批、请去桌面选择（**绝不写回车乱选菜单项**，也不把「允许」误当新需求派发）；
       - 若没有任何 `input_required`：「允许」等词按**普通需求**正常走统一入口。
-- **cc-connect 侧切换（一次性迁移操作）**：先从 `config.toml` 读出微信 `token`/`base_url` 与「飞流」`app_id`/`app_secret` 保存到 Flow Router 的 `0600` 配置（全部 serde camelCase：`~/.nezha/channels/wechat/config.json` 写 `baseUrl`/`cdnBaseUrl`/`token`/`enabled=true`/`allowedUserIds`，`~/.nezha/channels/feishu/config.json` 写 `appId`/`appSecret`/`domain`/`enabled=true`/`unifiedHubMode=true`/`allowAllUsersInDm=false`/`allowedUserOpenIds`/`allowedChatIds=[]`）；备份原 `config.toml` 后**删除整个 `claude-weixin` 的 `[[projects]]` 块**（已核实 `claude-weixin` 下零 cron 任务、10 个 cron 全在 `claude-cron` 下），`POST /api/v1/restart` 优雅自重启并确认剩余 6 个项目与 10 个 cron 全部正常且 `claude-weixin` 已消失。严格保证 **cc-connect 先停掉这两个平台后，Flow Router 再连同一个微信 token / 同一个飞书 `app_id`**，绝不双跑抢消息。右栏「远程入口」面板改为展示这两个原生通道直连统一入口的实时状态（无开关、无凭证表单）。
+- **cc-connect 侧切换（一次性迁移操作）**：先从 `config.toml` 读出微信 `token`/`base_url` 与「飞流」`app_id`/`app_secret` 保存到 Flow Router 的 `0600` 配置（全部 serde camelCase：`~/.nezha/channels/wechat/config.json` 写 `baseUrl`/`cdnBaseUrl`/`token`/`enabled=true`/`allowedUserIds`，`~/.nezha/channels/feishu/config.json` 写 `appId`/`appSecret`/`domain`/`enabled=true`/`unifiedHubMode=true`/`allowAllUsersInDm=false`/`allowedUserOpenIds`/`allowedChatIds=[]`）；备份原 `config.toml` 后**删除整个 `claude-weixin` 的 `[[projects]]` 块**（已核实 `claude-weixin` 下零 cron 任务、10 个 cron 全在 `claude-cron` 下），`POST /api/v1/restart` 优雅自重启并确认剩余 6 个项目与 10 个 cron 全部正常且 `claude-weixin` 已消失。严格保证 **cc-connect 先停掉这两个平台后，Flow Router 再连同一个微信 token / 同一个飞书 `app_id`**，绝不双跑抢消息。「设置 → 远程入口」面板展示这两个原生通道直连统一入口的实时状态（已配置无开关无输入框，仅未配置显示首次表单；右栏不放远程入口图标，统一会话图标为聊天 MessageSquare）。
 - **运行边界（如实说明）**：微信与飞书原生适配器跑在 Flow Router App 进程内（App 最小化/隐藏到 Dock 持续在线，红叉关窗也是收起到 Dock 不断线）；**只有 `⌘Q` 完全退出 App 时两个远程通道暂停**，重开 App 自动恢复长轮询游标与 WS 连接。其他 6 个飞书机器人和 cron 定时任务由常驻 cc-connect 承载，不受 Flow Router 开关影响。
 
 ### 9.0A 历史方案存档：曾用本地 `cc-connect` 桥承载微信与飞书（已被上文替代，不再作为默认）
@@ -654,7 +654,7 @@ interface RouteDecision {
   - 本机 `claude-weixin` 实测 `agent.type="claudecode"`、`mode="default"`。源码核实 cc-connect 在 `default` 模式下把 Claude Code 权限请求渲染为交互按钮卡（`允许` / `拒绝` / `全部允许`，回调 `perm:allow` / `perm:deny` / `perm:allow_all`），提问渲染选项按钮卡，由 cc-connect 原生 `--permission-prompt-tool stdio`/stdio 控制协议把用户选择送回对应 Claude 进程；
   - 权限安全由 cc-connect 原生机制保证：`allow_from` 锁定扫码者 `open_id` + 引擎核对点击者 `user_id`（回答他人 prompt 需 authenticated `user_id`）+ 会话归属当前 session_key；
   - 这条远程链路跑在独立常驻的 `cc-connect` 进程里：**即使 Flow Router App 完全退出，飞书远程对话与远程权限审批依然在线**（优于旧内嵌 WS 只在 App 运行期响应的方案）。远程会话不会向桌面 Nezha PTY 盲发按键；桌面端 `input_required` 不代按回车的前端安全门保持不变。
-- **与旧 Step 14 内嵌飞书直连 WS 的关系**：原 `src-tauri/src/feishu/` 代码与测试完整保留作未启用的备选；本机未生成 `~/.nezha/channels/feishu/config.json` 时它启动即不联网。设置弹窗不渲染手填 App ID 的 `FeishuSettingsPanel`，也不渲染自治开关表单；统一由右侧工具栏「远程入口」面板展示 `cc_bridge` 状态。
+- **与旧 Step 14 内嵌飞书直连 WS 的关系**：原 `src-tauri/src/feishu/` 代码与测试完整保留作未启用的备选；本机未生成 `~/.nezha/channels/feishu/config.json` 时它启动即不联网。设置弹窗不渲染手填 App ID 的 `FeishuSettingsPanel`，也不渲染自治开关表单；统一由「设置 → 远程入口」面板展示 `remote_hub` 原生通道状态（`cc_bridge` 与旧 `FeishuSettingsPanel` 均不挂载界面）。
 
 ### 9.1 Step 14 飞书 WebSocket 适配器实装规格（2026-12-25 对照官方 `lark-oapi 1.10.0` 源码与开放平台文档定稿；协议实现由 §9.0 复用并开启 `unifiedHubMode`，旧 `/bind` + 卡片按钮流程仅作历史兼容）
 

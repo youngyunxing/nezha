@@ -216,3 +216,20 @@
   color: var(--danger);
   word-break: break-word;
 }
+
+/* 嵌入「设置 → 远程入口」Tab 时铺满 settingsContent 剩余高度并去掉侧边框 */
+.rb-settings-embed {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.rb-settings-embed .rb-panel {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+  border-left: none;
+  background: transparent;
+}

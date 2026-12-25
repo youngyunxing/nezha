@@ -7,7 +7,7 @@ import {
   saveTabColorOverrides,
 } from "../mainTabs";
 
-type RightPanel = "unified" | "files" | "git-changes" | "git-history" | "autonomy" | "remote" | null;
+type RightPanel = "unified" | "files" | "git-changes" | "git-history" | "autonomy" | null;
 
 type OpenFileTab = { path: string; name: string };
 
@@ -53,14 +53,14 @@ export function useProjectPanels(options?: {
   rightPanelWidthRef.current = rightPanelWidth;
 
   const handleTogglePanel = useCallback((panel: Exclude<RightPanel, null>) => {
-    if (rightPanel !== panel && (panel === "autonomy" || panel === "remote" || panel === "unified")) {
+    if (rightPanel !== panel && (panel === "autonomy" || panel === "unified")) {
       setRightPanelWidth((w) => (w < 400 ? 420 : w));
     }
     setRightPanel((prev) => (prev === panel ? null : panel));
   }, [rightPanel]);
 
   const openPanel = useCallback((panel: Exclude<RightPanel, null>) => {
-    if (panel === "autonomy" || panel === "remote" || panel === "unified") {
+    if (panel === "autonomy" || panel === "unified") {
       setRightPanelWidth((w) => (w < 400 ? 420 : w));
     }
     setRightPanel(panel);

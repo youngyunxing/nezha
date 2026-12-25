@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { IconButton } from "./IconButton";
-import { Brain, Folder, GitBranch, History, MessageSquare, Sparkles } from "lucide-react";
+import { Brain, Folder, GitBranch, History, MessageSquare } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { RightPanel } from "../hooks/useProjectPanels";
 import s from "../styles";
@@ -18,12 +18,11 @@ export function RightToolbar({
     icon: ReactNode;
     title: string;
   }> = [
-    { key: "unified", icon: <Sparkles size={17} />, title: t("toolbar.unifiedSession") },
+    { key: "unified", icon: <MessageSquare size={17} />, title: t("toolbar.unifiedSession") },
     { key: "files", icon: <Folder size={17} />, title: t("toolbar.fileExplorer") },
     { key: "git-changes", icon: <GitBranch size={17} />, title: t("toolbar.gitChanges") },
     { key: "git-history", icon: <History size={17} />, title: t("toolbar.gitHistory") },
     { key: "autonomy", icon: <Brain size={17} />, title: t("toolbar.autonomy") },
-    { key: "remote", icon: <MessageSquare size={17} />, title: t("toolbar.remote") },
   ];
 
   return (

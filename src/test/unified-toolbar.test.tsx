@@ -17,8 +17,8 @@ function HookHarness() {
   );
 }
 
-describe("右侧工具栏「统一会话」入口位置与默认面板", () => {
-  test("「统一会话」按钮排在右栏第一位（文件浏览器上面、大脑上面），点击打开 unified 面板", () => {
+describe("右侧工具栏「统一会话」入口位置、聊天图标与默认面板", () => {
+  test("「统一会话」用聊天 MessageSquare 图标排在右栏第一位（文件/大脑上面），右栏不再放远程入口按钮", () => {
     const clicked: string[] = [];
     const { container } = render(
       <I18nProvider>
@@ -26,8 +26,13 @@ describe("右侧工具栏「统一会话」入口位置与默认面板", () => {
       </I18nProvider>,
     );
     const btns = Array.from(container.querySelectorAll("button"));
-    expect(btns.length).toBe(6);
+    expect(btns.length).toBe(5);
     expect(btns[0].getAttribute("title")).toBe("统一会话（⌘K）");
+    const svgClasses = btns.map((b) => b.querySelector("svg")?.getAttribute("class") ?? "");
+    expect(svgClasses[0]).toContain("lucide-message-square");
+    expect(svgClasses[0]).not.toContain("lucide-sparkles");
+    expect(new Set(svgClasses).size).toBe(5);
+    expect(btns.some((b) => (b.getAttribute("title") || "").includes("远程入口"))).toBe(false);
     fireEvent.click(btns[0]);
     expect(clicked).toEqual(["unified"]);
 

@@ -6,7 +6,7 @@ import {
 } from "../../shortcuts";
 import { DEFAULT_TERMINAL_SCROLLBACK } from "../../types";
 
-export type NavKey = "general" | "theme" | "fonts" | "shortcuts" | "hooks" | "model-routing" | "autonomy" | "feishu" | "claude";
+export type NavKey = "general" | "theme" | "fonts" | "shortcuts" | "hooks" | "model-routing" | "remote" | "autonomy" | "feishu" | "claude";
 
 export interface HookInstallStatus {
   node_path: string;
