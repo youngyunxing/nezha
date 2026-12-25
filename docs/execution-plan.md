@@ -379,3 +379,19 @@
    - `cd src-tauri && cargo test` 全绿；`pnpm test` 全绿；`pnpm lint` 通过；
    - 改动了前端 TS/TSX 时额外跑 `pnpm exec tsc --noEmit`（打包验证用 `pnpm exec vite build --outDir /tmp/nezha-dist-check --emptyOutDir` 绕开 `dist/assets` safe-delete 拦截，不在中间步骤替换 `/Applications/NeZha.app`，除非该步 Review 单明确约定做阶段构建替换）；
    - `Task` 字段变更必须 TS/Rust 同步并通过既有 `dto_fields_match_frontend_task` 测试。
+
+### 7.4 阶段 C：Flow Router 全自动与本地 cc-connect 桥改造（2026-12-25，分步 commit 已交付）
+
+用户授权改为「先提交一版基线再改，改一步提交一部分方便回滚」，并推翻早期部分人工确认/不自动合并/不远程代批约束。执行结果：
+
+- 基线 `4377f00`：Step 1–15 全量入库（`.gitignore` 增 `.workbuddy/`、`*.miora`）。
+- `2c2bbb0`：品牌主名 `Flow Router`（中文副标「分流」），`productName`/窗口标题/`Flow Router.app` 产物，bundle id 与 `/Applications/NeZha.app` 路径不变。
+- `626d8a3`：`capability/github.rs` 自动 token 链（进程/login shell env → `gh auth token` 5s 超时、TTL 缓存、仅 api.github.com/codeload 附 Bearer）；live 实测认证 core 5000/h、search 30/min。
+- `db76016`：`TaskPanel` 底部常驻 `DispatcherInlineBar`（`⌘K` 聚焦不弹模态窗，确认/排队上方浮卡），自动跳转恒开（后端 `dispatcher_auto_jump` 强制 true），设置撤「自主与记忆」「飞书远程入口」两页，活文档默认全部自动更新（`select_auto_doc_candidates` 修复空 docTargets 不更新问题，`DocSyncSection` 去开关）。
+- `af0030a`：三层记忆（`global`/`project`/`category`，`rules/category-<slug>.json`）+ `categories.rs` 13 标准分类 + ≥2 项目共享修复错误自动升级分类踩坑 + `cat-<slug>.json` 索引与 Hook 合并加权（project 1.1 / cat 1.0 / global 0.8）+ Skill/MCP `categories` 亲和挂载与层级/分类筛选 UI（去开关）。
+- `19010b8`：`nlIntent.ts` 自然语言模型/协同/提交意图解析，`DispatchExecutor` 模型覆盖与 `autoCollab` 免确认直接启动协同（撤 App 中 `CollabConfirmDialog` 挂载），并行系统判定（`difficulty` 未知或 ≥3 + 独立子任务 ≥2），`worktree_sync.rs` 原子工作区自动合并（不动 HEAD 不 commit）与用户说「提交」才 `git commit -F` 并安全清理一致 worktree。
+- `f0f654e`：AI 生成 Skill `decide_generated_skill_auto_install` 门禁通过后直接 `commit_pending_install` 自动安装为 `available` 自动挂载，不弹确认卡；失败清暂存报错。
+- `16b8c8e`：`cc_bridge.rs` 复用本地 `cc-connect` `claude-weixin`（`/setup/feishu/begin|poll|save` 追加飞书平台保留微信、`allow_from` 锁本人、备份后 `/restart` exec 自重启并用 `uptime_seconds` 确认、`RemoteBridgePanel` 右栏无开关状态与一键接入），远程权限/问答审批由 cc-connect `default` 模式原生权限卡承担。
+- 收尾文档与本节：验收指南见 `docs/统一验收与问题清单.md` 顶部「阶段 C 分步提交验收指南」。
+
+**阶段 C DoD 实测结果**：Rust `-D warnings` 全量 337 passed / 0 failed；前端 eslint 0 警告、`tsc --noEmit` 0 错、vitest 499 passed / 0 failed；Apple Development 签名（Team `33HZMGTRDL`）构建 `Flow Router.app` 并方式 A 无中断替换 `/Applications/NeZha.app`，`codesign --verify --deep --strict` 与二进制 `cmp` 均通过；旧 NeZha 进程与 `cc-connect` 进程全程未杀。

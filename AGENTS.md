@@ -15,7 +15,7 @@
 
 ## 项目概述
 
-**Flow Router（分流）**（原名 Nezha / 哪吒的个人 fork，主显示名 `Flow Router`，中文副标「分流」）是一款面向 AI 编程智能体（Claude Code）的桌面工作台与统一入口：所有需求从统一入口（`⌘K`）进来，**按事分流到会话**（新建 / 唤醒 / 续聊 / 分叉），**按难度分流到模型**（默认两档：基础/快速 DeepSeek 与高级/复杂 Kimi），并在会话之上提供自我记忆（worklog、错误指纹、规则沉淀与 Hook 按需注入、`CLAUDE.md` 托管区块）、能力自给（本机/外部 Skill 与 MCP 发现、G0/G1/G2 安全审计、安装回滚、task 级按需挂载与 AI 生成 Skill）、活文档与 Insights 复盘、有界多模型协同（Plan → Execute → 交叉 Review）与飞书长连接远程入口。
+**Flow Router（分流）**（原名 Nezha / 哪吒的个人 fork，主显示名 `Flow Router`，中文副标「分流」）是一款面向 AI 编程智能体（Claude Code）的桌面工作台与统一入口：所有需求从统一入口（`⌘K`）进来，**按事分流到会话**（新建 / 唤醒 / 续聊 / 分叉），**按难度分流到模型**（默认两档：基础/快速 DeepSeek 与高级/复杂 Kimi），并在会话之上提供自我记忆（worklog、错误指纹、规则沉淀与 Hook 按需注入、`CLAUDE.md` 托管区块）、能力自给（本机/外部 Skill 与 MCP 发现、G0/G1/G2 安全审计、安装回滚、task 级按需挂载与 AI 生成 Skill）、活文档与 Insights 复盘、有界多模型协同（Plan → Execute → 交叉 Review）与飞书远程入口（默认走本地 `cc-connect` 微信同款桥 + 原生远程权限审批，右侧「远程入口」一键接入，见 `docs/dispatcher-prd.md` §9.0）。
 
 **品牌护栏（红线，不可因改名破坏）**：
 - 主显示名 = `productName: "Flow Router"` / 窗口标题 `"Flow Router"` / `CFBundleDisplayName` 与 `CFBundleName` `"Flow Router"` / UI 左上角品牌标「Flow Router」（副标「分流」）；
