@@ -374,13 +374,102 @@ pub(crate) fn prune_terminal_records(list: &mut Vec<UnifiedSessionRecord>) -> bo
     list.len() != before
 }
 
+/// 仅匹配旧版占位标题「会话 <纯数字ID>」，不误伤「会话 超时怎么修」这类真实标题。
+fn is_numeric_session_placeholder(title: &str) -> bool {
+    let t = title.trim();
+    let Some(rest) = t.strip_prefix("会话 ") else { return false };
+    let r = rest.trim();
+    !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())
+}
+
+fn record_label_from_parts(
+    project_name: Option<&str>,
+    task_name: Option<&str>,
+    task_prompt: &str,
+    user_text: &str,
+) -> String {
+    let named = task_name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let prompt_sum = {
+        let p = clean_user_text(task_prompt);
+        if p.is_empty() { String::new() } else { truncate_chars(&p, 24).0 }
+    };
+    let base = named.or_else(|| if prompt_sum.is_empty() { None } else { Some(prompt_sum) }).unwrap_or_else(|| {
+        let u = user_text.trim();
+        if u.is_empty() { "新会话".to_string() } else { truncate_chars(u, 24).0 }
+    });
+    match project_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pn) => format!("{pn} · {base}"),
+        None => base,
+    }
+}
+
+/// 纯函数：把历史遗留的数字占位 `task_title`（`会话 <纯数字ID>`）替换为真实可读标签；
+/// 已完成/已关闭的旧记录同样回填（原逻辑只在新的 delivered/waiting_reply 事件里回填，存量完成记录永远不改）。
+pub(crate) fn backfill_numeric_placeholder_titles_in(
+    list: &mut Vec<UnifiedSessionRecord>,
+    resolver: &dyn Fn(&UnifiedSessionRecord) -> String,
+) -> bool {
+    let mut changed = false;
+    for r in list.iter_mut() {
+        if !is_numeric_session_placeholder(&r.task_title) {
+            continue;
+        }
+        let next = truncate_chars(resolver(r).trim(), 40).0;
+        if !next.is_empty() && !is_numeric_session_placeholder(&next) && r.task_title != next {
+            r.task_title = next;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 有占位标题才读项目/任务元数据（平时零额外磁盘 IO）；只按记录所属 projectId 定向加载对应 tasks.json。
+fn backfill_numeric_placeholder_titles_from_storage(list: &mut Vec<UnifiedSessionRecord>) -> bool {
+    if !list.iter().any(|r| is_numeric_session_placeholder(&r.task_title)) {
+        return false;
+    }
+    let projects = crate::storage::load_projects().unwrap_or_default();
+    let mut tasks_by_project: std::collections::HashMap<String, Vec<crate::storage::Task>> = std::collections::HashMap::new();
+    for r in list.iter().filter(|r| is_numeric_session_placeholder(&r.task_title)) {
+        if let Some(pid) = r.project_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            if !tasks_by_project.contains_key(pid) {
+                if let Ok(ts) = crate::storage::load_project_tasks(pid.to_string()) {
+                    tasks_by_project.insert(pid.to_string(), ts);
+                }
+            }
+        }
+    }
+    backfill_numeric_placeholder_titles_in(list, &|r| {
+        let pid = r.project_id.as_deref().unwrap_or("");
+        let tid = r.task_id.as_deref().unwrap_or("");
+        let proj_name = projects.iter().find(|p| p.id == pid).map(|p| p.name.as_str());
+        let task = tasks_by_project.get(pid).and_then(|ts| ts.iter().find(|t| t.id == tid));
+        match task {
+            Some(t) => record_label_from_parts(proj_name, t.name.as_deref(), &t.prompt, &r.user_text),
+            None => {
+                let u = r.user_text.trim();
+                if !u.is_empty() {
+                    truncate_chars(u, 24).0
+                } else if let Some(pn) = proj_name.filter(|n| !n.trim().is_empty()) {
+                    pn.to_string()
+                } else {
+                    fallback_title(r.project_id.as_deref())
+                }
+            }
+        }
+    })
+}
+
 fn mutate_records<F: FnOnce(&mut Vec<UnifiedSessionRecord>) -> bool>(f: F) -> Result<bool, String> {
     let _guard = store_lock().lock();
     let path = records_file_path()?;
     let mut list: Vec<UnifiedSessionRecord> = read_json_from(&path, Vec::new());
     let mut changed = f(&mut list);
-    // 写盘顺手清理旧 terminal 记录；即便本轮返回 false 只要清掉了旧记录也算有变更触发前端刷新
+    // 写盘顺手清理旧 terminal 记录与数字占位标题；即便本轮返回 false 只要清了旧数据也算有变更触发前端刷新
     if prune_terminal_records(&mut list) {
+        changed = true;
+    }
+    if backfill_numeric_placeholder_titles_from_storage(&mut list) {
         changed = true;
     }
     if changed {
@@ -399,8 +488,15 @@ pub async fn unified_session_list_records(limit: Option<usize>) -> Result<Vec<Un
         let _guard = store_lock().lock();
         let path = records_file_path()?;
         let mut list: Vec<UnifiedSessionRecord> = read_json_from(&path, Vec::new());
-        prune_terminal_records(&mut list);
+        let mut changed = prune_terminal_records(&mut list);
+        if backfill_numeric_placeholder_titles_from_storage(&mut list) {
+            changed = true;
+        }
         sort_newest_first(&mut list);
+        if changed {
+            // 持久化自愈结果（注意不能用调用方较小的 limit 截断落盘，prune_and_save 只按 MAX_RECORDS 封顶）
+            prune_and_save(&path, &mut list)?;
+        }
         let cap = limit.unwrap_or(100).min(MAX_RECORDS);
         list.truncate(cap);
         Ok(list)
@@ -505,6 +601,50 @@ mod tests {
         a.task_label = Some("JQuanStrategy · 期权辅助面板".into());
         assert!(apply_activity_in(&mut list, &a, 200));
         assert_eq!(list[0].task_title, "JQuanStrategy · 期权辅助面板");
+    }
+
+    #[test]
+    fn numeric_placeholder_titles_backfill_completed_records_and_keep_real_titles() {
+        let mut list = vec![
+            UnifiedSessionRecord {
+                id: "us_old_done".into(), request_id: Some("r-legacy".into()),
+                task_id: Some("t-legacy".into()), project_id: Some("1790662975367".into()),
+                task_title: "会话 1790662975367".into(),
+                user_text: "嗯，加一个二级超跌吧，以中证全指为准".into(),
+                reply_text: Some("已完成的真实回复".into()), session_id: None, session_path: None,
+                status: "completed".into(), source: "unified".into(),
+                created_at: 100, updated_at: 200, finished_at: Some(200),
+            },
+            UnifiedSessionRecord {
+                id: "us_real_title".into(), request_id: None, task_id: None, project_id: None,
+                task_title: "会话 超时怎么修".into(), user_text: "u".into(), reply_text: None,
+                session_id: None, session_path: None, status: "waiting_reply".into(), source: "unified".into(),
+                created_at: 90, updated_at: 90, finished_at: None,
+            },
+            UnifiedSessionRecord {
+                id: "us_no_task".into(), request_id: None, task_id: Some("t-gone".into()), project_id: None,
+                task_title: "会话 12345".into(), user_text: "已删除任务的原话需求".into(), reply_text: None,
+                session_id: None, session_path: None, status: "completed".into(), source: "unified".into(),
+                created_at: 80, updated_at: 80, finished_at: Some(80),
+            },
+        ];
+        let resolver = |r: &UnifiedSessionRecord| match r.id.as_str() {
+            "us_old_done" => record_label_from_parts(Some("JQuanStrategy"), None, "然后看一下期权辅助面板，一级超接和二级超接会通知我的飞书吗", &r.user_text),
+            _ => r.user_text.clone(),
+        };
+        assert!(backfill_numeric_placeholder_titles_in(&mut list, &resolver));
+        assert_eq!(list[0].task_title, "JQuanStrategy · 然后看一下期权辅助面板，一级超接和二级超接会通知");
+        assert_eq!(list[0].status, "completed", "只改标题，绝不触碰已完成回复与状态");
+        assert_eq!(list[0].reply_text.as_deref(), Some("已完成的真实回复"));
+        assert_eq!(list[1].task_title, "会话 超时怎么修", "非数字的真实标题绝不被覆盖");
+        assert!(!is_numeric_session_placeholder(&list[2].task_title));
+        // 幂等：再次执行返回 false，不触发多余写盘
+        assert!(!backfill_numeric_placeholder_titles_in(&mut list, &resolver));
+        // 解析器异常返回仍是数字占位时不写入
+        let mut bad = list.clone();
+        bad[0].task_title = "会话 999".into();
+        assert!(!backfill_numeric_placeholder_titles_in(&mut bad, &|_| "会话 888".to_string()));
+        assert_eq!(bad[0].task_title, "会话 999");
     }
 
     #[test]
