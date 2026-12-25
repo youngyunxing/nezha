@@ -91,3 +91,13 @@ describe("dispatchExec pure helpers", () => {
     expect(isDispatcherToggleShortcut({ key: "w", metaKey: true, ctrlKey: false, shiftKey: false })).toBe(false);
   });
 });
+
+describe("idle auto-sleep resume mapping", () => {
+  test("idle/awaiting_review with processAlive=false routes to resume instead of writing dead PTY", () => {
+    expect(classifyTargetForContinue({ status: "idle", processAlive: false })).toBe("resume");
+    expect(classifyTargetForContinue({ status: "awaiting_review", processAlive: false })).toBe("resume");
+    expect(classifyTargetForContinue({ status: "idle", processAlive: true })).toBe("send");
+    expect(classifyTargetForContinue({ status: "idle", processAlive: undefined })).toBe("send");
+    expect(classifyTargetForContinue({ status: "done", processAlive: undefined })).toBe("resume");
+  });
+});

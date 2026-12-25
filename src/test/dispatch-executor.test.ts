@@ -474,3 +474,32 @@ describe("DispatchExecutor", () => {
     expect(s.executor.getSnapshot().decision?.blockReason).toBe("project_unresolved");
   });
 });
+
+describe("idle auto-sleep queue resume", () => {
+  test("queued items targeting a task that auto-exited to done are NOT dropped; resume sends first then FIFO drains rest", async () => {
+    const s = setup([makeTask("t1", { status: "running" })], (n) => makeDecision({ requestId: `rq-q${n}`, cleanPrompt: `排队事情${n}` }));
+    await s.executor.submitPrompt("第一件事");
+    await s.executor.submitPrompt("第二件事");
+    expect(s.executor.getSnapshot().queue).toHaveLength(2);
+
+    // 模拟第 1 件未开始时任务被空闲休眠停掉（done + 保留 claudeSessionId）：队列不能直接丢掉
+    setStatus(s.state, "t1", "done");
+    s.executor.onTasksChanged(s.state.tasks);
+    await settle();
+
+    expect(s.executor.getSnapshot().queue).toHaveLength(1);
+    expect(s.sentInputs).toHaveLength(0);
+    expect(s.resumeCalls).toHaveLength(1);
+    expect(s.resumeCalls[0]).toMatchObject({ id: "t1", initialPrompt: "排队事情1" });
+
+    // resume 后任务进入 running（释放 latch），随后回到 idle 时自动排空第 2 件事
+    s.executor.onTasksChanged(s.state.tasks);
+    setStatus(s.state, "t1", "idle");
+    s.executor.onTasksChanged(s.state.tasks);
+    await s.clock.advance(200);
+    await settle();
+
+    expect(s.executor.getSnapshot().queue).toHaveLength(0);
+    expect(s.sentInputs.map((x) => x.data)).toEqual([`${PASTE_START}排队事情2${PASTE_END}`, "\r"]);
+  });
+});

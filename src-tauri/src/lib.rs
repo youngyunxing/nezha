@@ -22,6 +22,7 @@ mod model_provider;
 mod platform;
 mod pty;
 mod session;
+mod session_idle;
 mod storage;
 mod telemetry;
 mod worktree_sync;
@@ -169,6 +170,7 @@ pub fn run() {
             // 自主后台作业队列（worklog 等）单消费者启动；失败不阻塞主界面。
             crate::autonomy::init();
             crate::feishu::init(app.handle().clone());
+            crate::session_idle::init_idle_reaper(app.handle().clone());
             Ok(())
         })
         .manage(TaskManager {

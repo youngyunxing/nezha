@@ -44,7 +44,8 @@ export function classifyTargetForContinue(
   switch (task.status) {
     case "idle":
     case "awaiting_review":
-      return "send";
+      // 进程已退出（如空闲自动 /exit 休眠）时走 resume_task 唤醒，绝不往死 PTY 贴文本
+      return task.processAlive === false ? "resume" : "send";
     case "running":
     case "pending":
       return "queue";

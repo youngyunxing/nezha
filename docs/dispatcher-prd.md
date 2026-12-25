@@ -224,14 +224,15 @@
 ### 5.4 执行与并发
 
 - FR-12：发送前复核目标是否仍有 live 进程、`claudeSessionId` 是否变化、`status` / `processAlive` 是否变化（CAS：派发单带 `expectedStatus` + 提交时最新状态比对）。
-- FR-13：同一 `taskId` FIFO 排队（**在前端 `useDispatcher` 内按 `taskId` 维护 Promise 链**，单线程天然串行）；不同任务并行。**队列排空触发条件 = 目标状态进入 `idle` 或 `awaiting_review`**（依据 `docs/状态机.md`：`awaiting_review` 只有前台看过才回落 `idle`，若死等 `idle` 后台任务队列永远发不出去）。
+- FR-13：同一 `taskId` FIFO 排队（**在前端 `useDispatcher` 内按 `taskId` 维护 Promise 链**，单线程天然串行）；不同任务并行。**队列排空触发条件 = 目标状态进入 `idle` 或 `awaiting_review`**（依据 `docs/状态机.md`：`awaiting_review` 只有前台看过才回落 `idle`，若死等 `idle` 后台任务队列永远发不出去）。**同一目标会话连续来 2–3 条需求时（用户问题「上一个还没回完，或有 3 个怎么办」）**：第 1 条立即发（或已在 running 时全部按到达顺序 FIFO 入队），其余严格按 FIFO 排队，**绝不并发往同一个正在生成的终端里贴文本**；发出一条后进入 **drain latch**（未观察到 `running`/`pending` 前不抢发下一条，`DRAIN_LATCH_TIMEOUT_MS` 超时兜底释放防死锁）；卡在 `input_required` 时队列挂起绝不代按权限，人工/远程审批完回到 `idle`/`awaiting_review` 自动续发。若排队目标恰好变成已正常退出的 `done`（如空闲自动休眠停进程）且有 `claudeSessionId`/`claudeSessionPath`，**队列项不丢弃**，自动用队首 prompt 作为 `initialPrompt` 走 `resumeWithPrompt` 唤醒会话续发，后续项继续按状态门排空（`cancelled`/`failed`/已删除仍取消队列项防死循环）。
 - FR-14：活跃但忙碌（`running` / `pending`）：提示“已排队”，不打断当前轮。
 - FR-15：休眠任务 resume 失败：保留任务状态（`interrupted` / `failed`），界面停留并明确报错，不重复创建新进程/新任务。
 - FR-15b：真实状态与派发动作映射（与 `docs/状态机.md` 唯一对齐，不使用 `busy/waiting/dormant` 等虚构状态名）：
 
 | 真实 `status`（及条件） | 类别 | Dispatcher 行为 |
 |---|---|---|
-| `idle`、`awaiting_review` | 可直接发送 | `send_input` 发 bracketed paste（`\x1b[200~<prompt>\x1b[201~`）+ 间隔 50–150ms 再发 `\r`（S0 G0.9 实测多行中文单条完整提交） |
+| `idle`、`awaiting_review` 且 `processAlive != false` | 可直接发送 | `send_input` 发 bracketed paste（`\x1b[200~<prompt>\x1b[201~`）+ 间隔 50–150ms 再发 `\r`（S0 G0.9 实测多行中文单条完整提交） |
+| `idle`、`awaiting_review` 但 `processAlive === false` | 休眠可唤醒 | 进程已不在，走 `resume_task` 传 `initialPrompt`（不发 `send_input` 到死 PTY） |
 | `running`、`pending` | 忙碌 | FIFO 入队；状态变为 `idle` 或 `awaiting_review` 时排空发送 |
 | `input_required` | 等权限/提问 | **禁止自动写 PTY 文本**（防止误选权限菜单，Router 永不代批权限）；跳转过去 + 提示，队列挂起等待人工处理 |
 | `interrupted` 且 `processAlive=false`、`done`、`failed`（有 `claudeSessionId`） | 休眠可唤醒 | `resume_task` 并传**新增独立可选参数 `initialPrompt`**（位置 prompt 传给 `claude --resume <sid> "<prompt>"`；`None` 时不传位置参数、纯恢复进 TUI。注意：`pty.rs` 现有 `_prompt` 参数未使用，且 `App.tsx` 手动恢复传的是旧 `task.prompt`，**绝不能复用旧 `prompt` 参数直接发**，否则手动点恢复会重发首条旧需求；`--resume` 和 `--session-id` 两分支传位置 prompt 均已 S0 实测通过） |
@@ -239,6 +240,7 @@
 | `cancelled` | 已取消 | 不自动唤醒；需用户显式确认后恢复或新建 |
 
 - FR-16：所有派发带 `requestId`（兼 `dispatchId`）幂等键；同一次提交重试不重复发送；飞书另做 `message_id` 幂等。
+- **会话空闲自动停进程（`src-tauri/src/session_idle.rs`，默认开启、无开关）**：会话一轮结束后若**连续**处于 `idle` 或 `awaiting_review` 满 **30 分钟**（`IDLE_TIMEOUT_SECS = 1800`），后端自动向该 Claude PTY 发送 `/exit` 再发 `\r` 优雅退出 CLI，让会话完整落盘并释放内存/进程句柄；后续用到时由 Dispatcher 自动 `resume_task`（`--resume <sessionId>` + `initialPrompt`）恢复继续聊。安全护栏：① 仅 `agent == "claude"` 且未删除的任务（嵌入式 shell 终端绝不停）；② `running`/`pending` 干活中绝不停，`input_required`（等权限/提问）绝不停且**重置空闲计时**（批准后重新计满 30 分钟）；③ 写 `/exit` 前再次核对实时 `last_status` 仍为空闲，防止刚好新来的输入撞上；④ 每次写完 5 分钟冷却，不重复敲 `/exit`；⑤ 不修改 `Task` 字段结构、不在后端主动改任务 `status` 或 `updatedAt`——进程真实退出后由既有 `pty.rs` `spawn_exit_monitor` → `finalize_task_exit` 走标准状态机置 `done`（`claudeSessionId` 在前端任务里保留，可恢复）。
 
 ### 5.5 自动新建
 

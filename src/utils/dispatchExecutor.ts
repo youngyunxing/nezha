@@ -609,7 +609,8 @@ export class DispatchExecutor {
     for (const item of this.snap.queue) {
       if (expired.has(item.id)) continue;
       const t = tasks.find((x) => x.id === item.taskId);
-      if (!t || t.deleted || t.status === "cancelled" || t.status === "done" || t.status === "failed" || (t.status === "interrupted" && !t.processAlive)) {
+      const canWakeDone = Boolean(t && t.status === "done" && (t.claudeSessionId || t.claudeSessionPath));
+      if (!t || t.deleted || t.status === "cancelled" || t.status === "failed" || (t.status === "done" && !canWakeDone) || (t.status === "interrupted" && !t.processAlive)) {
         deadTaskIds.add(item.taskId);
       }
     }
@@ -643,6 +644,11 @@ export class DispatchExecutor {
         }
       }
       if (this.draining.has(tid)) continue;
+      // 空闲自动休眠导致进程已正常退出（done 且有 session id）：队列项不丢，自动 resume 唤醒续发队首消息
+      if (t.status === "done" && (t.claudeSessionId || t.claudeSessionPath)) {
+        this.startResumeDrainOne(tid);
+        continue;
+      }
       if (t.status !== "idle" && t.status !== "awaiting_review") continue;
       this.startDrainOne(tid);
     }
@@ -658,6 +664,46 @@ export class DispatchExecutor {
       this.timing.cancelScheduled(timer);
       this.latchTimers.delete(tid);
     }
+  }
+
+  private startResumeDrainOne(tid: string) {
+    this.draining.add(tid);
+    void (async () => {
+      try {
+        await this.runOnTaskChain(tid, async () => {
+          const current = this.deps.getTasks().find((t) => t.id === tid);
+          if (!current || current.status !== "done") return;
+          const item = this.snap.queue.find((q) => q.taskId === tid);
+          if (!item) return;
+          this.patch({ queue: this.snap.queue.filter((q) => q.id !== item.id) });
+          const startedAt = this.timing.now();
+          const ok = await this.deps.resumeWithPrompt(current, item.prompt, undefined, item.channel ?? "desktop").then(Boolean, () => false);
+          this.latches.set(tid, this.timing.now());
+          const timer = this.timing.schedule(() => {
+            this.latchTimers.delete(tid);
+            this.latches.delete(tid);
+            this.onTasksChanged(this.deps.getTasks());
+          }, DRAIN_LATCH_TIMEOUT_MS);
+          this.latchTimers.set(tid, timer);
+          await this.safeRecord({
+            requestId: item.requestId,
+            action: "resume_inactive",
+            result: ok ? "resumed_with_prompt" : "failed",
+            targetTaskId: tid,
+            targetProjectId: item.projectId,
+            durationMs: this.timing.now() - startedAt,
+          });
+          if ((item.channel ?? "desktop") === "desktop") {
+            this.deps.notify(
+              ok ? `会话已自动休眠退出，已唤醒并继续处理排队消息：「${item.label}」` : `唤醒休眠会话失败，一条排队消息未发送`,
+              ok ? "success" : "warning",
+            );
+          }
+        });
+      } finally {
+        this.draining.delete(tid);
+      }
+    })();
   }
 
   private startDrainOne(tid: string) {
