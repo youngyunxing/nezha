@@ -514,7 +514,7 @@ export class DispatchExecutor {
       return;
     }
     this.reportRemote(ctx.remote, { status: "sent", targetTaskId: newTaskId, projectId: pid, message: "已新建会话并开始处理" });
-    this.emitActivity({ kind: "waiting_reply", requestId: d.requestId, prompt: clean, taskId: newTaskId, projectId: pid, taskLabel: d.taskName });
+    this.emitActivity({ kind: "waiting_reply", requestId: d.requestId, prompt: clean, taskId: newTaskId, projectId: pid, taskLabel: d.taskName || (this.taskLabel(newTaskId) !== "目标会话" ? this.taskLabel(newTaskId) : undefined) });
     this.afterSuccess({ requestId: d.requestId, action: "create_new", result: "created", durationMs: this.timing.now() - startedAt, projectId: pid, taskId: newTaskId, ctx });
   }
 
@@ -586,7 +586,7 @@ export class DispatchExecutor {
         return;
       }
       this.reportRemote(ctx.remote, { status: "sent", targetTaskId: tid, projectId: fresh.projectId, message: "已唤醒会话并开始处理" });
-      this.emitActivity({ kind: "waiting_reply", requestId: d.requestId, prompt: clean, taskId: tid, projectId: fresh.projectId, taskLabel: fresh.name });
+      this.emitActivity({ kind: "waiting_reply", requestId: d.requestId, prompt: clean, taskId: tid, projectId: fresh.projectId, taskLabel: fresh.name || this.taskLabel(tid) });
       this.afterSuccess({ requestId: d.requestId, action: "resume_inactive", result: "resumed_with_prompt", durationMs: this.timing.now() - startedAt, projectId: fresh.projectId, taskId: tid, ctx });
       return;
     }
@@ -606,7 +606,7 @@ export class DispatchExecutor {
         return;
       }
       this.reportRemote(ctx.remote, { status: "sent", targetTaskId: tid, projectId: fresh!.projectId, message: "已发送到会话" });
-      this.emitActivity({ kind: "delivered", requestId: d.requestId, prompt: clean, taskId: tid, projectId: fresh!.projectId, taskLabel: fresh!.name });
+      this.emitActivity({ kind: "delivered", requestId: d.requestId, prompt: clean, taskId: tid, projectId: fresh!.projectId, taskLabel: fresh!.name || this.taskLabel(tid) });
       this.afterSuccess({ requestId: d.requestId, action: "continue_active", result: "sent", durationMs: this.timing.now() - startedAt, projectId: fresh!.projectId, taskId: tid, ctx });
       return;
     }
@@ -725,7 +725,7 @@ export class DispatchExecutor {
       ...(input.remote ? { remote: input.remote } : {}),
     };
     this.patch({ queue: [...this.snap.queue, item] });
-    this.emitActivity({ kind: "queued", requestId: input.requestId, prompt: input.prompt, taskId: input.taskId, projectId: input.projectId });
+    this.emitActivity({ kind: "queued", requestId: input.requestId, prompt: input.prompt, taskId: input.taskId, projectId: input.projectId, taskLabel: item.label });
     return this.snap.queue.filter((q) => q.taskId === input.taskId).length;
   }
 

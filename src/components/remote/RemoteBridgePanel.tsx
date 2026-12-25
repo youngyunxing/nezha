@@ -13,6 +13,7 @@ interface FeishuHubStatus {
 }
 
 interface RemoteSetupStatus {
+  defaultProjectId?: string | null;
   wechatAllowedUsersCount?: number;
   feishuHasAppId?: boolean;
   feishuAllowedUsersCount?: number;
@@ -42,6 +43,8 @@ function formatTime(ts?: number | null): string {
  */
 export function RemoteBridgePanel() {
   const [status, setStatus] = useState<RemoteHubStatus | null>(null);
+  const [projects, setProjects] = useState<Array<{ id: string; name: string; path: string }>>([]);
+  const [savingDefault, setSavingDefault] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const aliveRef = useRef(true);
@@ -61,6 +64,11 @@ export function RemoteBridgePanel() {
 
   useEffect(() => {
     aliveRef.current = true;
+    invoke<Array<{ id: string; name: string; path: string }>>("load_projects")
+      .then((list) => {
+        if (aliveRef.current && Array.isArray(list)) setProjects(list);
+      })
+      .catch(() => {});
     void refresh();
     const timer = window.setInterval(() => {
       void invoke<RemoteHubStatus>("remote_hub_get_status")
@@ -135,6 +143,37 @@ export function RemoteBridgePanel() {
           {!(status.setup?.feishuHasAppId ?? status.feishu.enabled) && (
             <FeishuSetupCard bindExpiresAt={status.setup?.feishuBindExpiresAt} onDone={refresh} />
           )}
+
+          <div className="rb-card" data-testid="rb-default-project-card">
+            <div className="rb-card-title">默认新建落点项目（远程路由找不到合适会话要新建时）</div>
+            <div className="rb-help">未固定时优先按需求上下文推断，无上下文才落最近活跃项目；固定后不再乱跑目录。也可以直接在微信/飞书发「默认项目 项目名」设置。</div>
+            <div className="rb-row">
+              <select
+                className="rb-input"
+                data-testid="rb-default-project-select"
+                aria-label="默认新建落点项目"
+                value={status.setup?.defaultProjectId ?? ""}
+                disabled={savingDefault}
+                onChange={(e) => {
+                  const val = e.target.value || null;
+                  setSavingDefault(true);
+                  void invoke("remote_hub_set_default_project", { projectId: val })
+                    .then(() => refresh())
+                    .catch(() => {})
+                    .finally(() => {
+                      if (aliveRef.current) setSavingDefault(false);
+                    });
+                }}
+              >
+                <option value="">自动选择（上下文推断优先）</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}（{p.path}）
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
 
           <div className="rb-card" data-testid="rb-hub-stats">
             <div className="rb-row">

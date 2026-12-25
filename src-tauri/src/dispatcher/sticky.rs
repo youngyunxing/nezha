@@ -80,6 +80,9 @@ mod tests {
             target_project_id: Some("p1".to_string()),
             status: status.to_string(),
             reason: "test".to_string(),
+            block_reason: None,
+            auto_execute: true,
+            channel: None,
         }
     }
 

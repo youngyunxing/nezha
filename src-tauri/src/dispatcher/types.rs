@@ -20,6 +20,9 @@ pub struct DispatchRequest {
     pub prompt: String,
     #[serde(default)]
     pub project_id_hint: Option<String>,
+    /// 来源渠道（"desktop" / "wechat" / "feishu"），缺省按桌面处理；用于路由审计遥测与远程默认落点项目
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -80,6 +80,7 @@ describe("dispatchExec pure helpers", () => {
     expect(describeRecentStatus("executed_ok")).toEqual({ label: "已送达", tone: "ok" });
     expect(describeRecentStatus("queued").label).toBe("排队中");
     expect(describeRecentStatus("rejected").tone).toBe("muted");
+    expect(describeBlockReason("casual_greeting")).toContain("直接说要做什么");
   });
 
   test("isDispatcherToggleShortcut only matches plain Cmd+K case-insensitively", () => {

@@ -40,6 +40,12 @@ pub struct RecentDispatch {
     pub status: String,
     #[serde(default)]
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<String>,
+    #[serde(default)]
+    pub auto_execute: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
 }
 
 pub(crate) fn recent_status_for_result(result: &str) -> &'static str {
@@ -96,6 +102,7 @@ pub(crate) fn record_decision_to_recent(
     decision: &RouteDecision,
     raw_prompt: &str,
     now_ms: i64,
+    channel: &str,
 ) -> Result<(), String> {
     let _guard = recent_lock().lock();
     let path = recent_path()?;
@@ -111,6 +118,9 @@ pub(crate) fn record_decision_to_recent(
         target_project_id: decision.project_id.clone(),
         status: RECENT_DECIDED.to_string(),
         reason: decision.reason.chars().take(200).collect(),
+        block_reason: decision.block_reason.clone(),
+        auto_execute: decision.auto_execute,
+        channel: Some(channel.to_string()),
     };
     let next = push_recent(&cur, item, RECENT_CAP);
     save_recent_to(&path, &next)
@@ -159,10 +169,11 @@ pub(crate) fn emit_decision_telemetry(
     explicit_rule: Option<&str>,
     router_model: Option<&str>,
     latency_ms: u64,
+    channel: &str,
 ) {
     let mut map = serde_json::Map::new();
     map.insert("requestId".into(), serde_json::Value::String(decision.request_id.clone()));
-    map.insert("channel".into(), serde_json::Value::String("desktop".into()));
+    map.insert("channel".into(), serde_json::Value::String(if channel.trim().is_empty() { "desktop" } else { channel }.into()));
     map.insert("candidateCount".into(), serde_json::json!(candidate_count));
     map.insert("chosenAction".into(), serde_json::Value::String(decision.action.clone()));
     map.insert("confidence".into(), serde_json::json!(decision.confidence));
@@ -207,6 +218,9 @@ mod tests {
             target_project_id: Some("p1".to_string()),
             status: RECENT_DECIDED.to_string(),
             reason: "测试".to_string(),
+            block_reason: None,
+            auto_execute: false,
+            channel: Some("desktop".to_string()),
         }
     }
 

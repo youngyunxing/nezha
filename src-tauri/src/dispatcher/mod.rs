@@ -102,6 +102,13 @@ pub async fn dispatcher_decide(
     let raw_prompt = request.prompt.clone();
     let prompt_trim = request.prompt.trim().to_string();
     let project_hint = request.project_id_hint.clone().filter(|s| !s.is_empty());
+    let source_channel = request
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("desktop")
+        .to_string();
 
     let data = tokio::task::spawn_blocking(load_decision_data_sync)
         .await
@@ -163,6 +170,15 @@ pub async fn dispatcher_decide(
         });
         pool.first().map(|p| p.id.clone())
     };
+    // 远程（微信/飞书）若配置了固定默认落点项目，优先于「最近活跃 lastOpenedAt」自动猜测，避免跑到无关目录
+    let default_project_id = if matches!(source_channel.as_str(), "wechat" | "feishu") {
+        match crate::remote_hub::configured_default_project_id() {
+            Some(custom) if known_project_ids.contains(&custom) && trusted_project_ids.contains(&custom) => Some(custom),
+            _ => default_project_id,
+        }
+    } else {
+        default_project_id
+    };
 
     // 空输入不调用模型
     if prompt_trim.is_empty() {
@@ -185,7 +201,7 @@ pub async fn dispatcher_decide(
             &params,
         );
         d.clean_prompt = None;
-        audit::emit_decision_telemetry(&d, 0, None, None, started.elapsed().as_millis() as u64);
+        audit::emit_decision_telemetry(&d, 0, None, None, started.elapsed().as_millis() as u64, &source_channel);
         return Ok(d);
     }
 
@@ -359,6 +375,18 @@ pub async fn dispatcher_decide(
             .await;
             (d, rm, Some("mention"))
         }
+    } else if scored.is_empty() && policy::is_casual_greeting(&prompt_trim) {
+        // 纯寒暄不新建空 Claude 会话（尤其避免远程「你好」落到无关默认目录跑一个 prompt 为「你好」的进程）
+        (
+            policy::decide_clarify_manual(
+                &request_id,
+                "你好！我在线～直接说要做什么就行，我会帮你转给对应会话或新建处理。",
+                "casual_greeting",
+                &params,
+            ),
+            None,
+            Some("casual"),
+        )
     } else if scored.is_empty() {
         (
             decide_direct_new(
@@ -407,7 +435,13 @@ pub async fn dispatcher_decide(
         } else {
             None
         };
-        let choice = crate::model_provider::resolve_difficulty_choice(diff_input, None, &data.models_file.policy);
+        // 非路由异常但 difficulty 缺失（如 LLM 未给难度）时传 prompt 走本地启发式难度，不再一律掉回 standard
+        let fallback_prompt = if llm_failed {
+            None
+        } else {
+            decision.clean_prompt.as_deref().or(Some(prompt_trim.as_str()))
+        };
+        let choice = crate::model_provider::resolve_difficulty_choice(diff_input, fallback_prompt, &data.models_file.policy);
         decision.model_tier = Some(choice.tier.clone());
         decision.model_id = choice.model_id.clone();
         if diff_input.is_some() {
@@ -435,10 +469,12 @@ pub async fn dispatcher_decide(
         explicit_rule,
         router_model_base.as_deref(),
         started.elapsed().as_millis() as u64,
+        &source_channel,
     );
     let d_for_audit = decision.clone();
+    let channel_for_audit = source_channel.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        audit::record_decision_to_recent(&d_for_audit, &raw_prompt, now_ms)
+        audit::record_decision_to_recent(&d_for_audit, &raw_prompt, now_ms, &channel_for_audit)
     })
     .await;
 

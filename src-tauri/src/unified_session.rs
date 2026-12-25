@@ -134,20 +134,32 @@ fn clean_reply_text(raw: &str) -> String {
 }
 
 fn fallback_title(project_id: Option<&str>) -> String {
-    project_id.map(|s| format!("会话 {s}")).unwrap_or_else(|| "会话".to_string())
+    project_id
+        .and_then(|pid| {
+            crate::storage::load_projects()
+                .ok()?
+                .into_iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.name)
+        })
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "新会话".to_string())
 }
 
 /// 纯函数：应用前端派发活动（queued / delivered / waiting_reply / auto_collab），返回是否有记录变更。
 pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &UnifiedActivityInput, now: i64) -> bool {
     let req_id = a.request_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let user_text = clean_user_text(&a.prompt);
-    let title = a
-        .task_label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let label_opt = a.task_label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let title = label_opt
         .map(|s| truncate_chars(s, 40).0)
-        .unwrap_or_else(|| fallback_title(a.project_id.as_deref()));
+        .unwrap_or_else(|| {
+            if !user_text.is_empty() {
+                truncate_chars(&user_text, 24).0
+            } else {
+                fallback_title(a.project_id.as_deref())
+            }
+        });
 
     match a.kind.as_str() {
         "queued" => {
@@ -203,6 +215,12 @@ pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &Unifie
                 }
                 if !user_text.is_empty() {
                     r.user_text = user_text;
+                }
+                // 早期无 taskName 时落的占位标题（如旧版「会话 179066...」或「新会话」）在拿到真实标签后回填
+                if let Some(lbl) = label_opt {
+                    if r.task_title == "新会话" || r.task_title.starts_with("会话 ") {
+                        r.task_title = truncate_chars(lbl, 40).0;
+                    }
                 }
                 return true;
             }
@@ -473,6 +491,20 @@ mod tests {
 
     fn by_rid<'a>(list: &'a [UnifiedSessionRecord], rid: &str) -> &'a UnifiedSessionRecord {
         list.iter().find(|r| r.request_id.as_deref() == Some(rid)).unwrap()
+    }
+
+    #[test]
+    fn task_title_never_falls_back_to_raw_project_id_and_backfills_label() {
+        let mut list: Vec<UnifiedSessionRecord> = Vec::new();
+        let mut a = act("waiting_reply", "r-title-1", "t-title-1", "看一下期权辅助面板通知");
+        a.task_label = None;
+        assert!(apply_activity_in(&mut list, &a, 100));
+        assert_eq!(list[0].task_title, "看一下期权辅助面板通知", "无标签时回落需求摘要，绝不拼 projectId");
+        // 旧版遗留的数字占位标题在有真实标签后回填
+        list[0].task_title = "会话 1790662975367".into();
+        a.task_label = Some("JQuanStrategy · 期权辅助面板".into());
+        assert!(apply_activity_in(&mut list, &a, 200));
+        assert_eq!(list[0].task_title, "JQuanStrategy · 期权辅助面板");
     }
 
     #[test]

@@ -293,8 +293,7 @@ pub(crate) fn decide_clarify_manual(
 }
 
 /// 默认新建策略收口（纯函数，用户 2026-12-25 拍板「路由不到合适会话就默认新建」）：
-/// 把路由不确定类（低置信 `low_confidence`、路由模型异常/超时 `router_error`、目标不存在 `target_missing`）
-/// 统一转为 `create_new` 直接执行。新建落点只优先采信 LLM 明确给出且已信任的项目，
+/// 无明确目标的低置信 / 路由异常超时 / 目标不存在才转 `create_new` 直接执行；LLM 已选中具体会话仅低置信时降置信续用该会话。新建落点只优先采信 LLM 明确给出且已信任的项目，
 /// 不盲信低置信候选会话所属项目，避免「发 logo」类需求被塞到模糊命中的无关项目。
 /// 保留 `input_required` / `process_alive` / `fork_confirm` / `untrusted_dir` / `project_unresolved` 等硬门不动。
 pub(crate) fn apply_default_new_fallback(
@@ -305,6 +304,16 @@ pub(crate) fn apply_default_new_fallback(
 ) -> RouteDecision {
     if d.auto_execute {
         return d;
+    }
+    // 用户本意「没找到合适会话才新建」（2026-12-25 二次拍板修正）：
+    // 若 LLM 已经选中了一个具体现有会话（task_id 存在），只因自评置信 < 0.85 被拦，
+    // 说明有明确候选上下文，绝不强转新建丢掉上下文——直接降置信交由该选中会话执行。
+    // 能走到 low_confidence 分支说明 gate_target 已排除 input_required / untrusted_dir / process_alive 硬门。
+    if d.block_reason.as_deref() == Some("low_confidence") && d.task_id.is_some() {
+        let mut reuse = d;
+        reuse.auto_execute = true;
+        reuse.block_reason = None;
+        return reuse;
     }
     let should_default_new = matches!(
         d.block_reason.as_deref(),
@@ -346,7 +355,10 @@ pub(crate) fn gate_llm(
         let d = decide_clarify_manual(request_id, "路由模型暂时不可用或超时", "router_error", p);
         return apply_default_new_fallback(request_id, d, None, p);
     };
-    let d = match out.action.as_str() {
+    let llm_task_name = out.task_name.clone();
+    let llm_difficulty = out.difficulty;
+    let llm_risk = out.risk.clone();
+    let mut d = match out.action.as_str() {
         ACT_CLARIFY => {
             let mut d = base_decision(
                 request_id,
@@ -396,7 +408,31 @@ pub(crate) fn gate_llm(
         ),
         _ => decide_clarify_manual(request_id, &out.reason, "low_confidence", p),
     };
+    // 透传 LLM 给出的任务名/难度/风险（gate_target 只给 base_decision 未填这些字段），
+    // 供默认新建兜底、卡片标题与两档模型难度选档使用，避免兜底新建全部丢 difficulty 落 standard。
+    if d.task_name.is_none() {
+        d.task_name = llm_task_name;
+    }
+    if d.difficulty.is_none() {
+        d.difficulty = llm_difficulty;
+    }
+    if d.risk.is_none() {
+        d.risk = llm_risk;
+    }
     apply_default_new_fallback(request_id, d, out.project_id.as_deref(), p)
+}
+
+/// 纯函数：纯寒暄/打招呼短句（你好、在吗、hi 等），不应触发「0 候选直接新建编程会话」快路径。
+pub(crate) fn is_casual_greeting(prompt: &str) -> bool {
+    let s = prompt.trim().to_lowercase();
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '。' | '.' | '!' | '！' | '?' | '？' | ',' | '，' | '~' | '～'))
+        .collect();
+    matches!(
+        cleaned.as_str(),
+        "你好" | "您好" | "你好呀" | "在吗" | "在不在" | "在么" | "hi" | "hello" | "hey" | "嗨" | "哈喽" | "早上好" | "早安" | "中午好" | "晚上好" | "晚安"
+    )
 }
 
 #[cfg(test)]
@@ -492,14 +528,14 @@ mod tests {
     }
 
     #[test]
-    fn medium_confidence_target_defaults_to_new_session_autoxecute() {
+    fn medium_confidence_selected_target_reuses_session_instead_of_creating_new() {
         let f = fixture("idle", true);
         let d = gate_llm("r", llm(ACT_CONTINUE, Some("t1"), None, 0.72), &f.params());
-        assert_eq!(d.action, ACT_NEW, "低置信未找到合适会话应默认新建");
-        assert!(d.auto_execute, "默认新建直接执行，不再卡低置信确认");
-        assert!(d.task_id.is_none(), "新建不带旧会话 task_id");
+        assert_eq!(d.action, ACT_CONTINUE, "LLM 已选中具体会话仅低置信时续用该会话，不强转新建");
+        assert!(d.auto_execute, "低置信选中会话直接自动执行，不卡确认");
+        assert_eq!(d.task_id.as_deref(), Some("t1"));
         assert_eq!(d.block_reason, None);
-        assert!(d.reason.contains("默认新建"));
+        assert!(!d.reason.contains("默认新建"));
     }
 
     #[test]
@@ -597,39 +633,50 @@ mod tests {
     }
 
     #[test]
-    fn default_new_does_not_blindly_trust_low_confidence_candidate_project() {
+    fn default_new_only_creates_when_no_target_and_never_blindly_trusts_candidate_project() {
         let mut f = fixture("idle", true);
-        f.candidates[0].card.project_id = "p1".into(); // 候选会话在 p1（72% 低置信），default_project_id 是 p2
+        f.candidates[0].card.project_id = "p1".into(); // 候选会话在 p1，default_project_id 是 p2
         let mut p = f.params();
-        p.context_project_id = None; // 让 context 不参与，验证不盲信 p1 而落 p2
-        // LLM 返回 continue 置信 0.72（低置信目标属于 p1，LLM 未给明确 project_id）
-        let d = gate_llm("r", llm(ACT_CONTINUE, Some("t1"), None, 0.72), &p);
-        assert_eq!(d.action, ACT_NEW);
-        assert_eq!(d.project_id.as_deref(), Some("p2"), "低置信会话所属项目 p1 不应被盲信，应落默认项目 p2");
+        p.context_project_id = None;
 
-        // LLM 明确给出了已信任项目 project_id=p1（非候选目标项目推断）时优先采纳
+        // 1) LLM 明确选了 t1 会话（在 p1），置信 0.72 → 续用 t1（保持上下文），不新建
+        let d = gate_llm("r", llm(ACT_CONTINUE, Some("t1"), None, 0.72), &p);
+        assert_eq!(d.action, ACT_CONTINUE);
+        assert_eq!(d.task_id.as_deref(), Some("t1"));
+        assert!(d.auto_execute);
+
+        // 2) LLM 返回 clarify（没有目标 task_id）但给了已信任项目 p1 → 新建落 p1
         let d2 = gate_llm("r2", llm(ACT_CLARIFY, None, Some("p1"), 0.5), &p);
         assert_eq!(d2.action, ACT_NEW);
         assert_eq!(d2.project_id.as_deref(), Some("p1"));
 
-        // 显式 @项目 永远第一优先（显式给 p1 时盖过默认）
-        let mut explicit = f.explicit.clone();
-        explicit.project_name = Some("项目一".to_string());
-        let p_explicit = GateParams {
-            explicit: &explicit,
-            explicit_project_id: Some("p1".to_string()),
-            context_project_id: None,
-            model_tier: None,
-            model_id: None,
-            candidates: &f.candidates,
-            all_cards: &f.all_cards,
-            known_project_ids: &f.known,
-            trusted_project_ids: &f.trusted,
-            default_project_id: Some("p2".to_string()),
-        };
-        let d3 = gate_llm("r3", llm(ACT_CONTINUE, Some("t1"), None, 0.5), &p_explicit);
-        assert_eq!(d3.action, ACT_NEW);
-        assert_eq!(d3.project_id.as_deref(), Some("p1"));
+        // 3) 无目标且未给项目 → 新建落 default_project_id p2，不盲信候选所属 p1
+        let d_no_proj = gate_llm("r-np", llm(ACT_CLARIFY, None, None, 0.4), &p);
+        assert_eq!(d_no_proj.action, ACT_NEW);
+        assert_eq!(d_no_proj.project_id.as_deref(), Some("p2"), "无目标新建落默认项目而不盲信候选项目");
+
+        // 4) 透传 difficulty / task_name：无目标新建不丢 LLM 的难度评估
+        let mut out_with_diff = llm(ACT_CLARIFY, None, None, 0.4);
+        if let Ok(ref mut o) = out_with_diff {
+            o.task_name = Some("超跌飞书通知".to_string());
+            o.difficulty = Some(4);
+            o.risk = Some("medium".to_string());
+        }
+        let d_meta = gate_llm("r-meta", out_with_diff, &p);
+        assert_eq!(d_meta.action, ACT_NEW);
+        assert_eq!(d_meta.task_name.as_deref(), Some("超跌飞书通知"));
+        assert_eq!(d_meta.difficulty, Some(4), "默认新建透传 LLM difficulty");
+        assert_eq!(d_meta.risk.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn casual_greeting_detector_matches_only_pure_greetings() {
+        for g in ["你好", "你好！", "在吗？", "Hi", "hello", " 早上好～ "] {
+            assert!(is_casual_greeting(g), "应识别为寒暄：{g}");
+        }
+        for non in ["你好，帮我改下脚本", "查一下期权面板", "加一个二级超跌", ""] {
+            assert!(!is_casual_greeting(non), "真实需求不误判寒暄：{non}");
+        }
     }
 
     #[test]

@@ -129,4 +129,30 @@ describe("远程入口面板（微信+飞书都直连统一入口，无开关无
     });
     expect(screen.getByText(/已锁定 1 个用户/)).toBeTruthy();
   });
+
+  test("默认新建落点项目下拉框展示项目列表，切换时调用设置命令且不产生 input 输入框", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "remote_hub_get_status") {
+        return { ...makeStatus(), setup: { defaultProjectId: "p-jquan", wechatAllowedUsersCount: 1 } };
+      }
+      if (cmd === "load_projects") {
+        return [
+          { id: "p-jquan", name: "JQuanStrategy", path: "/Users/me/JQuanStrategy" },
+          { id: "p-work", name: "工作", path: "/Users/me/Desktop/工作" },
+        ];
+      }
+      return null;
+    });
+    const { container } = render(<RemoteBridgePanel />);
+    const sel = (await screen.findByTestId("rb-default-project-select")) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(sel.value).toBe("p-jquan");
+      expect(screen.getByText(/工作（/)).toBeTruthy();
+    });
+    fireEvent.change(sel, { target: { value: "p-work" } });
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.some(([c, a]) => c === "remote_hub_set_default_project" && (a as { projectId?: string })?.projectId === "p-work")).toBe(true);
+    });
+    expect(container.querySelectorAll("input").length).toBe(0);
+  });
 });
