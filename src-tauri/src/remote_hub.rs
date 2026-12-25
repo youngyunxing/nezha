@@ -84,9 +84,6 @@ pub struct RemoteHubState {
     /// 给具体 (channel, chatKey) 推送过的权限审批记录：远程「允许/拒绝」只允许操作绑定的任务，绝不跨聊天/跨会话乱写
     #[serde(default)]
     pub perm_pushes: Vec<PermPushEntry>,
-    /// 用户指定的远程默认新建落点项目 ID（优先于 lastOpenedAt 自动猜测；None 表示自动）
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_project_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -757,7 +754,7 @@ pub(crate) async fn handle_incoming(
     // 2) 基础帮助与状态指令（纯文本，不用卡片按钮）
     if image_paths.is_empty() {
         if text_trim == "/help" || text_trim == "帮助" {
-            let help = "你好！我是飞流统一入口远程助手（微信和飞书共用同一个统一入口）。\n\n直接说需求即可，我会自动转给对应会话、唤醒旧会话或新建会话，回复好了自动发回这里。\n小技巧：\n• 权限规则：智能放权下所有操作自动执行不弹窗，删文件（rm）自动移入废纸篓（可从废纸篓找回），不再找你批权限\n• 指定模型：直接说「用 Kimi」「用 DeepSeek」\n• 不用协同/协同：说「直接改」或「找人审查」\n• 自动提交代码：单独发「提交」\n• 查状态：发「状态」或 /status";
+            let help = "你好！我是飞流统一入口远程助手（微信和飞书共用同一个统一入口）。\n\n直接说需求即可，我会自动转给对应会话、唤醒旧会话或新建会话，回复好了自动发回这里。\n小技巧：\n• 权限规则：默认完全授权模式所有操作无需确认直接执行，删文件（rm）自动移入废纸篓（可从废纸篓找回），不弹窗不打扰\n• 指定模型：直接说「用 Kimi」「用 DeepSeek」\n• 不用协同/协同：说「直接改」或「找人审查」\n• 自动提交代码：单独发「提交」\n• 查状态：发「状态」或 /status";
             let _ = send_remote_text(channel, chat_key, help).await;
             return;
         }
@@ -1321,7 +1318,7 @@ pub async fn remote_hub_get_status() -> Result<Value, String> {
             "wechatAllowedUsersCount": crate::wechat::allowed_users_count(),
             "feishuHasAppId": feishu_has_app_id,
             "feishuAllowedUsersCount": feishu_allowed_count,
-            "defaultProjectId": st.default_project_id.clone(),
+            "defaultProjectId": configured_default_project_id(),
             "wechatBindExpiresAt": st.owner_bind_windows.get("wechat").copied().filter(|exp| *exp > now),
             "feishuBindExpiresAt": st.owner_bind_windows.get("feishu").copied().filter(|exp| *exp > now),
         },
@@ -1331,8 +1328,39 @@ pub async fn remote_hub_get_status() -> Result<Value, String> {
     }))
 }
 
+/// 远程默认新建落点设置存独立文件 `~/.nezha/remote-hub/hub-settings.json`（0600）：
+/// 与频繁变更的 state.json 解耦，升级期旧进程写 state.json 也不会把它冲掉。
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HubSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_project_id: Option<String>,
+}
+
+fn hub_settings_path() -> Result<PathBuf, String> {
+    Ok(hub_dir()?.join("hub-settings.json"))
+}
+
+fn read_hub_settings() -> HubSettings {
+    hub_settings_path()
+        .map(|p| read_json_from(&p, HubSettings::default()))
+        .unwrap_or_default()
+}
+
+fn set_configured_default_project_id(pid: Option<String>) {
+    let clean = pid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let _ = (|| -> Result<(), String> {
+        let _guard = state_lock().lock();
+        let path = hub_settings_path()?;
+        let st = HubSettings { default_project_id: clean };
+        write_json_atomic(&path, &st)?;
+        ensure_private_file(&path)?;
+        Ok(())
+    })();
+}
+
 pub(crate) fn configured_default_project_id() -> Option<String> {
-    read_state().default_project_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    read_hub_settings().default_project_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 fn default_project_command_reply(text: &str) -> String {
@@ -1354,19 +1382,19 @@ fn default_project_command_reply(text: &str) -> String {
     if arg.is_empty() {
         let cur = match configured_default_project_id() {
             Some(pid) => projects.iter().find(|p| p.id == pid).map(|p| format!("{}（{}）", p.name, p.path)).unwrap_or_else(|| pid),
-            None => "未固定（新建时优先按会话上下文推断，无上下文则落最近活跃项目）".to_string(),
+            None => "自动推断（未固定时按需求上下文推断，无上下文才落最近活跃项目）".to_string(),
         };
         return format!("当前远程默认新建落点：{cur}\n可选项目：\n{}\n\n发送「默认项目 项目名」固定落点，或发「默认项目 清除」恢复自动。", list_text());
     }
     if matches!(arg, "清除" | "自动" | "恢复自动" | "none" | "auto") {
-        let _ = mutate_state(|st| st.default_project_id = None);
+        set_configured_default_project_id(None);
         return "✅ 已恢复自动选择默认落点项目。".to_string();
     }
     if let Some(p) = projects.iter().find(|p| p.id == arg || p.name == arg || p.name.eq_ignore_ascii_case(arg)) {
         let id = p.id.clone();
         let name = p.name.clone();
         let path = p.path.clone();
-        let _ = mutate_state(|st| st.default_project_id = Some(id));
+        set_configured_default_project_id(Some(id));
         return format!("✅ 远程默认新建落点已固定为「{name}」（{path}）。以后新建默认落在这里，句子里用 @项目名 仍可临时指定别的项目。");
     }
     format!("没找到叫「{arg}」的项目，未修改设置。可选项目：\n{}", list_text())
@@ -1381,10 +1409,9 @@ pub async fn remote_hub_set_default_project(project_id: Option<String>) -> Resul
             return Err(format!("项目 {pid} 不存在"));
         }
     }
-    let saved = clean.clone();
-    tokio::task::spawn_blocking(move || mutate_state(move |st| st.default_project_id = saved))
+    let _ = tokio::task::spawn_blocking(move || set_configured_default_project_id(clean))
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| e.to_string())?;
     remote_hub_get_status().await
 }
 
@@ -1565,11 +1592,13 @@ mod tests {
         assert!(raw.contains("\"ownerBindWindows\""));
         let back: RemoteHubState = serde_json::from_str(&raw).unwrap();
         assert_eq!(back.owner_bind_windows.get("wechat"), Some(&(5000 + OWNER_BIND_TTL_MS)));
-        st.default_project_id = Some("p-remote-default".to_string());
-        let raw2 = serde_json::to_string(&st).unwrap();
-        assert!(raw2.contains("\"defaultProjectId\":\"p-remote-default\""));
-        let back2: RemoteHubState = serde_json::from_str(&raw2).unwrap();
+        let hs = HubSettings { default_project_id: Some("p-remote-default".to_string()) };
+        let raw2 = serde_json::to_string(&hs).unwrap();
+        assert_eq!(raw2, "{\"defaultProjectId\":\"p-remote-default\"}");
+        let back2: HubSettings = serde_json::from_str(&raw2).unwrap();
         assert_eq!(back2.default_project_id.as_deref(), Some("p-remote-default"));
+        let back_empty: HubSettings = serde_json::from_str("{}").unwrap();
+        assert!(back_empty.default_project_id.is_none());
         clear_bind_window_in(&mut st, "wechat");
         assert!(st.owner_bind_windows.is_empty());
     }

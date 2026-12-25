@@ -845,11 +845,11 @@ fn build_claude_cmd(
             c.env("NEZHA_SMART_PERM", "0");
         }
         "full_access" => {
-            // 智能放权（统一入口/微信/飞书/协同默认）：普通权限由 PreToolUse Hook 自动 allow 不弹窗，
-            // 只有删文件等敏感权限由 Hook 返回 ask 触发系统确认（input_required）供本人远程/桌面审批。
-            // 不再用 --dangerously-skip-permissions（那会连删文件都静默执行）。
+            // 完全授权（无需确认）模式（2026-12-25 用户拍板：Claude Code 启动用完全授权无需确认模式）：
+            // 原生 --permission-mode bypassPermissions 跳过一切原生权限确认弹窗；同时保留 NEZHA_SMART_PERM=1，
+            // PreToolUse Hook 在 bypassPermissions 下仍照常触发并把 rm 自动改写为移入废纸篓（已实测验证）。
             c.arg("--permission-mode");
-            c.arg("default");
+            c.arg("bypassPermissions");
             c.env("NEZHA_SMART_PERM", "1");
         }
         _ => {
@@ -1004,13 +1004,12 @@ mod fork_command_tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn full_access_uses_smart_permission_gate_instead_of_skip_all() {
+    fn full_access_uses_bypass_permissions_and_keeps_trash_hook_env() {
         let full = build_claude_cmd("claude", "full_access", None, None);
         let argv: Vec<String> = full.get_argv().iter().map(|s| s.to_string_lossy().into_owned()).collect();
-        assert!(!argv.iter().any(|a| a == "--dangerously-skip-permissions"), "智能放权绝不跳过一切权限: {argv:?}");
-        let pos = argv.iter().position(|a| a == "--permission-mode").expect("has --permission-mode");
-        assert_eq!(argv.get(pos + 1).map(String::as_str), Some("default"));
-        assert_eq!(full.get_env("NEZHA_SMART_PERM"), Some(std::ffi::OsStr::new("1")));
+        assert!(!argv.iter().any(|a| a == "--dangerously-skip-permissions"), "使用标准 --permission-mode bypassPermissions: {argv:?}");
+        assert!(argv.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == "bypassPermissions"), "完全授权模式必须传 bypassPermissions: {argv:?}");
+        assert_eq!(full.get_env("NEZHA_SMART_PERM"), Some(std::ffi::OsStr::new("1")), "仍需 Hook 生效把 rm 改去废纸篓");
 
         for (mode, expected_flag, smart) in [("ask", "default", "0"), ("auto_edit", "acceptEdits", "0")] {
             let c = build_claude_cmd("claude", mode, None, None);

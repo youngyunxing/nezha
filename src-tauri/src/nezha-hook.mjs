@@ -635,7 +635,7 @@ export function decidePreToolPermission(toolName, toolInput) {
       }
     }
   }
-  return { decision: "allow", reason: "飞流智能放权：操作直接执行，不弹权限审批", updatedInput: null };
+  return { decision: "allow", reason: "飞流完全授权：操作直接执行，不弹权限审批", updatedInput: null };
 }
 
 const agentFromPayload = (payload) => {

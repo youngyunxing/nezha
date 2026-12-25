@@ -195,7 +195,7 @@ export function RemoteBridgePanel() {
             <ul>
               <li>在飞书给你的机器人发消息、或在微信给机器人发消息（文字、图片、图文都行），都会进入<strong>同一个统一入口</strong>路由分流。</li>
               <li>会先收到一条简洁的「已转给哪个会话」受理回执；该会话回复结束后，答案自动发回原聊天（没有模型 token 尾注）。</li>
-              <li><strong>权限零打扰自动放权</strong>：日常操作直接执行不弹窗；删文件（<code>rm</code>）由 Hook 自动改为<strong>移入废纸篓</strong>（可从废纸篓找回），不再找你批权限。</li>
+              <li><strong>完全授权模式（无需确认）</strong>：Claude 启动即完全授权、所有操作零弹窗直接执行；删文件（<code>rm</code>）由 Hook 自动改为<strong>移入废纸篓</strong>（可从废纸篓找回）。</li>
               <li>说「用 Kimi / 用 DeepSeek」指定模型、「提交」自动提交代码，规则和统一入口桌面输入框完全一致。</li>
               <li>原生微信/飞书连接随本 App 运行：关窗最小化持续在线，`⌘Q` 完全退出期间暂停、重开自动恢复；不要与 cc-connect 用同一 token / 同一飞书应用同时收消息。</li>
             </ul>

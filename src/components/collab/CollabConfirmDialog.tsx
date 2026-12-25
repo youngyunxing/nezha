@@ -267,7 +267,7 @@ export function CollabConfirmDialog({
             <div className="au-card-title">权限与执行选项</div>
             <div className="au-chips">
               {[
-                ["full_access", "智能放权（自动执行不弹窗、删文件入废纸篓）"],
+                ["full_access", "完全授权（无需确认、删文件入废纸篓）"],
                 ["auto_edit", "自动编辑（命令需审批）"],
               ].map(([val, label]) => (
                 <button key={val} type="button" className="au-chip" aria-pressed={permissionMode === val} onClick={() => setPermissionMode(val)}>
