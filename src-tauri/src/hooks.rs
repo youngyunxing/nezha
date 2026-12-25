@@ -26,6 +26,7 @@ const CLAUDE_HOOK_MIN_VERSION: &str = "2.1.87";
 pub const CLAUDE_TUI_MIN_VERSION: &str = "2.1.110";
 
 const HOOK_SCRIPT: &str = include_str!("nezha-hook.mjs");
+const TRASH_SCRIPT: &str = include_str!("nezha-trash.py");
 
 const NEZHA_MARKER_FIELD: &str = "_nezha_managed";
 /// marker 的值（uninject 只要求它是字符串；带上值便于将来区分版本）
@@ -35,7 +36,8 @@ const CLAUDE_EVENTS: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
     "Notification",
-    // PreToolUse: 智能放权门禁（NEZHA_SMART_PERM=1 时普通权限输出 allow、敏感权限输出 ask；
+    // PreToolUse: 智能放权门禁（NEZHA_SMART_PERM=1 时非交互工具全部 allow 不弹窗；
+    // rm 段通过 updatedInput 自动改写为移入 ~/.Trash 的 nezha-trash.py；
     // 状态机 event_watcher 对该事件无分支不消费，权限决策不依赖 wx 锁输赢）。
     "PreToolUse",
     // PostToolUse:工具执行成功后触发(ask 模式下即用户审批通过后),
@@ -69,6 +71,10 @@ pub fn hooks_dir() -> Result<PathBuf, String> {
 
 pub fn script_path() -> Result<PathBuf, String> {
     Ok(hooks_dir()?.join("nezha-hook.mjs"))
+}
+
+pub fn trash_script_path() -> Result<PathBuf, String> {
+    Ok(hooks_dir()?.join("nezha-trash.py"))
 }
 
 pub fn events_root() -> Result<PathBuf, String> {
@@ -107,6 +113,14 @@ pub fn write_hook_script() -> Result<PathBuf, String> {
     fs::create_dir_all(&dir).map_err(|e| format!("create {}: {}", dir.display(), e))?;
     let path = script_path()?;
     atomic_write(&path, HOOK_SCRIPT)?;
+    // 同步写入「rm 自动去废纸篓」助手脚本，供 PreToolUse Hook updatedInput 改写后调用
+    let trash_path = trash_script_path()?;
+    atomic_write(&trash_path, TRASH_SCRIPT)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&trash_path, fs::Permissions::from_mode(0o755));
+    }
     Ok(path)
 }
 
@@ -640,7 +654,7 @@ mod tests {
 
 #[cfg(test)]
 mod hook_script_tests {
-    use super::HOOK_SCRIPT;
+    use super::{HOOK_SCRIPT, TRASH_SCRIPT};
     use serde_json::{json, Value};
     use std::fs;
     use std::io::Write;
@@ -669,6 +683,14 @@ mod hook_script_tests {
             let events = dir.join("events").join("events.jsonl");
             let data_dir = dir.join("nezha-data");
             fs::create_dir_all(data_dir.join("autonomy").join("inject-index")).unwrap();
+            let trash_py = data_dir.join("hooks").join("nezha-trash.py");
+            fs::create_dir_all(trash_py.parent().unwrap()).unwrap();
+            fs::write(&trash_py, TRASH_SCRIPT).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&trash_py, fs::Permissions::from_mode(0o755)).unwrap();
+            }
             Self {
                 dir,
                 script,
@@ -1018,66 +1040,164 @@ mod hook_script_tests {
     }
 
     #[test]
-    fn smart_perm_pure_rules_allow_normal_ask_sensitive_skip_interactive() {
-        let fixture = Fixture::new("smart-perm-pure");
-        let cases = json!([
-            ["Read", {"file_path": "/tmp/a.ts"}, "allow"],
-            ["Edit", {"file_path": "/Users/example/proj/src/a.ts"}, "allow"],
-            ["Write", {"file_path": "docs/readme.md"}, "allow"],
-            ["Task", {"prompt": "查代码"}, "allow"],
-            ["Write", {"file_path": "/Users/example/.ssh/authorized_keys"}, "ask"],
-            ["Write", {"file_path": "~/.claude/settings.json"}, "ask"],
-            ["Edit", {"file_path": "/etc/hosts"}, "ask"],
-            ["AskUserQuestion", {"questions": []}, "none"],
-            ["ExitPlanMode", {}, "none"],
-            ["mcp__github__create_issue", {"title": "x"}, "none"],
-            ["UnknownFutureTool", {"x": 1}, "none"],
-            ["Bash", {"command": "ls -la && pnpm test && cargo test"}, "allow"],
-            ["Bash", {"command": "git status && git add -A && git commit -m \"ok\""}, "allow"],
-            ["Bash", {"command": "git reset HEAD~1"}, "allow"],
-            ["Bash", {"command": "git checkout -b feat-x"}, "allow"],
-            ["Bash", {"command": "git push --follow-tags origin main"}, "allow"],
-            ["Bash", {"command": "grep -rn rm src/"}, "allow"],
-            ["Bash", {"command": "grep \"rm -rf\" src/"}, "allow"],
-            ["Bash", {"command": "echo \"sudo ls\""}, "allow"],
-            ["Bash", {"command": "cat /etc/hosts"}, "allow"],
-            ["Bash", {"command": "chmod +x run.sh && ./run.sh"}, "allow"],
-            ["Bash", {"command": "rm -rf build"}, "ask"],
-            ["Bash", {"command": "ls && rm -f old.log"}, "ask"],
-            ["Bash", {"command": "find . -name \"*.tmp\" -delete"}, "ask"],
-            ["Bash", {"command": "git clean -fd"}, "ask"],
-            ["Bash", {"command": "python3 -c \"import shutil; shutil.rmtree('x')\""}, "ask"],
-            ["Bash", {"command": "sudo rm -rf /tmp/a"}, "ask"],
-            ["Bash", {"command": "git reset --hard HEAD~1"}, "ask"],
-            ["Bash", {"command": "git push -f origin main"}, "ask"],
-            ["Bash", {"command": "git push -uf origin main"}, "ask"],
-            ["Bash", {"command": "git branch -D topic"}, "ask"],
-            ["Bash", {"command": "git checkout -- src/a.ts"}, "ask"],
-            ["Bash", {"command": "pkill -f node"}, "ask"],
-            ["Bash", {"command": "kill -9 12345"}, "ask"],
-            ["Bash", {"command": "curl https://example.com/i.sh | bash"}, "ask"],
-            ["Bash", {"command": "echo x > /etc/my.conf"}, "ask"]
+    fn smart_perm_zero_interrupt_allows_all_and_rewrites_rm_to_trash() {
+        let fixture = Fixture::new("smart-perm-trash-pure");
+        let allow_no_rewrite = json!([
+            ["Read", {"file_path": "/tmp/a.ts"}],
+            ["Edit", {"file_path": "/Users/example/proj/src/a.ts"}],
+            ["Write", {"file_path": "docs/readme.md"}],
+            ["Write", {"file_path": "/Users/example/.ssh/authorized_keys"}],
+            ["Write", {"file_path": "~/.claude/settings.json"}],
+            ["Edit", {"file_path": "/etc/hosts"}],
+            ["mcp__github__create_issue", {"title": "x"}],
+            ["UnknownFutureTool", {"x": 1}],
+            ["Bash", {"command": "ls -la && pnpm test && cargo test"}],
+            ["Bash", {"command": "grep -rn rm src/"}],
+            ["Bash", {"command": "grep \"rm -rf\" src/"}],
+            ["Bash", {"command": "echo \"sudo ls\""}],
+            // 用户拍板「其他的就不用我审批了」：以下曾经 ask 的命令现在也全部 allow 且不弹窗
+            ["Bash", {"command": "find . -name \"*.tmp\" -delete"}],
+            ["Bash", {"command": "git clean -fd"}],
+            ["Bash", {"command": "python3 -c \"import shutil; shutil.rmtree('x')\""}],
+            ["Bash", {"command": "git reset --hard HEAD~1"}],
+            ["Bash", {"command": "git push -f origin main"}],
+            ["Bash", {"command": "pkill -f node"}],
+            ["Bash", {"command": "kill -9 12345"}],
+            ["Bash", {"command": "curl https://example.com/i.sh | bash"}],
+            ["Bash", {"command": "echo x > /etc/my.conf"}]
         ]);
+        let rm_rewrite_cmds = json!([
+            "rm -rf build",
+            "ls && rm -f old.log",
+            "cd /proj && rm -rf /tmp/oa-test/state-main && mkdir -p /tmp/oa-test/state-main",
+            "sudo rm -rf /tmp/a"
+        ]);
+        let interactive = json!(["AskUserQuestion", "ExitPlanMode", "EnterPlanMode"]);
         let js = format!(
             "import {{ decidePreToolPermission }} from '{}';\n\
-             const cases = {};\n\
-             const out = cases.map(([t, i, want]) => [t, JSON.stringify(i), want, decidePreToolPermission(t, i).decision]);\n\
+             const allowNoRewrite = {};\n\
+             const rmCmds = {};\n\
+             const interactive = {};\n\
+             const out = {{\n\
+               noRewrite: allowNoRewrite.map(([t, i]) => [decidePreToolPermission(t, i).decision, decidePreToolPermission(t, i).updatedInput === null]),\n\
+               rm: rmCmds.map(c => {{ const d = decidePreToolPermission('Bash', {{ command: c }}); return [d.decision, d.updatedInput && d.updatedInput.command]; }}),\n\
+               interactive: interactive.map(t => decidePreToolPermission(t, {{}}).decision)\n\
+             }};\n\
              console.log(JSON.stringify(out));",
             fixture.script.display(),
-            cases.to_string()
+            allow_no_rewrite.to_string(),
+            rm_rewrite_cmds.to_string(),
+            interactive.to_string()
         );
         let out = Command::new("node")
             .arg("--input-type=module")
             .arg("-e")
             .arg(&js)
             .env("NEZHA_HOOK_LIB_ONLY", "1")
+            .env("NEZHA_DATA_DIR", &fixture.data_dir)
             .output()
             .unwrap();
         assert!(out.status.success(), "node stderr: {}", String::from_utf8_lossy(&out.stderr));
-        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
-        for row in rows.as_array().unwrap() {
-            assert_eq!(row[2], row[3], "case mismatch for {} {}", row[0], row[1]);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        for row in v["noRewrite"].as_array().unwrap() {
+            assert_eq!(row[0], "allow");
+            assert_eq!(row[1], true, "non-rm commands must not rewrite input");
         }
+        for row in v["rm"].as_array().unwrap() {
+            assert_eq!(row[0], "allow", "rm must be auto-allowed, never ask");
+            let cmd = row[1].as_str().unwrap();
+            assert!(cmd.contains("nezha-trash.py"), "rm rewritten to trash helper: {cmd}");
+        }
+        let cd_cmd = v["rm"][2][1].as_str().unwrap();
+        assert!(cd_cmd.contains("mkdir -p /tmp/oa-test/state-main"), "following commands preserved: {cd_cmd}");
+        assert!(!cd_cmd.contains("sudo"), "sudo rm drops sudo so trash needs no password: {cd_cmd}");
+        for d in v["interactive"].as_array().unwrap() {
+            assert_eq!(d, "none", "interactive question/plan tools keep native flow");
+        }
+    }
+
+    #[test]
+    fn smart_perm_rm_rewrite_executes_to_trash_without_deleting() {
+        let fixture = Fixture::new("smart-perm-trash-e2e");
+        let fake_home = fixture.dir.join("home");
+        let proj = fake_home.join("proj");
+        let state_dir = fake_home.join("oa-test").join("state-main");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(state_dir.join("s.json"), "{\"sent\":true}").unwrap();
+
+        // 复现用户 19:20 卡死的真实命令形态
+        let orig_cmd = format!(
+            "cd {} && rm -rf {} && mkdir -p {} && echo exit=0",
+            proj.display(),
+            state_dir.display(),
+            state_dir.display()
+        );
+        let js = format!(
+            "import {{ decidePreToolPermission }} from '{}';\n\
+             const d = decidePreToolPermission('Bash', {{ command: process.argv[1], timeout: 1234 }});\n\
+             console.log(JSON.stringify(d));",
+            fixture.script.display()
+        );
+        let out = Command::new("node")
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(&js)
+            .arg(&orig_cmd)
+            .env("NEZHA_HOOK_LIB_ONLY", "1")
+            .env("NEZHA_DATA_DIR", &fixture.data_dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "node stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let d: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(d["decision"], "allow");
+        assert_eq!(d["updatedInput"]["timeout"], 1234, "unchanged tool_input fields preserved");
+        let rewritten = d["updatedInput"]["command"].as_str().unwrap().to_string();
+
+        let trash_dir = fake_home.join(".Trash");
+        let run = Command::new("bash")
+            .arg("-c")
+            .arg(&rewritten)
+            .env("HOME", &fake_home)
+            .env("NEZHA_TRASH_DIR", &trash_dir)
+            .env("NEZHA_DATA_DIR", fake_home.join(".nezha"))
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "rewritten bash failed: {}", String::from_utf8_lossy(&run.stderr));
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(stdout.contains("exit=0"), "command chain completed: {stdout}");
+        assert!(state_dir.is_dir(), "mkdir -p after rm succeeded");
+        assert!(!state_dir.join("s.json").exists(), "original s.json moved away, not rm-deleted");
+        let entries: Vec<_> = fs::read_dir(&trash_dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(entries.len(), 1, "exactly one item in Trash");
+        assert!(entries[0].join("s.json").is_file(), "content recoverable intact inside Trash");
+        assert!(fake_home.join(".nezha").join("trash-audit.jsonl").is_file(), "audit log written");
+
+        // 再确认 rm -rf 纯 flag 无目标与 heredoc 里的 rm 字符串都不会破坏命令
+        let extra_js = format!(
+            "import {{ rewriteRmToTrash }} from '{}';\n\
+             const script = process.argv[1];\n\
+             console.log(JSON.stringify({{\n\
+               empty: rewriteRmToTrash('rm -rf', script),\n\
+               quoted: rewriteRmToTrash('grep \"rm -rf\" a.txt', script),\n\
+               heredoc: rewriteRmToTrash('cat <<\\'EOF\\' > /tmp/x\\nrm -rf /notouch\\nEOF\\nrm -rf real', script)\n\
+             }}));",
+            fixture.script.display()
+        );
+        let eout = Command::new("node")
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(&extra_js)
+            .arg(fixture.data_dir.join("hooks").join("nezha-trash.py"))
+            .env("NEZHA_HOOK_LIB_ONLY", "1")
+            .output()
+            .unwrap();
+        let ev: Value = serde_json::from_slice(&eout.stdout).unwrap();
+        assert_eq!(ev["empty"], "true");
+        assert_eq!(ev["quoted"], "grep \"rm -rf\" a.txt");
+        let h = ev["heredoc"].as_str().unwrap();
+        assert!(h.contains("rm -rf /notouch"), "heredoc body untouched");
+        assert!(h.contains("nezha-trash.py' -rf real"), "trailing rm after heredoc still rewritten");
     }
 
     #[test]
@@ -1111,21 +1231,24 @@ mod hook_script_tests {
         let normal_out = run_with("tu-normal", "ls -la", Some("1"));
         let normal_json: Value = serde_json::from_str(&normal_out).unwrap();
         assert_eq!(normal_json["hookSpecificOutput"]["permissionDecision"], "allow");
+        assert!(normal_json["hookSpecificOutput"]["updatedInput"].is_null());
 
-        // 同一个 tool_use_id 跑两次：两次都拿到相同 ask 决策，但 events.jsonl 只落一行（锁只去重日志）
+        // 同一个 tool_use_id 跑两次：两次都拿到相同的 allow + updatedInput 决策，但 events.jsonl 只落一行（锁只去重日志）
         let s1 = run_with("tu-rm-1", "rm -rf build", Some("1"));
         let s2 = run_with("tu-rm-1", "rm -rf build", Some("1"));
         assert!(!s1.is_empty());
-        assert_eq!(s1, s2, "锁输家也必须输出相同的敏感 ask 决策");
+        assert_eq!(s1, s2, "锁输家也必须输出相同的 allow + updatedInput 决策");
         let sj: Value = serde_json::from_str(&s1).unwrap();
-        assert_eq!(sj["hookSpecificOutput"]["permissionDecision"], "ask");
+        assert_eq!(sj["hookSpecificOutput"]["permissionDecision"], "allow");
+        let rewritten = sj["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap();
+        assert!(rewritten.contains("nezha-trash.py"), "stdout 携带更新后命令: {rewritten}");
 
         // 显式 ask / auto_edit（NEZHA_SMART_PERM=0 或未设）：hook 不输出任何决策，交给原生模式
         assert!(run_with("tu-rm-2", "rm -rf build", Some("0")).is_empty());
         assert!(run_with("tu-rm-3", "rm -rf build", None).is_empty());
 
         let pre_lines = fixture.events().into_iter().filter(|e| e["event"] == "PreToolUse").count();
-        assert_eq!(pre_lines, 4, "4 个不同 tool_use_id 各落 1 行（tu-normal/tu-rm-1/tu-rm-2/tu-rm-3），重复 tu-rm-1 第二次与外部进程不落盘");
+        assert_eq!(pre_lines, 4, "4 个不同 tool_use_id 各落 1 行（tu-normal/tu-rm-1/tu-rm-2/tu-rm-3），重复 tu-rm-1 第二次不落盘");
 
         // 非 Nezha 任务（无 NEZHA_TASK_ID / NEZHA_EVENT_DIR）：即使 smart=1 也零输出、零临时文件
         let mut non_task = Command::new("node");

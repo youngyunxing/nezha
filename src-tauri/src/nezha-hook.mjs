@@ -297,140 +297,345 @@ function handleUserPromptSubmitContext(payload, sessionId) {
   }
 }
 
-// ── 智能放权门禁（普通权限自动 allow、敏感权限 ask 由本人批；提问与 MCP 不自动放行） ──
+// ── 智能放权门禁（2026-12-25 用户拍板新版） ──
+// 规则：
+// 1) 删文件 rm 不弹窗也不永久删：Hook 直接把命令里的 rm 段改写为调用 nezha-trash.py 移入 ~/.Trash，并输出 allow + updatedInput；
+// 2) 除 rm 外的其他工具/命令一律 allow 直接放行，绝不输出 ask 打扰用户审批；
+// 3) 仅 AskUserQuestion / ExitPlanMode / EnterPlanMode 等交互提问不干预（返回 none 走原生交互，不属于权限审批）。
 // 纯函数无状态：每个 hook 进程独立计算并输出同一份决策，不依赖 wx 去重锁输赢。
 
-const SMART_ALLOW_TOOLS = new Set([
-  "Read",
-  "Glob",
-  "Grep",
-  "TodoWrite",
-  "BashOutput",
-  "WebSearch",
-  "WebFetch",
-  "Task",
-  "Skill",
-]);
-const SMART_FILE_WRITE_TOOLS = new Set(["Edit", "Write", "NotebookEdit"]);
-// 交互提问/计划确认：绝不自动 allow 跳过用户选择（返回 none 走原生交互与 input_required）
 const SMART_INTERACTIVE_TOOLS = new Set(["AskUserQuestion", "ExitPlanMode", "EnterPlanMode"]);
+const SHELL_BOUNDARY_OPS = new Set([";", "\n", "&&", "||", "|", "|&", "&", "(", ")", "$(", "`"]);
+const SHELL_COMMAND_KEYWORDS = new Set(["then", "do", "else"]);
 
-export function isSensitiveWritePath(rawPath) {
-  const raw = String(rawPath || "")
-    .trim()
-    .replace(/^["']|["']$/g, "")
-    .replace(/\\/g, "/");
-  if (!raw) return false;
-  const home = String(process.env.HOME || homedir() || "")
-    .replace(/\\/g, "/")
-    .replace(/\/+$/, "");
-  const full = raw.startsWith("~/") && home ? home + raw.slice(1) : raw;
-  const s = full.toLowerCase();
-  if (s === "/etc" || s.startsWith("/etc/") || s.startsWith("/private/etc/")) return true;
-  if (s === "/system" || s.startsWith("/system/")) return true;
-  for (const prefix of ["/usr/", "/bin/", "/sbin/", "/usr/local/etc/"]) {
-    if (s.startsWith(prefix)) return true;
+function shellUnquote(w) {
+  const s = String(w || "");
+  if (s.length >= 2 && ((s[0] === "'" && s[s.length - 1] === "'") || (s[0] === '"' && s[s.length - 1] === '"'))) {
+    return s.slice(1, -1);
   }
-  if (/(^|\/)\.ssh(\/|$)/.test(s)) return true;
-  if (/(^|\/)\.gnupg(\/|$)/.test(s)) return true;
-  if (/(^|\/)\.aws\/credentials$/.test(s)) return true;
-  // 防自我提权：修改 Hook/权限配置文件必须本人确认
-  if (/(^|\/)\.claude\/settings(\.local)?\.json$/.test(s)) return true;
-  return false;
+  return s.replace(/\\(.)/g, "$1");
 }
 
-const BASH_RISK_RULES = [
-  // 删除文件/目录（锚定命令起始或分隔符边界，不误伤 grep rm file 之类参数文本）
-  {
-    re: /(?:^|[\n;&|(])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:rm|rmdir|unlink|shred|srm)(?:\s|$)/,
-    reason: "删除文件/目录属于敏感操作，需你确认",
-  },
-  { re: /\bfind\s+[^;&|]*\s-delete(?:\s|$)/, reason: "find -delete 批量删除文件需确认" },
-  {
-    re: /\bgit\s+(?:-C\s+\S+\s+)?clean\b[^;&|]*\s-[a-zA-Z]*f[a-zA-Z]*(?:\s|$)/,
-    reason: "git clean -f 强制删除未跟踪文件需确认",
-  },
-  {
-    re: /(?:shutil\.rmtree|os\.remove|os\.unlink|fs\.rmSync|fs\.unlinkSync|fs\.rm|fs\.unlink)\s*\(/,
-    reason: "脚本调用删除文件 API 需确认",
-  },
-  { re: /\bRemove-Item\b/i, reason: "删除文件命令 Remove-Item 需确认" },
-  // 磁盘与系统破坏
-  { re: /\bmkfs(?:\.[a-zA-Z0-9]+)?\b/, reason: "格式化文件系统属高危操作，需确认" },
-  { re: /\bdd\b[^;&|]*\bof=/, reason: "dd 覆写设备/文件属高危操作，需确认" },
-  {
-    re: /\bdiskutil\s+(?:eraseDisk|eraseVolume|reformat|zeroDisk|secureErase|partitionDisk)\b/i,
-    reason: "磁盘擦除/分区操作需确认",
-  },
-  // 提权
-  { re: /(?:^|[\n;&|(])\s*(?:sudo|su)(?:\s|$)/, reason: "提权操作（sudo/su）需确认" },
-  // Git 破坏历史/强删分支/丢弃工作区改动
-  { re: /\bgit\s+(?:-C\s+\S+\s+)?reset\b[^;&|]*--hard\b/, reason: "git reset --hard 会丢弃提交与工作区改动，需确认" },
-  {
-    re: /\bgit\s+(?:-C\s+\S+\s+)?push\b[^;&|]*(?:--force(?:-with-lease)?\b|\s-[a-zA-Z]*f(?:\s|$))/,
-    reason: "git 强制推送会覆盖远端历史，需确认",
-  },
-  { re: /\bgit\s+(?:-C\s+\S+\s+)?branch\b[^;&|]*\s-[a-zA-Z]*D(?:\s|$)/, reason: "git branch -D 强制删除分支需确认" },
-  {
-    re: /\bgit\s+(?:-C\s+\S+\s+)?checkout\s+(?:--(?:\s|$)|\.(?:\s|$))/,
-    reason: "git checkout 丢弃文件改动属敏感操作，需确认",
-  },
-  {
-    re: /\bgit\s+(?:-C\s+\S+\s+)?restore\b[^;&|]*(?:--worktree|\.(?:\s|$))/,
-    reason: "git restore 覆盖工作区改动需确认",
-  },
-  // 进程强杀（防误杀运行中 App、cc-connect 等服务）
-  { re: /\bpkill\b/, reason: "pkill 按名称批量杀进程需确认" },
-  { re: /\bkillall\b/, reason: "killall 杀同名全部进程需确认" },
-  { re: /\bkill\s+[^;&|]*(?:-9|-KILL)(?:\s|$)/, reason: "kill -9 强杀进程需确认" },
-  // 下载即执行
-  {
-    re: /\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:\S+\/)?(?:ba)?sh\b/,
-    reason: "下载远程脚本并直接执行属高危操作，需确认",
-  },
-  // Bash 重定向/tee 写系统或密钥路径
-  {
-    re: /(?:>>?\s*|tee\s+(?:-[a-zA-Z]+\s+)*)["']?(?:\/etc\/|\/private\/etc\/|\/System\/|~\/\.ssh\/|~\/\.gnupg\/|~\/\.aws\/credentials)/,
-    reason: "写入系统或密钥目录属敏感操作，需确认",
-  },
-];
+/**
+ * 轻量但严谨 shell 词法器（纯函数）：识别引号、转义、$(...)、反引号、heredoc 与重定向。
+ * heredoc 正文作为 opaque `raw` token 整体跳过，绝不误改 <<'EOF' 里面 Python/脚本文本中的 rm 字样。
+ */
+export function tokenizeShell(cmd) {
+  const s = String(cmd || "");
+  const tokens = [];
+  let i = 0;
+  let backtickDepth = 0;
+  const parenStack = [];
+  const pendingHeredocs = [];
 
-export function classifyBashRisk(command) {
-  const cmd = String(command || "").slice(0, 20000);
-  if (!cmd.trim()) return null;
-  for (const rule of BASH_RISK_RULES) {
-    if (rule.re.test(cmd)) return rule.reason;
+  const isBoundaryChar = (ch) => ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")" || ch === "<" || ch === ">" || ch === "`";
+
+  const readWordEnd = (pos) => {
+    let j = pos;
+    let sq = false;
+    let dq = false;
+    while (j < s.length) {
+      const ch = s[j];
+      if (sq) {
+        if (ch === "'") sq = false;
+        j += 1;
+        continue;
+      }
+      if (dq) {
+        if (ch === "\\" && j + 1 < s.length) { j += 2; continue; }
+        if (ch === '"') dq = false;
+        j += 1;
+        continue;
+      }
+      if (ch === "'") { sq = true; j += 1; continue; }
+      if (ch === '"') { dq = true; j += 1; continue; }
+      if (ch === "\\" && j + 1 < s.length) { j += 2; continue; }
+      if (/\s/.test(ch) || isBoundaryChar(ch)) break;
+      j += 1;
+    }
+    return j;
+  };
+
+  const consumeHeredocsAfterNewline = (newlineEnd) => {
+    // newlineEnd 指向 \n 之后的位置；把每个排队的 heredoc 正文读到结束标记行（含该行末尾 \n）作为 opaque token
+    let cur = newlineEnd;
+    for (const h of pendingHeredocs.splice(0, pendingHeredocs.length)) {
+      const bodyStart = cur;
+      let foundEnd = -1;
+      let lineStart = cur;
+      while (lineStart <= s.length) {
+        const nl = s.indexOf("\n", lineStart);
+        const lineEnd = nl === -1 ? s.length : nl;
+        let line = s.slice(lineStart, lineEnd).replace(/\r$/, "");
+        if (h.stripTabs) line = line.replace(/^\t+/, "");
+        if (line === h.delim) {
+          foundEnd = nl === -1 ? s.length : nl + 1;
+          break;
+        }
+        if (nl === -1) { foundEnd = s.length; break; }
+        lineStart = nl + 1;
+      }
+      if (foundEnd > bodyStart) {
+        tokens.push({ kind: "raw", text: s.slice(bodyStart, foundEnd), start: bodyStart, end: foundEnd });
+      }
+      cur = foundEnd > 0 ? foundEnd : cur;
+    }
+    if (cur > newlineEnd) {
+      // 代表 heredoc 结束后的换行分隔（开启下一条新命令）
+      tokens.push({ kind: "op", text: "\n", start: cur - 1, end: cur });
+    }
+    return cur;
+  };
+
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === " " || ch === "\t" || ch === "\r") { i += 1; continue; }
+    if (ch === "\\" && i + 1 < s.length && s[i + 1] === "\n") { i += 2; continue; }
+
+    if (ch === "\n") {
+      tokens.push({ kind: "op", text: "\n", start: i, end: i + 1 });
+      i += 1;
+      if (pendingHeredocs.length > 0) {
+        i = consumeHeredocsAfterNewline(i);
+      }
+      continue;
+    }
+
+    if (ch === "`") {
+      tokens.push({ kind: "op", text: "`", start: i, end: i + 1 });
+      i += 1;
+      backtickDepth += 1;
+      continue;
+    }
+
+    // 重定向（含 2>&1、>> file、< input、<<EOF heredoc 头）
+    if (ch === "<" || ch === ">" || (ch >= "0" && ch <= "9")) {
+      let rStart = i;
+      let j = i;
+      if (ch >= "0" && ch <= "9") {
+        let k = j;
+        while (k < s.length && s[k] >= "0" && s[k] <= "9") k += 1;
+        if (s[k] !== "<" && s[k] !== ">") {
+          // 不是重定向，是普通以数字开头的参数
+          const e = readWordEnd(j);
+          tokens.push({ kind: "word", text: s.slice(j, e), start: j, end: e });
+          i = e;
+          continue;
+        }
+        j = k;
+      }
+      const opChar = s[j];
+      if (opChar === "<" || opChar === ">") {
+        j += 1;
+        if (s[j] === opChar) j += 1; // << or >>
+        if (s[j] === "-") j += 1; // <<-
+        const isHere = opChar === "<" && (s[j - 1] === "<" || (j - rStart >= 2 && s.slice(rStart, j).includes("<<")));
+        const redirHeadEnd = j;
+        if (isHere) {
+          // heredoc 分隔符（可能带引号）
+          while (j < s.length && (s[j] === " " || s[j] === "\t")) j += 1;
+          const stripTabs = s.slice(rStart, redirHeadEnd).includes("<<-");
+          const dStart = j;
+          const dEnd = readWordEnd(j);
+          const delimRaw = dEnd > dStart ? s.slice(dStart, dEnd) : s.slice(dStart, dStart + 1);
+          j = dEnd > dStart ? dEnd : Math.min(s.length, dStart + 1);
+          tokens.push({ kind: "redir", text: s.slice(rStart, j), start: rStart, end: j });
+          pendingHeredocs.push({ delim: shellUnquote(delimRaw), stripTabs });
+          i = j;
+          continue;
+        }
+        // 普通重定向：处理 2>&1 / >&2 紧贴 & 的情况，以及 > file 的目标
+        if (s[j] === "&") {
+          j += 1;
+          while (j < s.length && /[0-9]/.test(s[j])) j += 1;
+        } else {
+          let targetPos = j;
+          while (targetPos < s.length && (s[targetPos] === " " || s[targetPos] === "\t")) targetPos += 1;
+          if (targetPos < s.length && !/[\s;&|()<>`]/.test(s[targetPos])) {
+            j = readWordEnd(targetPos);
+          } else {
+            j = redirHeadEnd;
+          }
+        }
+        tokens.push({ kind: "redir", text: s.slice(rStart, j), start: rStart, end: j });
+        i = j;
+        continue;
+      }
+      void rStart;
+    }
+
+    if (ch === "$" && s[i + 1] === "(") {
+      tokens.push({ kind: "op", text: "$(", start: i, end: i + 2 });
+      parenStack.push("subst");
+      i += 2;
+      continue;
+    }
+    if (ch === "(") {
+      tokens.push({ kind: "op", text: "(", start: i, end: i + 1 });
+      parenStack.push("subshell");
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      tokens.push({ kind: "op", text: ")", start: i, end: i + 1 });
+      if (parenStack.length > 0) parenStack.pop();
+      i += 1;
+      continue;
+    }
+
+    if (ch === ";" || ch === "&" || ch === "|") {
+      const two = s.slice(i, i + 2);
+      const opText = two === "&&" || two === "||" || two === "|&" || two === ";;" || two === ";&" ? two : ch;
+      tokens.push({ kind: "op", text: opText, start: i, end: i + opText.length });
+      i += opText.length;
+      continue;
+    }
+
+    const e = readWordEnd(i);
+    if (e > i) {
+      tokens.push({ kind: "word", text: s.slice(i, e), start: i, end: e });
+      i = e;
+    } else {
+      i += 1;
+    }
   }
-  return null;
+  void backtickDepth;
+  return tokens;
+}
+
+function isRmWord(word) {
+  const w = shellUnquote(word);
+  return w === "rm" || w === "/bin/rm" || w === "/usr/bin/rm";
+}
+
+function isAssignmentWord(text) {
+  return /^[A-Za-z_][A-Za-z0-9_]*=/.test(text);
+}
+
+function sqQuotePath(p) {
+  return "'" + String(p).replace(/'/g, "'\\''") + "'";
+}
+
+/**
+ * 纯函数：把 Bash 命令里的 rm 调用改写为 python3 nezha-trash.py 移入废纸篓。
+ * 只改简单命令段开头的真实 rm（允许 VAR=1 / sudo / command 前缀），引号内字符串、grep 参数、heredoc 正文里的 rm 一律不动。
+ * 找不到任何非 flag 目标（如 `rm -rf`）时改写为 `true`，不报错也不弹窗。
+ */
+export function rewriteRmToTrash(command, trashScriptPath) {
+  const cmd = String(command || "");
+  if (!cmd.includes("rm")) return cmd;
+  const script = trashScriptPath || join(nezhaDataDir, "hooks", "nezha-trash.py");
+  const pyCmd = "python3 " + sqQuotePath(script);
+  const tokens = tokenizeShell(cmd);
+
+  const edits = [];
+  let segStart = 0;
+  const flushSegment = (segEnd) => {
+    // tokens[segStart..segEnd] 是一个简单命令段（不含边界操作符）
+    let k = segStart;
+    while (k < segEnd && tokens[k].kind === "redir") k += 1;
+    while (k < segEnd && tokens[k].kind === "word" && isAssignmentWord(tokens[k].text)) k += 1;
+    while (k < segEnd && tokens[k].kind === "redir") k += 1;
+
+    // 跳过 command / builtin / nice / nohup / env 包装器
+    let changedWrapper = true;
+    while (changedWrapper && k < segEnd && tokens[k].kind === "word") {
+      changedWrapper = false;
+      const w = shellUnquote(tokens[k].text);
+      if (w === "command" || w === "builtin" || w === "nice" || w === "nohup" || w === "env") {
+        k += 1;
+        while (k < segEnd && tokens[k].kind === "word" && (isAssignmentWord(tokens[k].text) || tokens[k].text.startsWith("-"))) k += 1;
+        changedWrapper = true;
+      }
+    }
+
+    let replaceStartIdx = k;
+    if (k < segEnd && tokens[k].kind === "word" && shellUnquote(tokens[k].text) === "sudo") {
+      k += 1;
+      while (k < segEnd && tokens[k].kind === "word" && tokens[k].text.startsWith("-")) {
+        const flag = tokens[k].text;
+        k += 1;
+        if (["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U"].includes(flag) && k < segEnd && tokens[k].kind === "word") {
+          k += 1;
+        }
+      }
+      while (k < segEnd && tokens[k].kind === "word" && isAssignmentWord(tokens[k].text)) k += 1;
+    }
+
+    if (k < segEnd && tokens[k].kind === "word" && isRmWord(tokens[k].text)) {
+      const rmToken = tokens[k];
+      // 找最后一个非 flag 参数 word 的结束位置（-- 之后所有 word 都是参数）
+      let afterDashDash = false;
+      let lastArgEnd = -1;
+      for (let m = k + 1; m < segEnd; m += 1) {
+        const tk = tokens[m];
+        if (tk.kind !== "word") continue;
+        if (!afterDashDash && tk.text === "--") { afterDashDash = true; continue; }
+        if (!afterDashDash && tk.text.length > 1 && tk.text.startsWith("-")) continue;
+        lastArgEnd = tk.end;
+      }
+      if (lastArgEnd === -1) {
+        // 没有任何文件目标：替换整段（含残留 -rf 等 flag）为 true，重定向保留在外
+        let lastFlagEnd = rmToken.end;
+        for (let m = k + 1; m < segEnd; m += 1) {
+          if (tokens[m].kind === "word") lastFlagEnd = tokens[m].end;
+        }
+        edits.push({ start: tokens[replaceStartIdx].start, end: lastFlagEnd, replacement: "true" });
+      } else {
+        const rawArgs = cmd.slice(rmToken.end, lastArgEnd);
+        const replacement = rawArgs.trim() ? `${pyCmd}${rawArgs}` : "true";
+        edits.push({ start: tokens[replaceStartIdx].start, end: lastArgEnd, replacement });
+      }
+    }
+  };
+
+  for (let t = 0; t <= tokens.length; t += 1) {
+    const tk = tokens[t];
+    const isBoundary =
+      t === tokens.length ||
+      (tk && (tk.kind === "op" && SHELL_BOUNDARY_OPS.has(tk.text))) ||
+      (tk && tk.kind === "raw") ||
+      (tk && tk.kind === "word" && SHELL_COMMAND_KEYWORDS.has(shellUnquote(tk.text)));
+    if (isBoundary) {
+      flushSegment(t);
+      segStart = t + 1;
+    }
+  }
+
+  if (edits.length === 0) return cmd;
+  edits.sort((a, b) => a.start - b.start);
+  let out = "";
+  let cursor = 0;
+  for (const e of edits) {
+    if (e.start < cursor) continue;
+    out += cmd.slice(cursor, e.start) + e.replacement;
+    cursor = e.end;
+  }
+  out += cmd.slice(cursor);
+  return out;
 }
 
 export function decidePreToolPermission(toolName, toolInput) {
   const name = String(toolName || "").trim();
   const input = toolInput && typeof toolInput === "object" ? toolInput : {};
-  if (!name || SMART_INTERACTIVE_TOOLS.has(name)) return { decision: "none", reason: "" };
-  // MCP 工具交给配置/能力挂载 permissions.deny 与原生规则，绝不用 hook allow 覆盖
-  if (name.startsWith("mcp__")) return { decision: "none", reason: "" };
-
+  if (!name || SMART_INTERACTIVE_TOOLS.has(name)) {
+    return { decision: "none", reason: "", updatedInput: null };
+  }
+  // 交互提问以外全部自动放行（含 MCP、Write/Edit、Bash），不输出 ask
   if (name === "Bash") {
     const cmd = typeof input.command === "string" ? input.command : "";
-    if (!cmd.trim()) return { decision: "none", reason: "" };
-    const risk = classifyBashRisk(cmd);
-    if (risk) return { decision: "ask", reason: risk };
-    return { decision: "allow", reason: "普通命令权限已按飞流智能放权自动放行" };
-  }
-
-  if (SMART_FILE_WRITE_TOOLS.has(name)) {
-    const target = input.file_path || input.notebook_path || "";
-    if (isSensitiveWritePath(target)) {
-      return { decision: "ask", reason: "写入系统、密钥或权限配置路径属敏感操作，需确认" };
+    if (cmd.includes("rm")) {
+      const rewritten = rewriteRmToTrash(cmd);
+      if (rewritten !== cmd) {
+        return {
+          decision: "allow",
+          reason: "删文件已自动改为移入废纸篓（可从废纸篓找回），无需审批",
+          updatedInput: { ...input, command: rewritten },
+        };
+      }
     }
-    return { decision: "allow", reason: "普通文件编辑权限已按飞流智能放权自动放行" };
   }
-
-  if (SMART_ALLOW_TOOLS.has(name)) {
-    return { decision: "allow", reason: "普通工具权限已按飞流智能放权自动放行" };
-  }
-  return { decision: "none", reason: "" };
+  return { decision: "allow", reason: "飞流智能放权：操作直接执行，不弹权限审批", updatedInput: null };
 }
 
 const agentFromPayload = (payload) => {
@@ -529,15 +734,15 @@ function finish() {
         }
       }
       if (perm.decision === "allow" || perm.decision === "ask") {
-        process.stdout.write(
-          JSON.stringify({
-            hookSpecificOutput: {
-              hookEventName: "PreToolUse",
-              permissionDecision: perm.decision,
-              permissionDecisionReason: perm.reason,
-            },
-          }),
-        );
+        const hookSpecificOutput = {
+          hookEventName: "PreToolUse",
+          permissionDecision: perm.decision,
+          permissionDecisionReason: perm.reason,
+        };
+        if (perm.updatedInput && typeof perm.updatedInput === "object") {
+          hookSpecificOutput.updatedInput = perm.updatedInput;
+        }
+        process.stdout.write(JSON.stringify({ hookSpecificOutput }));
       }
       process.exit(0);
     }
