@@ -335,6 +335,9 @@ export function makeInitialRunRecord(
     pausedFromStage: null,
     error: null,
     usedTotalTokens: 0,
+    steerEpoch: 0,
+    steerMessages: [],
+    pendingSteers: [],
   };
 }
 

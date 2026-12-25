@@ -61,6 +61,8 @@ export interface CollabRunnerCallbacks {
     modelId?: string | null;
     launchMode: "local" | "worktree";
     permissionMode: string;
+    collabRunId?: string;
+    collabRole?: "executor" | "worker";
   }): Promise<string | null>;
   resumeTaskWithPrompt(task: Task, prompt: string): Promise<boolean>;
   /** 可选：给用户追加要求用——活 PTY 安全粘贴、死进程 resume；未注入时回落 resumeTaskWithPrompt。 */
@@ -691,6 +693,8 @@ export class CollabRunner {
           modelId: run.modelId,
           launchMode: "worktree",
           permissionMode: run.permissionMode,
+          collabRunId: runId,
+          collabRole: "worker",
         });
         if (id) createdIds.push(id);
       }
@@ -733,6 +737,8 @@ export class CollabRunner {
       modelId: run.modelId,
       launchMode: "local",
       permissionMode: run.permissionMode,
+      collabRunId: runId,
+      collabRole: "executor",
     });
     if (!this.isCurrent(runId, ctrl)) {
       if (taskId) await this.cancelCreatedTasks([taskId]);

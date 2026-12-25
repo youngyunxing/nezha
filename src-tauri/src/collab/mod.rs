@@ -141,6 +141,30 @@ pub struct CollabRunRecord {
     pub error: Option<String>,
     #[serde(default)]
     pub used_total_tokens: u64,
+    #[serde(default)]
+    pub steer_epoch: u64,
+    #[serde(default)]
+    pub steer_messages: Vec<CollabSteerMessage>,
+    #[serde(default)]
+    pub pending_steers: Vec<CollabPendingSteer>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabSteerMessage {
+    pub id: String,
+    pub role: String,
+    pub text: String,
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabPendingSteer {
+    pub task_id: String,
+    pub instruction: String,
+    pub urgency: String,
+    pub created_at: i64,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -1307,6 +1331,9 @@ mod tests {
             paused_from_stage: None,
             error: None,
             used_total_tokens: 0,
+            steer_epoch: 0,
+            steer_messages: vec![],
+            pending_steers: vec![],
         };
         let clean = sanitize_run_for_save(r.clone()).unwrap();
         assert!(clean.parallel_workers, "difficulty 4 parallel_workers allowed by system rule on save");

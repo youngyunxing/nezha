@@ -217,6 +217,9 @@ export interface Task {
   modelId?: string;
   /** 所属模型档位（fast/standard/deep），具体选模型时可不填 */
   modelTier?: ModelTier;
+  collabRunId?: string;
+  collabRole?: "executor" | "worker";
+
 }
 
 export type ModelTier = "fast" | "standard" | "deep";
@@ -1030,6 +1033,26 @@ export interface CollabRunRecord {
   pausedFromStage?: string | null;
   error?: string | null;
   usedTotalTokens: number;
+  /** 用户给协同总入口下发干预的代次（每次新下发递增，供轮询循环识别新轮次） */
+  steerEpoch?: number;
+  /** 协同总入口对话记录（用户指令 + 总控回执），落盘持久化 */
+  steerMessages?: CollabSteerMessage[];
+  /** 待下发给子 Agent 的干预队列（温和纠偏时等待目标当前轮停下后自动发出） */
+  pendingSteers?: CollabPendingSteer[];
+}
+
+export interface CollabSteerMessage {
+  id: string;
+  role: "user" | "hub";
+  text: string;
+  createdAt: number;
+}
+
+export interface CollabPendingSteer {
+  taskId: string;
+  instruction: string;
+  urgency: "checkpoint" | "now";
+  createdAt: number;
 }
 
 export interface CollabConfigView {

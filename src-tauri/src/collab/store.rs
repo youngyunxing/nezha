@@ -90,6 +90,9 @@ mod tests {
             paused_from_stage: None,
             error: None,
             used_total_tokens: 0,
+            steer_epoch: 0,
+            steer_messages: vec![],
+            pending_steers: vec![],
         };
         save_run_in(&dir, &r).unwrap();
         r.updated_at = 500;

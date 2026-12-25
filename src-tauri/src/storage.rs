@@ -109,6 +109,10 @@ pub struct Task {
     pub model_id: Option<String>,
     #[serde(rename = "modelTier", default, skip_serializing_if = "Option::is_none")]
     pub model_tier: Option<String>,
+    #[serde(rename = "collabRunId", default, skip_serializing_if = "Option::is_none")]
+    pub collab_run_id: Option<String>,
+    #[serde(rename = "collabRole", default, skip_serializing_if = "Option::is_none")]
+    pub collab_role: Option<String>,
 }
 
 // ── Path helpers ─────────────────────────────────────────────────────────────

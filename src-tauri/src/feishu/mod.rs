@@ -1499,6 +1499,8 @@ mod tests {
             deletions: None,
             model_id: None,
             model_tier: None,
+            collab_run_id: None,
+            collab_role: None,
         }
     }
 

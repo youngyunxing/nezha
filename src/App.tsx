@@ -1043,6 +1043,8 @@ function App() {
       command,
       modelId,
       modelTier,
+      collabRunId,
+      collabRole,
     }: {
       prompt: string;
       agent: AgentType;
@@ -1061,6 +1063,8 @@ function App() {
       /** 基础 ModelProfile.id（不含 [1m]）；仅 Claude 任务生效 */
       modelId?: string;
       modelTier?: "fast" | "standard" | "deep";
+      collabRunId?: string;
+      collabRole?: "executor" | "worker";
     },
   ) {
     const effectiveRepoPath = repoPath ?? project.path;
@@ -1095,6 +1099,8 @@ function App() {
       command: agent === "shell" ? command : undefined,
       modelId: agent === "claude" ? modelId : undefined,
       modelTier: agent === "claude" ? modelTier : undefined,
+      ...(collabRunId ? { collabRunId } : {}),
+      ...(collabRole ? { collabRole } : {}),
     };
     setTasks((prev) => {
       const next = [baseTask, ...prev];
@@ -2171,6 +2177,8 @@ function App() {
         baseBranch: "",
         name: input.name,
         modelId: input.modelId ?? undefined,
+        collabRunId: input.collabRunId,
+        collabRole: input.collabRole,
       });
     },
     // 修复轮允许后台窗口自动恢复（全自动闭环），resumeDispatchTask 内部在非桌面通道语义下不抢屏/由 collab banner 展示
