@@ -13,6 +13,7 @@ import {
   isCollabActiveStage,
   makeInitialRunRecord,
   recoverInterruptedRun,
+  resolveParallelAllowedJs,
   resolveResumeStage,
   sanitizeRunLimitsJs,
   type TurnEvalState,
@@ -56,6 +57,8 @@ export interface CollabRunnerCallbacks {
   }): Promise<string | null>;
   resumeTaskWithPrompt(task: Task, prompt: string): Promise<boolean>;
   cancelTask(task: Task): Promise<void>;
+  /** 协同结束时把并行 worktree 改动自动原子合入主工作区（不 commit、不动 HEAD） */
+  mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[] }) => Promise<{ summary: string }>;
 }
 
 export interface CollabRunnerClock {
@@ -91,6 +94,7 @@ export class CollabRunner {
   private ctrlMap = new Map<string, symbol>();
   private tokensByTask = new Map<string, Map<string, number>>();
   private persistChains = new Map<string, Promise<void>>();
+  private mergeTriggeredRuns = new Set<string>();
 
   constructor(
     private io: CollabRunnerIO,
@@ -209,7 +213,7 @@ export class CollabRunner {
     }));
   }
 
-  /** 保留现场结束编排（不杀 Executor/Worker 任务）。 */
+  /** 保留现场结束编排（不杀 Executor/Worker 任务）；并行 worktree 改动照常自动合入主工作区（不 commit）。 */
   finishRunNow(runId: string): void {
     this.ctrlMap.delete(runId);
     this.patch(runId, null, (cur) => ({
@@ -218,6 +222,34 @@ export class CollabRunner {
       statusNote: "用户选择保留现场并结束编排；已有改动、计划与审查结果均保留",
       budgetPauseReason: null,
     }));
+    this.triggerAutoMerge(runId);
+  }
+
+  private triggerAutoMerge(runId: string): void {
+    if (this.mergeTriggeredRuns.has(runId)) return;
+    const cb = this.callbacks.mergeWorktreesToWorkspace;
+    if (!cb) return;
+    const run = this.getRun(runId);
+    if (!run || !run.parallelWorkers || run.workerTaskIds.length === 0) return;
+    this.mergeTriggeredRuns.add(runId);
+    void (async () => {
+      try {
+        const res = await cb({ projectId: run.projectId, taskIds: run.workerTaskIds });
+        if (!res.summary) return;
+        if (this.getRun(runId)?.stage !== "done") return;
+        this.patch(runId, null, (cur) =>
+          cur.stage === "done" ? { ...cur, statusNote: `${cur.statusNote}。${res.summary}` } : cur,
+        );
+      } catch (e) {
+        if (this.getRun(runId)?.stage !== "done") return;
+        const err = errText(e).slice(0, 120);
+        this.patch(runId, null, (cur) =>
+          cur.stage === "done"
+            ? { ...cur, statusNote: `${cur.statusNote}。自动合入主工作区未完成：${err}（原 worktree 已保留，可稍后说「提交」重试）` }
+            : cur,
+        );
+      }
+    })();
   }
 
   resumeRun(runId: string, opts?: { skipPlanner?: boolean }): boolean {
@@ -487,6 +519,7 @@ export class CollabRunner {
                 : `已达最大修复轮次（${cur.limits.maxFixRounds} 轮），Reviewer 仍有 ${normalized.findings.length} 条建议未闭环，请审阅 findings`,
           }));
           this.ctrlMap.delete(runId);
+          this.triggerAutoMerge(runId);
           return;
         }
 
@@ -522,7 +555,7 @@ export class CollabRunner {
     const run = this.getRun(runId);
     if (!run || !this.isCurrent(runId, ctrl)) return false;
 
-    const canParallel = run.parallelWorkers && (run.difficulty ?? 0) >= 5;
+    const canParallel = resolveParallelAllowedJs(run.difficulty, run.parallelWorkers);
     const hasAnyLaunched = Boolean(run.executorTaskId) || run.workerTaskIds.length > 0;
     if (hasAnyLaunched) return true;
 
@@ -577,7 +610,7 @@ export class CollabRunner {
         executorTaskId: createdIds[0],
         stageStartedAt: this.clock.now(),
         executorStartedAt: this.clock.now(),
-        statusNote: `已创建 ${createdIds.length} 个并行 worktree 子任务，执行完成后统一交叉审查（合并留人工确认）`,
+        statusNote: `已自动创建 ${createdIds.length} 个并行 worktree 子任务，执行完成后交叉审查并自动合入主工作区（不自动 commit）`,
       }));
       return true;
     }

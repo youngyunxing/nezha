@@ -23,6 +23,7 @@ mod pty;
 mod session;
 mod storage;
 mod telemetry;
+mod worktree_sync;
 
 use session::ClaudeSessionInfo;
 
@@ -333,6 +334,8 @@ pub fn run() {
             collab::collab_save_run,
             collab::collab_check_budget,
             collab::collab_list_runs,
+            worktree_sync::worktree_merge_to_workspace,
+            worktree_sync::worktree_commit_and_merge,
             feishu::feishu_get_config,
             feishu::feishu_save_config,
             feishu::feishu_connect,

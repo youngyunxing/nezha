@@ -408,7 +408,7 @@ Router 判难度
 
 ### 7.6 防止多模型失控
 
-- 默认单模型。只有难度 ≥4 或用户显式 `/deep` 才启用 Planner/Reviewer。
+- **协同功能默认开启、自然语言驱动（无需 `/collab` 或 `--workflow` 命令，不再弹预算确认框阻塞）**：新建需求难度 ≥4 / `risk == "high"` 或用户用自然语言明确要求协同/审查时，自动进入 Planner → Executor → 交叉 Reviewer；预算内自动连续执行，三维预算耗尽时才进入 `paused_budget` 由底部进度卡提供「追加预算继续 / 保留现场结束 / 取消」。用户用自然语言指定模型（「用 Kimi」「用 DeepSeek」「用高级/快速模型」）或要求「直接改 / 不用协同」时优先按用户指定走单模型。详见 §11 Step 13 协同落地段（2026-12-25 全自动修订）。
 - 不允许子 Agent 再无限派生子 Agent（深度 1）。
 - 预算耗尽：暂停并询问用户，不静默继续。
 - Reviewer 只输出 findings，不自动修改；修复由 Executor 下一轮完成。
@@ -609,7 +609,7 @@ interface RouteDecision {
 |---|---|---|
 | **Phase 1：MVP** | **Step 3（前置模型最小路由）→ Step 4（后端纯决策）→ Step 5（前端执行 + 总台 UI + 自动跳转）** | 总台输入框 + 显式 `@项目/#会话` 与 `/new` `/fast` `/deep` `@model` 短路 + 5 分钟 sticky；SessionCard 索引（真实 `status` + `processAlive`）+ 关键词/最近活跃召回 + `extract_task_facts`；单 Router LLM（fast 档、`--json-schema`、20s 超时）+ 置信门控（含 FR-11b 目录信任边界）；`continue_active` / `resume_inactive`（`initialPrompt`）/ `create_new` / `clarify`；**按 taskId FIFO（`idle` 或 `awaiting_review` 排空）与 `input_required` 禁代发**；`routing.*` 事件 + `recent.json`；左侧可见、**自动跳转 + 返回撤销**（§5.8）。 |
 | **Phase 2：模型路由** | **Step 9（S4a 难度自动选模型）**；Planner/Reviewer 工作流拆到 **Step 13** | Step 9：难度评估 + `ModelPolicy.thresholds` 自动档位、`/fast` `/deep` `@model` 显式优先、原因展示；Step 13 才做 Planner/Reviewer 串行工作流与 carry_over（FR-29）。 |
-| **Phase 3：多模型协同** | **Step 13（S5）** | `delegate` + 预算/深度（≤1）/子任务（≤4）上限；独立 Reviewer 上下文（交叉模型）；并行 Worker + worktree（仅难度 5）；结果汇总与父任务状态；`delegate` 产生的子任务同样由前端编排函数创建为真实 Nezha 任务。 |
+| **Phase 3：多模型协同** | **Step 13（S5）+ 2026-12-25 全自动修订** | `delegate` + 预算/深度（≤1）/子任务（≤4）上限；独立 Reviewer 上下文（交叉模型）；默认开启 + 自然语言模型/协同意图优先 + 预算内免确认；并行 worktree 系统判定（默认开），跑完自动原子合入主工作区（不 commit），用户说「提交」自动 commit 并清理 worktree；子任务均为真实 Nezha 任务。 |
 | **Phase 4：飞书与远程** | **Step 14（S6）** | Feishu WebSocket 长连接 Adapter（无需公网回调）；聊天/话题绑定 + 用户/群白名单 + `message_id` 幂等 + 卡片回执/进度；远程执行经 `dispatcher:execute` → 前端 webview `useDispatcher`（保证 PTY Channel 与前端任务状态一致），窗口隐藏时不跳屏只置未读；**Nezha App 完全退出后不接收飞书（B5 边界）**。 |
 
 ---
@@ -653,14 +653,29 @@ interface RouteDecision {
 - **子任务在左侧如何展示**（Step 13 前定）：建议子任务带 `parentTaskId`（需先按 AGENTS 规则在 `types.ts`/`storage.rs` 同步字段）并在现有 `TaskListItem` 上做轻量子项缩进/徽标，或在父任务组下折叠展示；单文件保持 ≤400 行。
 - **难度 4/5 的成本上限与预授权**（Step 9 / Step 13 前定）：建议 Step 9 只改模型档位不做预算扣费，难度 ≥4 默认可直接选 `deep`（档位只影响模型选择），但进入 Step 13 Plan-Execute-Review 多代理工作流前**默认弹一次预算确认**（预估子任务数与 token 上限），`maxTaskCostUsd` 默认不设死值而设「单次协同最多 N 轮子任务/分钟数」兜底。
 - **Step 13 有界多模型协同的落地方案（2026-12-25 定稿并实装，替代此处未决项）**：
-  - **入口与预授权（不静默起多代理）**：在统一入口 `DispatcherDialog` 显式开启/点击「多模型协同」按钮、或输入 `/collab <需求>` / `<需求> --workflow` 时，打开独立 `CollabConfirmDialog` **预算与范围确认卡**（显示目标项目、清洗后的需求、预估 Planner/Reviewer headless 次数与 Executor 轮次、token/时间/轮次上限、可选验证命令与「并行 worktree Worker」勾选），用户点「确认启动协同」才执行。普通难度 ≥4 需求仍按 Step 9 走单 Executor `deep` 档（保持 Step 9 行为与测试不变，绝不后台静默多花预算）。协同开关或 `--workflow`/`/collab` 由纯函数 `stripCollabFlags` 从需求文本剥离，绝不把控制标记发给模型当需求。
+  - **入口与预授权（2026-12-25 全自动修订：默认开、自然语言优先、预算内免确认自动跑）**：
+    - 多模型协同**默认开启**，入口就是会话列表底部常驻输入框（不再弹 `CollabConfirmDialog` 预算确认卡阻塞）。兼容旧 `/collab`、`--workflow` 命令并剥离，但**完全靠自然语言即可驱动**。
+    - 纯函数模块 `src/utils/nlIntent.ts` 统一解析自然语言意图：
+      - `parseModelIntent(text, policy)`：识别 `Kimi`（→ deep 档对应模型）、`DeepSeek / 深度求索`（→ fast 档模型）、`高级/复杂/深度/更强的模型`（→ deep）、`快速/基础/轻量/便宜模型`（→ fast），输出 `modelIdOverride` 与 `explicitModel`；兼容 `@model:<id>`。
+      - `parseCollabIntent(text)`：`noCollab`（`不用协同/不需要协同/不要协同/直接改/直接做/不用规划/单模型/不用 review/不用审查` 等）优先；`forceCollab`（`协同/多模型/先规划再改/先出方案再改/交叉审查/交叉 review/找人审查/找人 review/让另一个模型` 等）。
+      - 工作流决策 `decideWorkflowMode`：① `noCollab` → 单模型；② `forceCollab` → 协同；③ `explicitModel`（自然语言指定模型或显式模型指令）且未明确要求协同 → 单模型（**用户说了用什么模型就优先听用户的**）；④ 其余系统按难度/风险自动判定：新建需求难度 ≥4 或 `risk == "high"` → 协同，难度 ≤3 简单需求 → 单模型（默认 fast/deep 按阈值选模型，避免小需求白跑多轮模型）。
+    - 接入点 `DispatchExecutor`：显式模型覆盖优先于 Router 解析出的 `modelId` 作用于 `create_new` 与 `resume_inactive`（若用户指定模型但 Router 判为 `continue_active` 活跃会话粘贴，则改为用指定模型新建任务，不在运行中的 PTY 硬换模型）；判定为协同且目标项目明确时调用注入的 `deps.autoCollab` 直接启动 `CollabRunner`（默认预算：子任务 ≤4、修复轮 1、30 分钟、150 万 token / 估算 $5，权限模式 `full_access` 以便自动改代码），不再弹确认窗。协同修复轮 `resumeTaskWithPrompt` 以 `allowHiddenWindow=true` 恢复，窗口最小化/后台也能自动完成修复闭环。
   - **A1 架构边界（Executor 必须是真实 Nezha 任务）**：
     - `Executor`（以及可选并行 `Worker`）由**前端 hook `useCollabWorkflow` 调 `App.tsx` 既有编排函数 `handleSubmitTask` / `resumeDispatchTask` 创建与续跑**（真实 PTY、`Channel` 输出、`task-status` hook 状态机、左侧任务列表可见；续跑修复轮复用 `--resume <sessionId>` + `initial_prompt` 通道，不新造粘贴输入逻辑）。`modelId` 用难度解析出的 `deep` 档模型（用户在确认卡也可改选基础/高级档）。
     - `Planner` 与 `Reviewer` 由后端 `src-tauri/src/collab/` 调 `agent_assist::run_headless_assist`（内部固定 `--permission-mode plan --tools "" --no-session-persistence --output-format json --json-schema --max-budget-usd`）——**天然只读无工具、独立短暂上下文、不落会话文件、绝不触碰 PTY**。Planner 模型取 `roles.planner`（默认 `deep`/Kimi），单次预算上限 `$1.5`、超时 120s；因 headless 固定 `--tools ""` 无文件工具，宿主在 prompt 中附带只读采集的「项目简要画像」（顶层目录清单、`package.json` name 与 scripts 键、README 前 1500 字符，总长 ≤4000 字符）供 Planner 贴合真实仓库规划；Reviewer 单次预算上限 `$1.5`、超时 120s。
   - **Reviewer 上下文与交叉模型硬约束**：只给 Reviewer 五类输入：① 原始需求原文（非 Executor 自述）② 验收标准数组 ③ 计划标题/步骤摘要 ④ 代码 diff（按 `task.baseBranch` 作为 `baseRef` 计算 `git merge-base HEAD <baseRef>` 得起点 sha 后 `git diff <sha>`（找不到 merge-base 回退 `HEAD`），因此分支上已 commit 的改动同样可见；外加 `git ls-files --others --exclude-standard` 未跟踪非二进制文本前 80 行，总截断 80,000 字符；并行 Worker 各 worktree 分段标注）⑤ 测试/命令事实（`session::validate_session_path` 校验 JSONL 归属后 `extract_task_facts` 提取的 `commands` 最近 30 条、工具 `is_error` 的 `error_excerpt` 摘录与错误计数，**绝不传 `final_assistant_text` 或会话思维链**；以及用户在确认卡显式勾选才运行的验证命令输出——后端用 `tokio::process::Command` **直接 exec 不经 shell**（首 token 为程序名，拒绝含重定向/管道/命令替换字符参数），`env` 仅取登录环境白名单与 PATH/HOME，`process_group(0)` 超时 60s 进程组 SIGKILL，stdout+stderr 合并截断 12k 字符）。模型经 `resolve_profile_for_role(&policy, "reviewer", &profiles, Some(executor_base_model_id))` 解析；若 `reviewCrossModel=true` 且池内无第二个支持工具的不同模型导致 Reviewer 与 Executor 同模型，报告如实标 `crossModelApplied=false` 并在 UI 注明。Reviewer 只输出 findings；Rust 复核 `effectivePass = review.verdict=="pass" && 无 high/medium findings`（模型嘴上说 pass 但留了高危问题不算过），Executor 才负责改代码。
   - **有界 delegate 与预算硬上限**：
     - 深度 `min(policy.maxDelegationDepth, 1)` 恒 ≤1（子任务不再派生子代理）；`maxSubtasks = min(4, policy.maxSubtasks)` 默认 4、上限 4；修复轮次 `maxFixRounds` 默认 1（clamp 0..2）。
-    - **并行 worktree Worker 仅难度 5 且用户在确认卡显式勾选「并行 worktree Worker」时才允许**（难度 <5 即使误传 true 后端/纯函数也强制归一为 false），子任务数取 Planner `suggestedSubtasks` 前 `min(maxSubtasks, 4)`（不足 2 个可并行子任务时自动退回单 Executor 串行并在 notes 说明）。Worker 通过 `handleSubmitTask` `launchMode:"worktree"` 建为真实任务（复用 `worktreePath`）；全部完成后合并汇总各 worktree diff 跑一次 Reviewer，**绝不自动 merge 回主分支**（合并留给用户在对应任务页检查确认后执行，避免自动冲突破坏代码）。
+    - **并行 worktree 自动判定（2026-12-25 修订：默认允许、系统判断、跑完自动合回主工作区但不自动 commit）**：`parallelWorkers` 配置默认 `true`，`resolve_parallel_allowed` / `resolveParallelAllowedJs` 改为系统规则（`requested` 且难度未知或 `>=3`）；`ensureExecutorsLaunched` 去掉难度 5 硬限，仅在 Planner `suggestedSubtasks`（Planner prompt 本就只收「相互独立、适合并行」的子任务）≥2 时自动创建 ≤`maxSubtasks`（≤4）个 worktree Worker（串行逐个创建防同毫秒 taskId 撞车与 git 锁竞争），不足 2 个自动退回单 Executor 本地执行。Worker 可在自己 worktree 分支内 commit（便于 Reviewer diff 完整），但不得 push 或合并其他分支。
+    - **跑完自动工作区合并（不动主分支 HEAD、不产生 commit）**：当协同进入 `done`（审查通过或达到最大修复轮收尾）或用户点「保留现场并结束」时，自动调用后端 `worktree_merge_to_workspace` 把各 worktree 改动合入主项目工作区：
+      - 在主仓当前 `HEAD`（记为 `main_head`）下，对每个 worktree 先执行 `git add -N -- .`（intent-to-add 让未跟踪新文件进入 diff，**不创建任何 commit**），再取 `git diff --binary --full-index <merge-base HEAD main_head>`（回退 `main_head`）——同时覆盖分支上已 commit 的改动与未 commit 改动；
+      - 主仓用 `git apply --check` 预检通过后才 `git apply`（**不传 `--reject` / `--index` / `--3way`**，git 默认全有或全无原子写入工作区，不动暂存区、不动 `HEAD`、不 commit）；冲突补丁原子失败、主工作区零残留，对应 worktree 原样保留并在 `statusNote` 汇总里列明；
+      - 已合入 patch 的 sha256 记入私有状态文件 `~/.nezha/worktree-sync/merged-<projectId>.json`（0600），重复触发幂等跳过不重复 apply；
+      - `CollabRunner` 把合并摘要追加到 `statusNote` 展示在底部 `CollabStatusBanner`（明示「已自动合入工作区（未 commit），说『提交』我再提交」）。
+    - **用户说「提交」才自动 commit + 合并收尾（`worktree_commit_and_merge` + `parseCommitIntent`）**：
+      - `parseCommitIntent(text)` 仅匹配**整句短指令**（去标点空白后 ≤16 字且匹配 `^(帮我|帮忙|麻烦|请|现在|直接|可以)?(提交|commit)(一下|代码|改动|所有改动|并合并|合并|到本地)?(吧|啊|呀)?$` 等），明确排除含「不要/别/先不」或长句含「提交按钮报错」之类的正常需求，绝不劫持对话；
+      - 命中后在 `useDispatcher.submit` 前拦截（不发给任何 Claude PTY），调后端 `worktree_commit_and_merge`：先合并尚未合入的 worktree 补丁到主工作区 → `git add -A` → 用 fast 档 `run_headless_assist`（25s、max_budget $0.2、`--output-format text`）根据 `git diff --cached --stat` 生成单行 ≤72 字 commit message（失败回落确定性中文 message）→ 写临时 message 文件用 `git commit -F <file>` 提交；
+      - 提交成功后，**仅对**满足「工作树相对新 HEAD 无差异（`git diff --quiet <newHead>`）且无未跟踪非忽略文件（`git ls-files --others --exclude-standard` 为空）」的 worktree 执行 `git worktree remove --force` 与 `git branch -D`（确保零代码丢失），前端据此标记对应任务 `worktreeDiscarded`；用户说「提交并合并」同样走此闭环。
     - 三维预算：时间 `maxDurationMinutes`（默认 30，clamp 5..120）、总 token `maxTotalTokens`（默认 1,500,000，clamp 20万..1000万，取自 `analytics::parse_session_metrics_cached(session_path).total_tokens` 真实会话 usage 汇总）与估算成本软上限 `maxEstimatedCostUsd`（默认 $5，clamp 0.5..50，UI 明示按 $5/1M 混合价折算的估算口径）。任一预算在阶段切换点耗尽即进入 **`paused_budget`** 暂停问用户（不静默继续），提供「追加预算继续」（时间 +20min / token +100万 / 修复轮 +1 或重置本阶段预算窗口）/「按当前进度结束」（直接收尾 `done` 保留所有成果与 findings）/「取消协同」（调 `cancel_task` 停止仍在跑的协同任务）。
   - **Executor 完成判定（适配 `docs/状态机.md` 与 spawn 即 idle）**：纯函数 `evaluateExecutorTurn` 要求先观察到 `running`/`pending`（或超过 45s 宽限且已有会话 JSONL 非空）后，再连续观察到非运行态（`idle`/`awaiting_review`/`done`）持续 ≥4s 才判本轮结束；`failed` 且从未跑起来则判失败停止并保留现场。每轮判定参数注入时钟可单测。
   - **父子任务分组可见与不改 `Task` DTO**：不改 `storage::Task` 字段（保护 `dto_fields_match_frontend_task`），`CollabRunRecord`（含 `parentTaskId`/`executorTaskId`/`workerTaskIds` 与阶段、预算、计划、各轮 review 摘要）落 `~/.nezha/collab/runs/<runId>.json`（0600 原子写），前端底部 `CollabStatusBanner` 与确认卡内「历史与进行中的协同」列表展示分组 chips，点任一子任务/主任务 chip 即跳转对应真实会话；App 重启后可从 `collab_list_runs` 恢复历史记录（重启后处于运行阶段的旧协同标为 `paused_budget` 附原因「应用重启中断自动编排，可手动查看任务或重新发起」，不盲目重复启动 PTY）。任务级挂载的能力在 Executor/Worker 真实任务启动时照常生效（复用 `App.tsx` 同一 `invokeRunTask`/`invokeResumeTask` 链路）。

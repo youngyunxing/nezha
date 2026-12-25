@@ -1196,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_run_for_save_enforces_parallel_difficulty_gate_and_limits() {
+    fn sanitize_run_for_save_enforces_parallel_system_rule_and_limits() {
         let mut r = CollabRunRecord {
             run_id: "run_ok".into(),
             project_id: "p1".into(),
@@ -1227,10 +1227,12 @@ mod tests {
             used_total_tokens: 0,
         };
         let clean = sanitize_run_for_save(r.clone()).unwrap();
-        assert!(!clean.parallel_workers, "difficulty 4 parallel_workers forced off on save");
+        assert!(clean.parallel_workers, "difficulty 4 parallel_workers allowed by system rule on save");
         assert_eq!(clean.limits.max_subtasks, 4);
         assert_eq!(clean.limits.max_fix_rounds, 2);
 
+        r.difficulty = Some(2);
+        assert!(!sanitize_run_for_save(r.clone()).unwrap().parallel_workers, "difficulty <=2 parallel off");
         r.difficulty = Some(5);
         assert!(sanitize_run_for_save(r).unwrap().parallel_workers);
     }

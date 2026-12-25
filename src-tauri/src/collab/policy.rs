@@ -34,9 +34,10 @@ pub(crate) fn sanitize_limits(
     }
 }
 
-/// 并行 worktree Worker 仅允许难度 5 且显式请求（PRD §7.3 / Step 13 护栏）。
+/// 并行 worktree 自动判定（2026-12-25 全自动修订）：默认允许，由系统按难度与子任务数量决定。
+/// 难度未知（由 Planner 判断）或 ≥3 时允许进入候选；真正建 worktree 还需 Planner 给出 ≥2 个相互独立子任务。
 pub(crate) fn resolve_parallel_allowed(difficulty: Option<u32>, requested: bool) -> bool {
-    requested && difficulty.unwrap_or(0) >= 5
+    requested && difficulty.map(|d| d >= 3).unwrap_or(true)
 }
 
 /// Reviewer 有效性硬复核：模型 verdict 为 pass 且不存在 high/medium findings 才算真正通过。
@@ -141,7 +142,10 @@ mod tests {
         assert_eq!(effective_max_depth(5), 1);
 
         assert!(resolve_parallel_allowed(Some(5), true));
-        assert!(!resolve_parallel_allowed(Some(4), true), "difficulty 4 never parallel workers");
+        assert!(resolve_parallel_allowed(Some(4), true), "difficulty 4 allowed to parallel when requested");
+        assert!(resolve_parallel_allowed(Some(3), true));
+        assert!(resolve_parallel_allowed(None, true), "unknown difficulty decided by planner subtasks");
+        assert!(!resolve_parallel_allowed(Some(2), true), "trivial difficulty <=2 stays single executor");
         assert!(!resolve_parallel_allowed(Some(5), false));
 
         let l = sanitize_limits(99, 10, 1, 10, -3.0);

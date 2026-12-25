@@ -16,6 +16,8 @@ export interface UseCollabWorkflowArgs {
   }) => Promise<string | null>;
   resumeTaskWithPrompt: (task: Task, prompt: string) => Promise<boolean>;
   jumpToTask: (projectId: string, taskId: string) => void;
+  /** 协同结束自动把工作区改动合入主项目工作区（不 commit） */
+  mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[] }) => Promise<{ summary: string }>;
 }
 
 export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
@@ -50,6 +52,10 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
           getProjects: () => argsRef.current.projects,
           submitNewTask: (input) => argsRef.current.submitNewTask(input),
           resumeTaskWithPrompt: (task, prompt) => argsRef.current.resumeTaskWithPrompt(task, prompt),
+          mergeWorktreesToWorkspace: (a) =>
+            argsRef.current.mergeWorktreesToWorkspace
+              ? argsRef.current.mergeWorktreesToWorkspace(a)
+              : Promise.resolve({ summary: "" }),
           cancelTask: async (task) => {
             const project = argsRef.current.projects.find((p) => p.id === task.projectId);
             await invoke("cancel_task", {

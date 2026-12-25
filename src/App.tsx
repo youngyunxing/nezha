@@ -50,7 +50,8 @@ import { normalizeProjectAvatar } from "./projectAvatar";
 import { useTerminalManager } from "./hooks/useTerminalManager";
 import { useDispatcher } from "./hooks/useDispatcher";
 import { useCollabWorkflow } from "./hooks/useCollabWorkflow";
-import { CollabConfirmDialog } from "./components/collab/CollabConfirmDialog";
+import type { WorkspaceMergeReport, CommitMergeReport } from "./types";
+import { matchProjectMention } from "./utils/collabLogic";
 import { CollabStatusBanner } from "./components/collab/CollabStatusBanner";
 import type { DispatchCreateTaskInput, ViewSnapshot } from "./utils/dispatchExecutor";
 import { DispatcherBanner } from "./components/dispatcher/DispatcherBanner";
@@ -2127,22 +2128,7 @@ function App() {
     [showToast],
   );
 
-  const dispatcher = useDispatcher({
-    tasks,
-    projects,
-    activeProjectId: activeProject?.id ?? null,
-    userNavEpochRef,
-    getCurrentView: getDispatchCurrentView,
-    navigateToTask: navigateToDispatchTask,
-    restoreView: restoreDispatchView,
-    markTaskRead,
-    resumeWithPrompt: resumeDispatchTask,
-    createTask: createDispatchTask,
-    forkTask: forkDispatchTask,
-    notify: notifyDispatch,
-  });
-
-  // Step 13：多模型协同编排（Executor/Worker 复用 handleSubmitTask / resumeDispatchTask 真实任务通道）
+  // Step 13：多模型协同编排（默认开启；Executor/Worker 复用 handleSubmitTask / resumeDispatchTask 真实任务通道）
   const collab = useCollabWorkflow({
     tasks,
     projects,
@@ -2163,8 +2149,85 @@ function App() {
         modelId: input.modelId ?? undefined,
       });
     },
-    resumeTaskWithPrompt: (task, prompt) => resumeDispatchTask(task, prompt),
+    // 修复轮允许后台窗口自动恢复（全自动闭环），resumeDispatchTask 内部在非桌面通道语义下不抢屏/由 collab banner 展示
+    resumeTaskWithPrompt: (task, prompt) => resumeDispatchTask(task, prompt, undefined, true),
     jumpToTask: (projectId, taskId) => navigateToDispatchTask(projectId, taskId),
+    mergeWorktreesToWorkspace: async ({ projectId, taskIds }) => {
+      const r = await invoke<WorkspaceMergeReport>("worktree_merge_to_workspace", { projectId, taskIds });
+      return { summary: r.summary };
+    },
+  });
+
+  async function handleAutoCollabRequest(a: {
+    decision: import("./types").RouteDecision;
+    prompt: string;
+    modelId?: string;
+  }): Promise<boolean> {
+    const project = projectsRefForDispatch.current.find((p) => p.id === a.decision.projectId);
+    if (!project || !a.prompt.trim()) return false;
+    const d = a.decision;
+    const executorModelId = a.modelId ?? d.modelId ?? null;
+    // startFromConfirm 直接启动 runner 并展示底部进度卡，不弹预算确认窗
+    collab.startFromConfirm({
+      projectId: project.id,
+      objective: a.prompt,
+      originalPrompt: a.prompt,
+      difficulty: d.difficulty ?? null,
+      limits: {
+        maxSubtasks: 4,
+        maxFixRounds: 1,
+        maxDurationMinutes: 30,
+        maxTotalTokens: 1_500_000,
+        maxEstimatedCostUsd: 5,
+      },
+      parallelWorkers: true,
+      verifyCommand: null,
+      allowVerify: false,
+      modelId: executorModelId,
+      permissionMode: "full_access",
+    });
+    return true;
+  }
+
+  async function handleNaturalLanguageCommit(text: string): Promise<boolean> {
+    const mentioned = matchProjectMention(text, projectsRefForDispatch.current);
+    const project =
+      mentioned ??
+      projectsRefForDispatch.current.find((p) => p.id === activeProject?.id) ??
+      (projectsRefForDispatch.current.length === 1 ? projectsRefForDispatch.current[0] : undefined);
+    if (!project) {
+      showToast("请先切到目标项目（或在句子里 @项目名）再说「提交」，避免提交错仓库。", "warning");
+      return true;
+    }
+    try {
+      const res = await invoke<CommitMergeReport>("worktree_commit_and_merge", {
+        projectId: project.id,
+        taskIds: null,
+        message: null,
+      });
+      showToast(res.summary, res.committed ? "success" : "warning");
+      for (const tid of res.removedTaskIds) markTaskWorktreeDiscarded(tid);
+    } catch (e) {
+      showToast(`自动提交未成功：${String(e)}`, "error");
+    }
+    return true;
+  }
+
+  const dispatcher = useDispatcher({
+    tasks,
+    projects,
+    activeProjectId: activeProject?.id ?? null,
+    userNavEpochRef,
+    getCurrentView: getDispatchCurrentView,
+    navigateToTask: navigateToDispatchTask,
+    restoreView: restoreDispatchView,
+    markTaskRead,
+    resumeWithPrompt: resumeDispatchTask,
+    createTask: createDispatchTask,
+    forkTask: forkDispatchTask,
+    notify: notifyDispatch,
+    autoCollab: handleAutoCollabRequest,
+    commitAndMerge: handleNaturalLanguageCommit,
   });
 
   // 头像外观(缩写 / 颜色去重)按全量 projects 解析一次,供各处 ProjectAvatar 读取。
@@ -2263,21 +2326,6 @@ function App() {
         onDelete={handleDeletePreset}
       />
 
-      <CollabConfirmDialog
-        open={collab.confirmOpen}
-        prefillPrompt={collab.confirmPrefill.prompt}
-        projectIdHint={collab.confirmPrefill.projectIdHint}
-        activeProjectId={activeProject?.id ?? null}
-        projects={projects}
-        runs={collab.runs}
-        onClose={collab.closeConfirm}
-        onStart={(cfg) => {
-          dispatcher.setOpen(false);
-          dispatcher.setDraft("");
-          collab.startFromConfirm(cfg);
-        }}
-        onShowRun={collab.showRunInBanner}
-      />
       <CollabStatusBanner
         run={collab.bannerRun}
         visible={collab.bannerVisible}

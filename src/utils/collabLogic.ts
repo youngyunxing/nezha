@@ -158,7 +158,7 @@ export function buildWorkerPrompt(
   return (
     `你是并行 Worker 之一，当前位于独立 git worktree（你的任务工作目录）。\n【总体背景】\n${objective}\n\n` +
     `【分配给你的子任务：${sub.title}】\n${sub.prompt}\n${sub.filesHint ? `参考范围：${sub.filesHint}\n` : ""}\n` +
-    `要求：只完成本子任务范围，运行相关验证；完成后在当前 worktree 分支本地 git commit（不要 push、不要合并其他分支），以便 Reviewer 与后续人工合并。`
+    `要求：只完成本子任务范围并运行相关验证；可在当前 worktree 分支本地 git commit 以便独立 Reviewer 审查（不要 push、不要合并其他分支）；主工作区合并由系统自动处理，是否提交主分支由用户决定。`
   );
 }
 
@@ -233,7 +233,7 @@ export function resolveResumeStage(run: CollabRunRecord): CollabActiveStage {
 }
 
 export function resolveParallelAllowedJs(difficulty: number | null | undefined, requested: boolean): boolean {
-  return requested && (difficulty ?? 0) >= 5;
+  return requested && (difficulty == null || difficulty >= 3);
 }
 
 export function makeInitialRunRecord(

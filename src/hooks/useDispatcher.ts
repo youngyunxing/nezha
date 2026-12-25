@@ -10,6 +10,7 @@ import type {
   Task,
 } from "../types";
 import { isDispatcherToggleShortcut } from "../shortcuts";
+import { parseCommitIntent } from "../utils/nlIntent";
 import {
   DispatchExecutor,
   type DispatchCreateTaskInput,
@@ -31,6 +32,10 @@ export interface UseDispatcherArgs {
   createTask: (input: DispatchCreateTaskInput) => Promise<string | null>;
   forkTask: (sourceTaskId: string, name: string) => Promise<string | null>;
   notify: (message: string, tone: "success" | "warning" | "error" | "info") => void;
+  /** 多模型协同默认开启：自然语言/复杂需求自动进入协同（返回 true 表示已接管） */
+  autoCollab?: (args: { decision: RouteDecision; prompt: string; modelId?: string }) => Promise<boolean>;
+  /** 用户自然语言说「提交」时自动 commit 并合并收尾（拦截后不发给 Claude） */
+  commitAndMerge?: (text: string) => Promise<boolean>;
 }
 
 export interface UseDispatcherResult {
@@ -95,6 +100,14 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
       sendFeedback: (requestId, correction) =>
         invoke("dispatcher_feedback", { requestId, correction }),
       notify: (message, tone) => argsRef.current.notify(message, tone),
+      autoCollab: async (a) => {
+        if (!argsRef.current.autoCollab) return false;
+        try {
+          return await argsRef.current.autoCollab(a);
+        } catch {
+          return false;
+        }
+      },
     }),
     [],
   );
@@ -195,6 +208,19 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     async (text?: string) => {
       const content = (text ?? draft).trim();
       if (!content || executor.getSnapshot().phase === "routing") return;
+
+      // 用户说「提交」→ 自动 commit + 合并 worktree 收尾，绝不把这句指令发给 Claude 去改代码
+      if (parseCommitIntent(content)) {
+        if (!argsRef.current.commitAndMerge) return;
+        try {
+          await argsRef.current.commitAndMerge(content);
+          setDraft("");
+        } catch (err) {
+          argsRef.current.notify(`自动提交失败：${String(err)}`, "error");
+        }
+        return;
+      }
+
       const hint = argsRef.current.activeProjectId;
       setDraft("");
       await executor.submitPrompt(content, hint, "desktop");

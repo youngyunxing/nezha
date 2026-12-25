@@ -345,18 +345,22 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
     expect(done.reviews).toHaveLength(1);
   });
 
-  test("并行 Worker：难度 4 强制关闭；难度 5 顺序建 3 个 worktree 任务并汇总一次审查", async () => {
+  test("并行 Worker 自动判定：难度 ≤2 关闭；难度 ≥3 由 Planner 子任务决定，跑完自动合入主工作区（不 commit）", async () => {
     const h4 = makeHarness();
-    const id4 = h4.runner.startRun({ ...baseStart, difficulty: 4, parallelWorkers: true });
+    const id4 = h4.runner.startRun({ ...baseStart, difficulty: 2, parallelWorkers: true });
     expect(h4.runner.getRun(id4)!.parallelWorkers).toBe(false);
     h4.runner.finishRunNow(id4);
 
     const h5 = makeHarness({ completeAfterSleeps: 4 });
     (h5.io.runPlanner as ReturnType<typeof vi.fn>).mockResolvedValueOnce(makePlan(3));
-    const runId = h5.runner.startRun({ ...baseStart, difficulty: 5, parallelWorkers: true });
+    const mergeSpy = vi.fn(async (args: { projectId: string; taskIds: string[] }) => ({
+      summary: `已自动合入 ${args.taskIds.length} 项子任务改动到主工作区（未 commit）`,
+    }));
+    h5.callbacks.mergeWorktreesToWorkspace = mergeSpy;
+    const runId = h5.runner.startRun({ ...baseStart, difficulty: 4, parallelWorkers: true });
     await settle();
 
-    const run = h5.runner.getRun(runId)!;
+    let run = h5.runner.getRun(runId)!;
     expect(run.parallelWorkers).toBe(true);
     expect(run.workerTaskIds).toHaveLength(3);
     expect(h5.submittedInputs).toHaveLength(3);
@@ -365,6 +369,12 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
     const reviewArgs = (h5.io.runReviewer as ReturnType<typeof vi.fn>).mock.calls[0][0] as { input: { worktreeRoots: string[] } };
     expect(reviewArgs.input.worktreeRoots).toHaveLength(3);
     expect(run.stage).toBe("done");
+
+    await settle();
+    run = h5.runner.getRun(runId)!;
+    expect(mergeSpy).toHaveBeenCalledTimes(1);
+    expect(mergeSpy.mock.calls[0][0]).toEqual({ projectId: "p1", taskIds: run.workerTaskIds });
+    expect(run.statusNote).toContain("已自动合入 3 项子任务改动到主工作区（未 commit）");
   });
 
   test("取消协同后迟到的 Planner 返回被 stale 令牌丢弃，绝不复活运行", async () => {

@@ -20,6 +20,7 @@ import {
   QUEUE_MAX_AGE_MS,
   resolveModelIdForDispatch,
 } from "./dispatchExec";
+import { decideWorkflowMode, hasExplicitModelCommand, parseModelIntent } from "./nlIntent";
 
 export interface ViewSnapshot {
   projectId: string | null;
@@ -90,6 +91,8 @@ export interface DispatcherDeps {
   recordExecution: (input: RecordExecutionInput) => Promise<unknown>;
   sendFeedback: (requestId: string, correction: string) => Promise<unknown>;
   notify: (message: string, tone: "success" | "warning" | "error" | "info") => void;
+  /** 默认开启的自动多模型协同入口：返回 true 表示已由协同接管该需求，不再走单会话派发 */
+  autoCollab?: (args: { decision: RouteDecision; prompt: string; modelId?: string }) => Promise<boolean>;
 }
 
 const DEFAULT_TIMING: DispatchTiming = {
@@ -321,8 +324,48 @@ export class DispatchExecutor {
       this.patchChannel(ctx, { phase: "confirm", lastMessage: "请输入具体的需求内容（不能只写指令前缀）。", lastTone: "warning" });
       return;
     }
+    // 自然语言模型指定优先（无需命令）：解析「用 Kimi / DeepSeek / 高级 / 快速模型」等大白话
+    const policy = this.deps.getModelPolicy();
+    const nlModel = parseModelIntent(rawPrompt, policy);
+    const modelIdOverride =
+      nlModel.modelId ?? (nlModel.tier ? resolveModelIdForDispatch({ modelTier: nlModel.tier }, policy) : undefined);
+
+    // 多模型协同默认开启：自然语言指定模型/直接改优先走单执行；明确要求协同或复杂新建需求自动进协同（预算内免确认）
+    if (this.deps.autoCollab) {
+      const wf = decideWorkflowMode({
+        text: rawPrompt,
+        difficulty: d.difficulty,
+        risk: d.risk,
+        action: d.action,
+        hasCommandModel: hasExplicitModelCommand(rawPrompt),
+        policy,
+      });
+      if (wf.mode === "collab" && (!ctx.userConfirmed || wf.forcedByUser)) {
+        const collabPid = d.projectId && this.deps.getProjects().some((p) => p.id === d.projectId) ? d.projectId : null;
+        if (collabPid) {
+          const accepted = await this.deps
+            .autoCollab({
+              decision: { ...d, projectId: collabPid },
+              prompt: clean,
+              modelId: modelIdOverride,
+            })
+            .then(Boolean, () => false);
+          if (accepted) {
+            this.patchChannel(ctx, {
+              phase: "idle",
+              decision: null,
+              lastMessage: "已自动进入多模型协同（Planner 规划中，预算内自动执行与交叉审查，完成后自动合入主工作区）",
+              lastTone: "info",
+            });
+            this.notifyChannel(ctx, "已自动进入多模型协同（预算内自动跑，不弹确认框）", "info");
+            return;
+          }
+        }
+      }
+    }
+
     if (d.action === "create_new") {
-      await this.execCreateNew(d, clean, ctx);
+      await this.execCreateNew(d, clean, ctx, modelIdOverride);
       return;
     }
     if (d.action === "fork") {
@@ -334,13 +377,14 @@ export class DispatchExecutor {
       this.patchChannel(ctx, { phase: "confirm", decision: { ...d, action: "clarify", autoExecute: false, blockReason: "target_missing" } });
       return;
     }
-    await this.runOnTaskChain(tid, () => this.execTarget(tid, d, clean, ctx));
+    await this.runOnTaskChain(tid, () => this.execTarget(tid, d, clean, ctx, modelIdOverride));
   }
 
   private async execCreateNew(
     d: RouteDecision,
     clean: string,
     ctx: { startEpoch: number; prevView: ViewSnapshot; userConfirmed: boolean; channel: string },
+    modelIdOverride?: string,
   ) {
     const startedAt = this.timing.now();
     const pid = d.projectId && this.deps.getProjects().some((p) => p.id === d.projectId) ? d.projectId : null;
@@ -348,7 +392,7 @@ export class DispatchExecutor {
       this.patchChannel(ctx, { phase: "confirm", decision: { ...d, action: "clarify", autoExecute: false, blockReason: "project_unresolved" } });
       return;
     }
-    const modelId = resolveModelIdForDispatch(d, this.deps.getModelPolicy());
+    const modelId = modelIdOverride ?? resolveModelIdForDispatch(d, this.deps.getModelPolicy());
     let newTaskId: string | null = null;
     let errorMsg: string | undefined;
     try {
@@ -357,7 +401,7 @@ export class DispatchExecutor {
         prompt: clean,
         name: d.taskName,
         modelId,
-        modelTier: isValidModelTier(d.modelTier) ? d.modelTier : undefined,
+        modelTier: modelIdOverride ? undefined : isValidModelTier(d.modelTier) ? d.modelTier : undefined,
       });
     } catch (err) {
       errorMsg = String(err).slice(0, 200);
@@ -406,14 +450,21 @@ export class DispatchExecutor {
     d: RouteDecision,
     clean: string,
     ctx: { startEpoch: number; prevView: ViewSnapshot; userConfirmed: boolean; channel: string },
+    modelIdOverride?: string,
   ): Promise<void> {
     const startedAt = this.timing.now();
     const fresh = this.deps.getTasks().find((t) => t.id === tid);
     const kind = classifyTargetForContinue(fresh);
 
+    // 用户显式指定模型时，不在运行中 PTY 硬切模型（也不往 input_required 会话强贴）：改用指定模型新建任务执行
+    if (modelIdOverride && kind !== "resume" && kind !== "unavailable") {
+      await this.execCreateNew({ ...d, action: "create_new", taskId: undefined }, clean, ctx, modelIdOverride);
+      return;
+    }
+
     if (kind === "resume") {
       if (!fresh) return;
-      const modelId = resolveModelIdForDispatch(d, this.deps.getModelPolicy());
+      const modelId = modelIdOverride ?? resolveModelIdForDispatch(d, this.deps.getModelPolicy());
       let ok: boolean;
       try {
         ok = await this.deps.resumeWithPrompt(fresh, clean, modelId, ctx.channel);

@@ -327,6 +327,25 @@ export interface RecentDispatch {
   reason: string;
 }
 
+/** `worktree_merge_to_workspace` 返回（对应后端 `worktree_sync::WorkspaceMergeReport`） */
+export interface WorkspaceMergeReport {
+  applied: string[];
+  skippedAlready: string[];
+  skippedEmpty: string[];
+  conflicted: Array<{ taskId: string; branch: string; reason: string }>;
+  summary: string;
+}
+
+/** `worktree_commit_and_merge` 返回（对应后端 `worktree_sync::CommitMergeReport`） */
+export interface CommitMergeReport {
+  committed: boolean;
+  commitHash?: string | null;
+  message: string;
+  mergedSummary: string;
+  removedTaskIds: string[];
+  summary: string;
+}
+
 /** `dispatcher_record_execution` 输入（对应后端 `RecordExecutionInput`） */
 export interface RecordExecutionInput {
   requestId: string;
