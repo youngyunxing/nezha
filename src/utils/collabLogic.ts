@@ -261,6 +261,39 @@ export function sanitizeSteerActionsJs(
   return out.slice(0, 8);
 }
 
+/**
+ * 幂等迁移已有协同子任务归属（2026-12-26 用户拍板迁移已有协同会话）：
+ * 按 `runs` 中 `executorTaskId`/`workerTaskIds` 权威清单，为非 cancelled run 的成员任务补齐 `collabRunId`/`collabRole`。
+ * - 不碰 `deleted === true` 的软删除任务；普通非协同任务原引用保留；已是最新值的任务不新建对象（引用不变便于 React memo）；
+ * - `collabRole` 与协同卡芯片口径一致：等于 `executorTaskId` 标 `"executor"`，其余并行成员标 `"worker"`。
+ */
+export function migrateCollabTaskOwnership(
+  tasks: readonly Task[],
+  runs: readonly CollabRunRecord[],
+): { nextTasks: Task[]; changedIds: string[] } {
+  const byTask = new Map<string, { runId: string; role: "executor" | "worker" }>();
+  for (const r of runs) {
+    if (r.stage === "cancelled") continue;
+    const workerIds = (r.workerTaskIds ?? []).filter(Boolean);
+    const execId = r.executorTaskId;
+    const allIds = Array.from(new Set([...(execId ? [execId] : []), ...workerIds]));
+    for (const id of allIds) {
+      byTask.set(id, { runId: r.runId, role: id === execId ? "executor" : "worker" });
+    }
+  }
+  if (byTask.size === 0) return { nextTasks: [...tasks], changedIds: [] };
+  const changedIds: string[] = [];
+  const nextTasks = tasks.map((t) => {
+    if (t.deleted) return t;
+    const target = byTask.get(t.id);
+    if (!target) return t;
+    if (t.collabRunId === target.runId && t.collabRole === target.role) return t;
+    changedIds.push(t.id);
+    return { ...t, collabRunId: target.runId, collabRole: target.role };
+  });
+  return { nextTasks, changedIds };
+}
+
 /** 远程（微信/飞书）「给协同说…」要对话的协同 run：优先最近活跃的（活跃/暂停/失败），没有活跃则取最近一条未取消记录（done 也可继续指挥）。 */
 export function pickCollabRunForRemoteSteer(runs: readonly CollabRunRecord[]): CollabRunRecord | null {
   const candidates = runs.filter((r) => r.stage !== "cancelled");

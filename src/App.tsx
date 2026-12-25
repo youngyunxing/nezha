@@ -51,7 +51,12 @@ import { useTerminalManager } from "./hooks/useTerminalManager";
 import { useDispatcher } from "./hooks/useDispatcher";
 import { useCollabWorkflow } from "./hooks/useCollabWorkflow";
 import type { WorkspaceMergeReport, CommitMergeReport } from "./types";
-import { collabStageLabel, matchProjectMention, pickCollabRunForProject } from "./utils/collabLogic";
+import {
+  collabStageLabel,
+  matchProjectMention,
+  pickCollabRunForProject,
+  migrateCollabTaskOwnership,
+} from "./utils/collabLogic";
 import { CollabStatusBanner } from "./components/collab/CollabStatusBanner";
 import type { DispatchCreateTaskInput, ViewSnapshot } from "./utils/dispatchExecutor";
 import { DispatcherBanner } from "./components/dispatcher/DispatcherBanner";
@@ -308,6 +313,7 @@ function App() {
   );
   const [projects, setProjects] = useState<Project[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [startupTasksReady, setStartupTasksReady] = useState(false);
   // 终端管理器要在回调里读最新的任务表（判断任务在不在跑、属于哪个项目）
   const tasksRef = useRef<Task[]>([]);
   // 启动自动恢复的任务：恢复期间后端发来的 pending/idle 只是生命周期，不是用户新活动，
@@ -783,6 +789,7 @@ function App() {
       }
 
       setTasks(nextTasks);
+      setStartupTasksReady(true);
       const touchedProjectIds = new Set(changedProjectIds);
       startupRestore.forEach((item) => touchedProjectIds.add(item.task.projectId));
       touchedProjectIds.forEach((projectId) => {
@@ -2189,6 +2196,21 @@ function App() {
       return { summary: r.summary };
     },
   });
+
+  // 已有协同子任务归属一次性迁移（2026-12-26 拍板）：启动任务加载完且协同 runs 拉取完成后幂等补齐 collabRunId/collabRole 并写盘
+  const collabMigrationDoneRef = useRef(false);
+  useEffect(() => {
+    if (!startupTasksReady || !collab.hydrated || collabMigrationDoneRef.current) return;
+    collabMigrationDoneRef.current = true;
+    const { nextTasks, changedIds } = migrateCollabTaskOwnership(tasksRef.current, collab.runs);
+    if (changedIds.length === 0) return;
+    setTasks(nextTasks);
+    const changedSet = new Set(changedIds);
+    const projIds = Array.from(new Set(nextTasks.filter((t) => changedSet.has(t.id)).map((t) => t.projectId)));
+    for (const pid of projIds) {
+      persistProjectTasksQuietly(pid, nextTasks);
+    }
+  }, [startupTasksReady, collab.hydrated, collab.runs]);
 
   async function handleAutoCollabRequest(a: {
     decision: import("./types").RouteDecision;

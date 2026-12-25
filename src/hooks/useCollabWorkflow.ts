@@ -176,6 +176,7 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
   const [collapsedIds, setCollapsedIds] = useState<string[]>([]);
 
   // 首次挂载加载落盘历史（活跃编排中断的会被标为暂停待确认，绝不自动重拉 PTY）
+  const [hydrated, setHydrated] = useState(false);
   useEffect(() => {
     let alive = true;
     invoke<CollabRunRecord[]>("collab_list_runs", { limit: 30 })
@@ -183,7 +184,10 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
         if (!alive) return;
         runner.hydrate(Array.isArray(list) ? list : []);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setHydrated(true);
+      });
     return () => {
       alive = false;
     };
@@ -210,6 +214,7 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
 
   return {
     runs,
+    hydrated,
     collapsedIds,
     expandRun,
     collapseRun,
