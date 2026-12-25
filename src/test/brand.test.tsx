@@ -1,6 +1,6 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, test } from "vitest";
-import { APP_BRAND_EN, APP_BRAND_TAGLINE, APP_BRAND_ZH } from "../constants/brand";
+import { APP_BRAND_EN, APP_BRAND_NAME, APP_BRAND_TAGLINE, APP_BRAND_ZH } from "../constants/brand";
 import { ProjectDrawer } from "../components/ProjectDrawer";
 import { I18nProvider } from "../i18n";
 import tauriConf from "../../src-tauri/tauri.conf.json";
@@ -16,27 +16,28 @@ afterEach(() => {
   localStorage.removeItem("nezha:rail-collapsed");
 });
 
-describe("Step 15 品牌「分流」与方向 A 换标护栏", () => {
+describe("品牌「Flow Router（分流）」与方向 A 换标护栏", () => {
   test("tauri.conf.json、index.html、brand 常量与 i18n 显示名同步，bundle id 与 PNG 图标护栏不变", () => {
-    expect(tauriConf.productName).toBe(APP_BRAND_ZH);
-    expect(tauriConf.productName).toBe("分流");
-    expect(tauriConf.app.windows[0].title).toBe(APP_BRAND_ZH);
+    expect(tauriConf.productName).toBe(APP_BRAND_NAME);
+    expect(tauriConf.productName).toBe("Flow Router");
+    expect(tauriConf.app.windows[0].title).toBe(APP_BRAND_NAME);
     expect(tauriConf.identifier).toBe("com.hanshutx.nezha");
     expect(tauriConf.bundle.icon.every((p: string) => p.endsWith(".png"))).toBe(true);
 
-    expect(indexHtml).toContain("<title>分流</title>");
+    expect(indexHtml).toContain("<title>Flow Router</title>");
     expect(indexHtml).toContain('href="/fenliu-logo.svg"');
     expect(indexHtml).not.toContain("/vite.svg");
 
-    expect(APP_BRAND_EN).toBe("Fenliu");
+    expect(APP_BRAND_ZH).toBe("分流");
+    expect(APP_BRAND_EN).toBe("Flow Router");
     expect(APP_BRAND_TAGLINE).toContain("分流");
-    expect(i18nSrc).toContain(`"brand.name": "${APP_BRAND_ZH}"`);
+    expect(i18nSrc).toContain(`"brand.name": "${APP_BRAND_NAME}"`);
     expect(i18nSrc).toContain(`"brand.nameEn": "${APP_BRAND_EN}"`);
 
     expect(pubSvg).toContain("#2D67F2");
     expect(pubSvg.trim()).toBe(srcSvg.trim());
-    expect(readmeZh).toContain("分流（Fenliu）");
-    expect(readmeEn).toContain("Fenliu (分流)");
+    expect(readmeZh).toContain("Flow Router（分流）");
+    expect(readmeEn).toContain("Flow Router (分流)");
   });
 
   function renderDrawer() {
@@ -72,13 +73,13 @@ describe("Step 15 品牌「分流」与方向 A 换标护栏", () => {
     );
   }
 
-  test("项目栏展开态顶部显示「分流 Fenliu」品牌标，收起态只留方向 A 图标", () => {
+  test("项目栏展开态顶部显示「Flow Router 分流」品牌标，收起态只留方向 A 图标", () => {
     localStorage.removeItem("nezha:rail-collapsed");
     const first = renderDrawer();
     const header = screen.getByTestId("rail-brand-header");
+    expect(header.textContent).toContain("Flow Router");
     expect(header.textContent).toContain("分流");
-    expect(header.textContent).toContain("Fenliu");
-    expect(screen.getByAltText("分流").getAttribute("src")).toBeTruthy();
+    expect(screen.getByAltText("Flow Router").getAttribute("src")).toBeTruthy();
     first.unmount();
 
     localStorage.setItem("nezha:rail-collapsed", "true");
@@ -86,6 +87,6 @@ describe("Step 15 品牌「分流」与方向 A 换标护栏", () => {
     const drawer = second.container.querySelector(".rail-drawer");
     expect(drawer?.getAttribute("data-collapsed")).toBe("true");
     expect(screen.getByTestId("rail-brand-header")).toBeTruthy();
-    expect(screen.getByAltText("分流")).toBeTruthy();
+    expect(screen.getByAltText("Flow Router")).toBeTruthy();
   });
 });

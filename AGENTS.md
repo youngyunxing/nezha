@@ -15,10 +15,10 @@
 
 ## 项目概述
 
-**分流（Fenliu）**（原名 Nezha / 哪吒的个人 fork，显示名自 Step 15 起改为「分流」，英文副名 `Fenliu`）是一款面向 AI 编程智能体（Claude Code）的桌面工作台与统一入口：所有需求从统一入口（`⌘K`）进来，**按事分流到会话**（新建 / 唤醒 / 续聊 / 分叉），**按难度分流到模型**（默认两档：基础/快速 DeepSeek 与高级/复杂 Kimi），并在会话之上提供自我记忆（worklog、错误指纹、规则沉淀与 Hook 按需注入、`CLAUDE.md` 托管区块）、能力自给（本机/外部 Skill 与 MCP 发现、G0/G1/G2 安全审计、安装回滚、task 级按需挂载与 AI 生成 Skill）、活文档与 Insights 复盘、有界多模型协同（Plan → Execute → 交叉 Review）与飞书长连接远程入口。
+**Flow Router（分流）**（原名 Nezha / 哪吒的个人 fork，主显示名 `Flow Router`，中文副标「分流」）是一款面向 AI 编程智能体（Claude Code）的桌面工作台与统一入口：所有需求从统一入口（`⌘K`）进来，**按事分流到会话**（新建 / 唤醒 / 续聊 / 分叉），**按难度分流到模型**（默认两档：基础/快速 DeepSeek 与高级/复杂 Kimi），并在会话之上提供自我记忆（worklog、错误指纹、规则沉淀与 Hook 按需注入、`CLAUDE.md` 托管区块）、能力自给（本机/外部 Skill 与 MCP 发现、G0/G1/G2 安全审计、安装回滚、task 级按需挂载与 AI 生成 Skill）、活文档与 Insights 复盘、有界多模型协同（Plan → Execute → 交叉 Review）与飞书长连接远程入口。
 
 **品牌护栏（红线，不可因改名破坏）**：
-- 显示名 = `productName: "分流"` / 窗口标题 `"分流"` / `CFBundleDisplayName` 与 `CFBundleName` `"分流"` / UI 左上角品牌标「分流」；
+- 主显示名 = `productName: "Flow Router"` / 窗口标题 `"Flow Router"` / `CFBundleDisplayName` 与 `CFBundleName` `"Flow Router"` / UI 左上角品牌标「Flow Router」（副标「分流」）；
 - **不改**：数据目录 `~/.nezha`、bundle identifier `com.hanshutx.nezha`（保护 TCC 授权与钥匙串身份）、crate/库名 `nezha` 与 `nezha_lib`、内部标识 `_nezha_managed` 与 hook 事件名；安装路径仍使用 `/Applications/NeZha.app`（保护 Dock 固定项与 TCC 路径授权）。
 
 **技术栈：** React 19 + TypeScript + Vite（前端） · Tauri 2 + Rust（桌面壳） · xterm.js（终端） · Shiki（语法高亮）
@@ -49,7 +49,7 @@ Rust 后端位于 `src-tauri/`，修改后需重启 `tauri dev`。
 | `App.tsx` | 根组件；持有所有状态（projects、tasks、buffers）及 Tauri 事件监听器 |
 | `types.ts` | TypeScript 接口的权威定义——修改数据结构时优先编辑此文件 |
 | `styles/index.ts` + `styles/*` | 模块化 CSS-in-JS 样式入口；按 layout / panels / task / terminal / dialogs / common 拆分（新增 CSS 文件如 `dispatcher.css` / `autonomy.css` / `collab.css` 在 `App.css` 顶部 `@import`，组件禁 inline `style={{}}`） |
-| `constants/brand.ts` | 品牌显示名常量（`APP_BRAND_ZH = "分流"`、`APP_BRAND_EN = "Fenliu"`）；项目栏顶部品牌头 `.rail-brand-header`（`ProjectDrawer.tsx` 内，收起态仅显示方向 A 图标 `/fenliu-logo.svg`） |
+| `constants/brand.ts` | 品牌显示名常量（`APP_BRAND_NAME`/`APP_BRAND_EN = "Flow Router"`、`APP_BRAND_ZH = "分流"`）；项目栏顶部品牌头 `.rail-brand-header`（`ProjectDrawer.tsx` 内，收起态仅显示方向 A 图标 `/fenliu-logo.svg`） |
 | `App.css` | 仅用于暗色/亮色主题的 CSS 自定义属性 |
 | `utils.ts` | UI 工具函数：路径缩短、localStorage 辅助方法 |
 | `projectAvatar.ts` | 项目头像外观解析：16 色预设色板 key、自动缩写 / 配色的同屏去重、用户自定义（颜色 / emoji / 缩写）归一化；`hooks/useProjectAppearance.tsx` 在 App 根部按全量 projects 解析一次供各处 `ProjectAvatar` 读取 |

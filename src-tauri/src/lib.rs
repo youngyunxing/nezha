@@ -375,8 +375,8 @@ mod brand_guardrail_tests {
     fn brand_display_name_changed_but_identifiers_and_data_dir_untouched() {
         let conf: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json valid json");
-        assert_eq!(conf["productName"].as_str(), Some("分流"), "productName should be 分流");
-        assert_eq!(conf["app"]["windows"][0]["title"].as_str(), Some("分流"), "window title should be 分流");
+        assert_eq!(conf["productName"].as_str(), Some("Flow Router"), "productName should be Flow Router");
+        assert_eq!(conf["app"]["windows"][0]["title"].as_str(), Some("Flow Router"), "window title should be Flow Router");
         assert_eq!(
             conf["identifier"].as_str(),
             Some("com.hanshutx.nezha"),

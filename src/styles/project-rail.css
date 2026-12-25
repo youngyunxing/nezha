@@ -149,7 +149,7 @@
 }
 
 
-/* ── 品牌头（分流 / Fenliu）：展开态显示图标+中英名，收起态 48px 宽仅居中图标 ── */
+/* ── 品牌头（Flow Router / 分流）：展开态显示图标+主名副标，收起态 48px 宽仅居中图标 ── */
 .rail-brand-header {
   display: flex;
   align-items: center;
@@ -176,16 +176,19 @@
 }
 
 .rail-brand-name {
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 700;
   color: var(--text-primary);
-  letter-spacing: 0.5px;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
 }
 
 .rail-brand-en {
   font-size: 11px;
   color: var(--text-muted);
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .rail-drawer[data-collapsed="true"] .rail-brand-header {

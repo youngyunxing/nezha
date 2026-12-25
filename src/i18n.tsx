@@ -13,8 +13,8 @@ interface I18nContextValue {
 
 const translations: Record<string, string> = {
   "appSettings.title": "应用设置",
-  "brand.name": "分流",
-  "brand.nameEn": "Fenliu",
+  "brand.name": "Flow Router",
+  "brand.nameEn": "Flow Router",
   "brand.tagline": "所有需求一个入口进来，按事分流到会话、按难度分流到模型",
   "appSettings.section.application": "应用",
   "appSettings.section.agents": "Agents",
