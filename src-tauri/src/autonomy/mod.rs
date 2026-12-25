@@ -1,5 +1,6 @@
 //! 自主能力与自我迭代后端模块（详见 `docs/autonomy-architecture.md`）。
 
+pub(crate) mod categories;
 pub(crate) mod claude_md_sync;
 pub(crate) mod docs;
 pub(crate) mod error_sig;

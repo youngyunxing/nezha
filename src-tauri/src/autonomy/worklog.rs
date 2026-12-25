@@ -978,11 +978,13 @@ pub(crate) fn register_worklog_job_handler() {
                         .collect();
                     let out = tokio::task::spawn_blocking(move || {
                         for c in &mut inputs {
-                            if c.project_id.is_none() {
-                                c.project_id = Some(proj_id.clone());
-                            }
                             if c.scope.is_none() {
                                 c.scope = Some("project".to_string());
+                            }
+                            if matches!(c.scope.as_deref(), Some("global") | Some("category")) {
+                                c.project_id = None;
+                            } else if c.project_id.is_none() {
+                                c.project_id = Some(proj_id.clone());
                             }
                             let ev = c.evidence.get_or_insert_with(Default::default);
                             if ev.worklog_ids.is_empty() {
@@ -991,6 +993,7 @@ pub(crate) fn register_worklog_job_handler() {
                         }
                         let mut all = inputs;
                         all.extend(super::rules::candidates_from_recurring_errors(&proj_id));
+                        all.extend(super::rules::candidates_from_cross_project_errors_production());
                         super::rules::consider_candidates_production(&all, &proj_id).len()
                     })
                     .await

@@ -356,13 +356,19 @@ fn rule_to_index_input(r: &Rule) -> IndexRuleInput {
     IndexRuleInput {
         id: r.id.clone(),
         statement: r.statement.clone(),
-        scope: if r.scope == "global" { "global".into() } else { "project".into() },
+        scope: match r.scope.as_str() {
+            "global" => "global".into(),
+            "category" => "category".into(),
+            _ => "project".into(),
+        },
         origin: if r.origin == "manual" { "manual".into() } else { "auto".into() },
         keywords: r.triggers.iter().map(|t| t.value.clone()).collect(),
+        category: r.category.clone(),
     }
 }
 
 /// 完整重建单个项目的托管区块 + `inject-index`（先 sync 拿最终落盘 synced ids，再排除它们构建动态索引）。
+/// `category_rules` 为与该项目技术栈分类匹配的 category 规则（只取 active 入动态索引，不进 CLAUDE.md 常驻区块）。
 pub(crate) fn rebuild_project_index_in(
     base: &Path,
     project_id: &str,
@@ -372,6 +378,7 @@ pub(crate) fn rebuild_project_index_in(
     pitfalls: &[ErrorSignatureRecord],
     inject_enabled: bool,
     native_sync_enabled: bool,
+    category_rules: &[Rule],
 ) -> Result<(), String> {
     validate_id_component(project_id)?;
     let sync = sync_project_claude_md_in(base, project_id, project_root, project_rules, native_sync_enabled, false);
@@ -390,7 +397,38 @@ pub(crate) fn rebuild_project_index_in(
             entries.push(rule_to_index_input(r));
         }
     }
+    for r in category_rules {
+        if r.status == "active" && r.scope == "category" {
+            entries.push(rule_to_index_input(r));
+        }
+    }
     let idx = build_index(project_id, &entries, pitfalls, &sync.synced_rule_ids, Local::now().timestamp_millis());
+    write_index_atomic(&path, &idx)
+}
+
+/// 分类独立索引 `inject-index/cat-<slug>.json`（≤20KB 独立预算，不含 pitfalls；0 条写空索引清陈旧文件）。
+pub(crate) fn rebuild_category_index_in(
+    base: &Path,
+    slug: &str,
+    category_rules: &[Rule],
+    inject_enabled: bool,
+) -> Result<(), String> {
+    let clean_slug = super::categories::validate_category_slug(slug)?;
+    let key = format!("cat-{clean_slug}");
+    let path = index_path_in(base, &key)?;
+    if !inject_enabled {
+        return write_index_atomic(&path, &empty_index(&key, Local::now().timestamp_millis()));
+    }
+    let entries: Vec<IndexRuleInput> = category_rules
+        .iter()
+        .filter(|r| {
+            r.status == "active"
+                && r.scope == "category"
+                && r.category.as_deref().map(|c| c == clean_slug).unwrap_or(false)
+        })
+        .map(rule_to_index_input)
+        .collect();
+    let idx = build_index(&key, &entries, &[], &HashSet::new(), Local::now().timestamp_millis());
     write_index_atomic(&path, &idx)
 }
 
@@ -477,6 +515,7 @@ mod tests {
             triggers: vec![RuleTrigger { kind: "keyword".into(), value: "build".into() }],
             scope: scope.into(),
             project_id: Some("p1".into()),
+            category: None,
             rationale: "测试依据".into(),
             evidence: RuleEvidence { worklog_ids: vec!["w1".into()], error_signatures: None, session_ids: None, user_quote: None, commit: None },
             version: 1,
@@ -530,7 +569,7 @@ mod tests {
         assert!(!sync.wrote);
         assert_eq!(fs::read_to_string(proj.join("CLAUDE.md")).unwrap(), "@AGENTS.md\n");
 
-        rebuild_project_index_in(&base, "p1", &proj.to_string_lossy(), &rules, &[], &[], true, true).unwrap();
+        rebuild_project_index_in(&base, "p1", &proj.to_string_lossy(), &rules, &[], &[], true, true, &[]).unwrap();
         let idx_raw = fs::read_to_string(index_path_in(&base, "p1").unwrap()).unwrap();
         assert!(idx_raw.contains("r_ptr"), "pointer-skipped rule falls back to dynamic index");
     }
@@ -545,14 +584,14 @@ mod tests {
         let r1 = rule("r_sync1", "构建用临时目录", "process", "active", "project", 10);
         let rules = vec![r1];
 
-        rebuild_project_index_in(&base, "p1", &proj.to_string_lossy(), &rules, &[], &[], true, true).unwrap();
+        rebuild_project_index_in(&base, "p1", &proj.to_string_lossy(), &rules, &[], &[], true, true, &[]).unwrap();
         let md1 = fs::read_to_string(proj.join("CLAUDE.md")).unwrap();
         assert!(md1.contains("r_sync1") && md1.contains("# 项目说明"));
         let idx1 = fs::read_to_string(index_path_in(&base, "p1").unwrap()).unwrap();
         assert!(!idx1.contains("r_sync1"), "nativeSynced rule excluded from dynamic rules");
 
         // 关闭 native_sync → 移除托管区块、保留用户原文，规则回到动态索引
-        rebuild_project_index_in(&base, "p1", &proj.to_string_lossy(), &rules, &[], &[], true, false).unwrap();
+        rebuild_project_index_in(&base, "p1", &proj.to_string_lossy(), &rules, &[], &[], true, false, &[]).unwrap();
         let md2 = fs::read_to_string(proj.join("CLAUDE.md")).unwrap();
         assert!(!md2.contains("nezha:rules:start") && md2.contains("# 项目说明"));
         let idx2 = fs::read_to_string(index_path_in(&base, "p1").unwrap()).unwrap();
@@ -566,7 +605,7 @@ mod tests {
         let proj = tmp.path.join("proj");
         fs::create_dir_all(&proj).unwrap();
         let rules = vec![rule("r_c1", "原始规则内容", "process", "active", "project", 10)];
-        rebuild_project_index_in(&base, "p1", &proj.to_string_lossy(), &rules, &[], &[], true, true).unwrap();
+        rebuild_project_index_in(&base, "p1", &proj.to_string_lossy(), &rules, &[], &[], true, true, &[]).unwrap();
 
         // 用户手动改了托管区块里的文字
         let md = fs::read_to_string(proj.join("CLAUDE.md")).unwrap();
@@ -597,8 +636,33 @@ mod tests {
         let proj = tmp.path.join("proj");
         fs::create_dir_all(&proj).unwrap();
         let rules = vec![rule("r_off1", "某条激活规则", "process", "active", "project", 10)];
-        rebuild_project_index_in(&base, "p1", &proj.to_string_lossy(), &rules, &[], &[], false, false).unwrap();
+        rebuild_project_index_in(&base, "p1", &proj.to_string_lossy(), &rules, &[], &[], false, false, &[]).unwrap();
         let raw = fs::read_to_string(index_path_in(&base, "p1").unwrap()).unwrap();
         assert!(!raw.contains("r_off1"));
+    }
+
+    #[test]
+    fn category_rules_go_to_dynamic_and_cat_index_not_claude_md_block() {
+        let tmp = temp_dir("cat-sync");
+        let base = tmp.path.join("autonomy");
+        let proj = tmp.path.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let mut rc = rule("r_cat1", "git worktree 合并前先提交或暂存", "process", "active", "category", 10);
+        rc.project_id = None;
+        rc.category = Some("git".into());
+        let cats = vec![rc.clone()];
+        rebuild_project_index_in(&base, "p1", &proj.to_string_lossy(), &[], &[], &[], true, true, &cats).unwrap();
+        rebuild_category_index_in(&base, "git", &cats, true).unwrap();
+
+        let idx_raw = fs::read_to_string(index_path_in(&base, "p1").unwrap()).unwrap();
+        assert!(idx_raw.contains("r_cat1") && idx_raw.contains("\"scope\":\"category\""));
+        let cat_idx = fs::read_to_string(index_path_in(&base, "cat-git").unwrap()).unwrap();
+        assert!(cat_idx.contains("r_cat1") && cat_idx.contains("\"pitfalls\":[]"));
+        assert!(!proj.join("CLAUDE.md").exists() || !fs::read_to_string(proj.join("CLAUDE.md")).unwrap().contains("r_cat1"));
+
+        // 关闭注入 → cat 索引写空
+        rebuild_category_index_in(&base, "git", &cats, false).unwrap();
+        let cat_off = fs::read_to_string(index_path_in(&base, "cat-git").unwrap()).unwrap();
+        assert!(!cat_off.contains("r_cat1"));
     }
 }

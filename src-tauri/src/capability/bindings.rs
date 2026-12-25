@@ -99,6 +99,19 @@ pub(crate) fn score_capability_for_entry(entry: &CapabilityEntry, prompt: &str) 
     let overlap = prompt_kws.intersection(&desc_kws).filter(|w| w.chars().count() >= 2 || w.is_ascii()).count() as i32;
     score += (overlap * 2).min(8);
 
+    // 分类亲和加成（§6.7.1）：包分类与当轮 prompt 分类相交 +4；单独 +4 不足以把无关能力推过 ≥6 门槛
+    let prompt_cats = crate::autonomy::categories::infer_prompt_categories(prompt, 3);
+    if !prompt_cats.is_empty() {
+        let entry_cats = crate::autonomy::categories::infer_capability_categories(
+            &entry.manifest.name,
+            &entry.manifest.description,
+            &entry.manifest.tags,
+        );
+        if entry_cats.iter().any(|c| c != "general" && prompt_cats.contains(c)) {
+            score += 4;
+        }
+    }
+
     score
 }
 
@@ -146,7 +159,7 @@ pub(crate) fn select_task_capabilities(
     let mut scored: Vec<(i32, &CapabilityEntry)> = entries
         .iter()
         .filter(|e| e.state == "available" && entry_matches_project(e, project_id))
-        .map(|e| (score_capability_for_entry(e, prompt), e))
+        .map(|e| (score_capability_for_entry(e, prompt) + if e.project_id.is_some() { 2 } else { 0 }, e))
         .filter(|(s, _)| *s >= MIN_MOUNT_SCORE)
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.key.cmp(&b.1.key)));
@@ -635,6 +648,23 @@ mod tests {
         let (sel_db, _) = select_task_capabilities(&[pdf, mcp, broken], "查询 postgres 数据库慢查询", Some("p1"));
         assert_eq!(sel_db.len(), 1);
         assert_eq!(sel_db[0].key, "mcp:db", "broken state capability must be excluded");
+    }
+
+    #[test]
+    fn category_affinity_and_project_binding_priority_in_mount_selection() {
+        // 分类亲和：名字/描述不含具体词但 tags 标注分类时，也能因 tags 分类加成跨过门槛（tag 'git' + 分类相交 +4 → 10 分）
+        let cat_entry = mk_entry("skill:gitcat", "skill", "repo-helper", "分支协同辅助", vec!["git"], "available");
+        let generic_same = mk_entry("skill:genhelper", "skill", "helper-other", "通用说明辅助", vec!["其他标签"], "available");
+        let s_cat = score_capability_for_entry(&cat_entry, "git worktree 合并冲突");
+        let s_gen = score_capability_for_entry(&generic_same, "git worktree 合并冲突");
+        assert!(s_cat >= MIN_MOUNT_SCORE && s_cat > s_gen, "category match boosts score ({s_cat} vs {s_gen})");
+
+        // 项目绑定能力优先：两条能力同 prompt 分数接近时项目绑定 +2 排前
+        let mut proj_bound = mk_entry("skill:proj-git", "skill", "repo-helper", "分支协同辅助", vec!["git"], "available");
+        proj_bound.scope = "project".into();
+        proj_bound.project_id = Some("p1".into());
+        let (sel, _) = select_task_capabilities(&[cat_entry, proj_bound], "git worktree 合并冲突", Some("p1"));
+        assert_eq!(sel.first().map(|e| e.key.as_str()), Some("skill:proj-git"));
     }
 
     #[test]

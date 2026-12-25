@@ -161,7 +161,7 @@ describe("InsightsTab 看板、复盘与导出", () => {
     expect(screen.getByText("成功率 100%")).toBeTruthy();
     expect(screen.getByText("es_1234abcd")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("switch", { name: "只看当前项目" }));
+    fireEvent.click(screen.getByRole("button", { name: "只看当前项目" }));
     await waitFor(() => {
       const calls = invokeMock.mock.calls.filter(([c]) => c === "telemetry_get_insights");
       expect((calls[calls.length - 1][1] as { projectId: string | null }).projectId).toBe("p1");

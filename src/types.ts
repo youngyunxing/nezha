@@ -346,7 +346,7 @@ export interface RecordExecutionInput {
 
 export type RuleStatus = "proposed" | "active" | "superseded" | "deprecated" | "archived" | "rejected";
 export type RuleKind = "preference" | "pitfall" | "fact" | "decision" | "process" | "safety";
-export type RuleScope = "task" | "project" | "global";
+export type RuleScope = "task" | "project" | "global" | "category";
 
 export interface RuleTrigger {
   kind: "keyword" | "path" | "command" | "error_signature";
@@ -376,6 +376,7 @@ export interface Rule {
   triggers: RuleTrigger[];
   scope: RuleScope;
   projectId?: string | null;
+  category?: string | null;
   rationale: string;
   evidence: RuleEvidence;
   version: number;
@@ -398,6 +399,7 @@ export interface RuleCandidateInput {
   triggers: RuleTrigger[];
   scope?: string | null;
   projectId?: string | null;
+  category?: string | null;
   rationale: string;
   risk?: string | null;
   evidence?: RuleEvidence | null;
@@ -499,6 +501,7 @@ export interface LocalCapabilityItem {
   state: string;
   managedByNezha: boolean;
   contextChars: number;
+  categories?: string[];
 }
 
 export interface LocalCatalogSummary {

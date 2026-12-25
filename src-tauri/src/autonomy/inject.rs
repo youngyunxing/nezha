@@ -21,6 +21,7 @@ pub(crate) struct IndexRuleInput {
     pub scope: String,
     pub origin: String,
     pub keywords: Vec<String>,
+    pub category: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -31,6 +32,8 @@ pub struct InjectRule {
     pub scope: String,
     pub origin: String,
     pub keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -86,9 +89,14 @@ pub(crate) fn build_index(
         out_rules.push(InjectRule {
             id: e.id.clone(),
             statement: stmt,
-            scope: if e.scope == "global" { "global".into() } else { "project".into() },
+            scope: match e.scope.as_str() {
+                "global" => "global".into(),
+                "category" => "category".into(),
+                _ => "project".into(),
+            },
             origin: if e.origin == "manual" { "manual".into() } else { "auto".into() },
             keywords: kws,
+            category: e.category.clone(),
         });
     }
     let pitfalls = pitfall_summaries(pitfalls_records, 5);
@@ -141,7 +149,17 @@ mod tests {
             scope: scope.into(),
             origin: origin.into(),
             keywords: kws.iter().map(|s| s.to_string()).collect(),
+            category: None,
         }
+    }
+
+    #[test]
+    fn category_scope_and_category_field_preserved_in_index() {
+        let mut e = entry("r_cat", "飞书卡片审批规则", "category", "auto", &["飞书"]);
+        e.category = Some("feishu".into());
+        let idx = build_index("p1", &[e], &[], &HashSet::new(), 1);
+        assert_eq!(idx.rules[0].scope, "category");
+        assert_eq!(idx.rules[0].category.as_deref(), Some("feishu"));
     }
 
     #[test]

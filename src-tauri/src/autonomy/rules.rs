@@ -4,7 +4,7 @@
 //! - 生效策略（Q6）：project + auto + low risk + 证据完整 + 非 safety → `active`，global/safety/中高风险/冲突 → `proposed`；
 //! - 版本历史 `history/<ruleId>/v<n>.json`、回滚、30 天 suppressed；每次内容变更后同步 `CLAUDE.md` 并重建 `inject-index`。
 
-use std::collections::{HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -24,7 +24,7 @@ use super::claude_md_sync::{
 
 const VALID_KINDS: [&str; 6] = ["preference", "pitfall", "fact", "decision", "process", "safety"];
 const VALID_STATUSES: [&str; 6] = ["proposed", "active", "superseded", "deprecated", "archived", "rejected"];
-const VALID_SCOPES: [&str; 3] = ["task", "project", "global"];
+const VALID_SCOPES: [&str; 4] = ["task", "project", "global", "category"];
 const VALID_TRIGGER_KINDS: [&str; 4] = ["keyword", "path", "command", "error_signature"];
 const SUPPRESS_DURATION_MS: i64 = 30 * 86_400_000;
 
@@ -76,6 +76,8 @@ pub struct Rule {
     pub scope: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     pub rationale: String,
     pub evidence: RuleEvidence,
     pub version: u32,
@@ -107,6 +109,8 @@ pub struct RuleCandidateInput {
     pub scope: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
     #[serde(default)]
     pub rationale: String,
     #[serde(default)]
@@ -359,12 +363,97 @@ fn rules_dir(base: &Path) -> PathBuf {
     base.join("rules")
 }
 
-fn rules_file_for_scope_in(base: &Path, scope: &str, project_id: &str) -> Result<PathBuf, String> {
+fn rules_file_for_scope_in(base: &Path, scope: &str, key: &str) -> Result<PathBuf, String> {
     if scope == "global" {
         return Ok(rules_dir(base).join("global.json"));
     }
-    validate_id_component(project_id)?;
-    Ok(rules_dir(base).join(format!("{project_id}.json")))
+    if scope == "category" {
+        let raw = key.strip_prefix("category-").unwrap_or(key);
+        let slug = super::categories::validate_category_slug(raw)?;
+        return Ok(rules_dir(base).join(format!("category-{slug}.json")));
+    }
+    validate_id_component(key)?;
+    Ok(rules_dir(base).join(format!("{key}.json")))
+}
+
+/// category 标签解析：显式 category 先走别名/合法 slug，无法识别时按规则正文+触发词自动归类，永不因标签拼写丢规则。
+fn resolve_category_slug(explicit: Option<&str>, text: &str) -> String {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(slug) = super::categories::normalize_category_alias(raw) {
+            return slug;
+        }
+    }
+    super::categories::infer_primary_category(text)
+}
+
+fn candidate_category_for_input(c: &RuleCandidateInput, clean_stmt: &str) -> Option<String> {
+    if c.scope.as_deref() != Some("category") {
+        return None;
+    }
+    let trig_text = c.triggers.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" ");
+    Some(resolve_category_slug(c.category.as_deref(), &format!("{clean_stmt} {trig_text}")))
+}
+
+/// 扫描 `rules/category-*.json` 读取全部分类规则（排序保证确定性，按 rule id 去重）。
+pub(crate) fn load_all_category_rules_in(base: &Path) -> Vec<Rule> {
+    let mut out: Vec<Rule> = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(rules_dir(base)) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if p.is_file() && fname.starts_with("category-") && fname.ends_with(".json") {
+                let slug_part = fname.trim_start_matches("category-").trim_end_matches(".json");
+                if super::categories::validate_category_slug(slug_part).is_ok() {
+                    files.push(p);
+                }
+            }
+        }
+    }
+    files.sort();
+    for f in files {
+        for r in load_rules_file(&f) {
+            if seen_ids.insert(r.id.clone()) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+fn relevant_category_rules_for_root(all_cat_rules: &[Rule], project_root: &str) -> Vec<Rule> {
+    let mut cats = if project_root.trim().is_empty() {
+        Vec::new()
+    } else {
+        super::categories::infer_project_categories(Path::new(project_root))
+    };
+    if !cats.iter().any(|c| c == "general") {
+        cats.push("general".to_string());
+    }
+    all_cat_rules
+        .iter()
+        .filter(|r| r.status == "active" && r.scope == "category" && r.category.as_deref().map(|c| cats.iter().any(|x| x == c)).unwrap_or(false))
+        .cloned()
+        .collect()
+}
+
+fn list_rules_in(base: &Path, project_id: &str, scope: Option<&str>) -> Result<Vec<Rule>, String> {
+    match scope {
+        Some("global") => Ok(load_rules_file(&rules_dir(base).join("global.json"))),
+        Some("category") => Ok(load_all_category_rules_in(base)),
+        Some("all") => {
+            validate_id_component(project_id)?;
+            let mut v = load_rules_file(&rules_dir(base).join(format!("{project_id}.json")));
+            v.extend(load_rules_file(&rules_dir(base).join("global.json")));
+            v.extend(load_all_category_rules_in(base));
+            Ok(v)
+        }
+        _ => {
+            validate_id_component(project_id)?;
+            Ok(load_rules_file(&rules_dir(base).join(format!("{project_id}.json"))))
+        }
+    }
 }
 
 fn load_rules_file(path: &Path) -> Vec<Rule> {
@@ -416,33 +505,47 @@ fn is_suppressed_in(base: &Path, key: &str, statement: &str, now_ms: i64) -> boo
     meta.suppressed_rules.iter().any(|s| s.statement_hash == hash && s.until > now_ms)
 }
 
-/// 给定显式项目列表重建受影响索引（global 变化影响所有项目索引；项目变化只重建该项目 + global 索引）。
+/// 重建全部已知项目索引（project + global + 项目技术栈匹配 category）、全局索引与所有 `cat-<slug>.json` 分类索引。
 fn rebuild_after_change_in(
     base: &Path,
-    touched_projects: &[String],
+    _touched_projects: &[String],
     known_projects: &[(String, String)],
     gate: GateFlags,
 ) -> Result<(), String> {
     let global_rules = load_rules_file(&rules_dir(base).join("global.json"));
-    let mut proj_ids: Vec<String> = touched_projects.iter().cloned().collect();
-    // global 规则变化会影响每个项目索引中合并的 global active 规则；为稳妥对所有 known 项目做一次幂等重建
-    // （sync 与 build_index 均幂等，磁盘内容无变化时不会重写 CLAUDE.md）。
-    for (pid, _) in known_projects {
-        if !proj_ids.contains(pid) {
-            proj_ids.push(pid.clone());
-        }
-    }
-    for pid in &proj_ids {
-        let root = known_projects
-            .iter()
-            .find(|(k, _)| k == pid)
-            .map(|(_, r)| r.clone())
-            .unwrap_or_default();
+    let all_cat_rules = load_all_category_rules_in(base);
+
+    for (pid, root) in known_projects {
+        let rel_cats = relevant_category_rules_for_root(&all_cat_rules, root);
         let proj_rules = load_rules_file(&rules_file_for_scope_in(base, "project", pid)?);
         let pitfalls = super::error_sig::load_errors_from(&super::error_sig::errors_file_in(base, pid)?);
-        rebuild_project_index_in(base, pid, &root, &proj_rules, &global_rules, &pitfalls, gate.inject_enabled, gate.native_sync_enabled)?;
+        rebuild_project_index_in(base, pid, root, &proj_rules, &global_rules, &pitfalls, gate.inject_enabled, gate.native_sync_enabled, &rel_cats)?;
     }
-    rebuild_global_index_in(base, &global_rules, gate.inject_enabled)
+    rebuild_global_index_in(base, &global_rules, gate.inject_enabled)?;
+
+    // 分类索引集合 = 标准分类 ∪ 磁盘已有 category-*.json / inject-index/cat-*.json slug（0 条写空索引自动清陈旧内容）
+    let mut slugs: BTreeSet<String> = super::categories::KNOWN_CATEGORIES.iter().map(|s| s.to_string()).collect();
+    for r in &all_cat_rules {
+        if let Some(c) = &r.category {
+            if let Ok(s) = super::categories::validate_category_slug(c) {
+                slugs.insert(s);
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(base.join("inject-index")) {
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if let Some(rest) = fname.strip_prefix("cat-").and_then(|r| r.strip_suffix(".json")) {
+                if let Ok(s) = super::categories::validate_category_slug(rest) {
+                    slugs.insert(s);
+                }
+            }
+        }
+    }
+    for slug in slugs {
+        super::claude_md_sync::rebuild_category_index_in(base, &slug, &all_cat_rules, gate.inject_enabled)?;
+    }
+    Ok(())
 }
 
 fn emit_rule_event(kind: &str, project_id: Option<&str>, rule_id: &str, mut data: Value) {
@@ -466,19 +569,30 @@ pub(crate) fn consider_candidates_in(
     let mut touched_projects: Vec<String> = Vec::new();
 
     for c in candidates {
-        let scope = c.scope.clone().unwrap_or_else(|| "project".to_string());
-        let scope = if VALID_SCOPES.contains(&scope.as_str()) { scope } else { "project".into() };
-        let target_pid = if scope == "global" {
-            "global".to_string()
+        let raw_scope = c.scope.clone().unwrap_or_else(|| "project".to_string());
+        let scope = if VALID_SCOPES.contains(&raw_scope.as_str()) { raw_scope } else { "project".into() };
+        let target_pid = if scope == "global" || scope == "category" {
+            String::new()
         } else if let Some(pid) = c.project_id.as_deref().filter(|s| !s.is_empty()) {
             pid.to_string()
         } else {
             default_project_id.to_string()
         };
-        if scope != "global" && validate_id_component(&target_pid).is_err() {
+        if scope != "global" && scope != "category" && validate_id_component(&target_pid).is_err() {
             continue;
         }
-        let file_key = if scope == "global" { "global" } else { &target_pid };
+        // 分区文件 key：global / <projectId> / category-<slug>（与磁盘文件名 stem 一致）
+        let mut probe = c.clone();
+        probe.scope = Some(scope.clone());
+        let cat_slug_probe = candidate_category_for_input(&probe, c.statement.trim());
+        let partition_stem = if scope == "global" {
+            "global".to_string()
+        } else if let Some(cs) = cat_slug_probe.as_deref() {
+            format!("category-{cs}")
+        } else {
+            target_pid.clone()
+        };
+        let file_key = partition_stem.as_str();
         let raw_for_reject_id = c.statement.trim();
         let reject_id = format!("r_{}", &hash16_hex(raw_for_reject_id)[..8]);
 
@@ -499,7 +613,7 @@ pub(crate) fn consider_candidates_in(
             emit_rule_event("rule.rejected", Some(file_key), &reject_id, json!({ "ruleId": reject_id, "reason": "missing_evidence" }));
             continue;
         }
-        let sup_key = if scope == "global" { "global" } else { &target_pid };
+        let sup_key = file_key;
         if is_suppressed_in(base, sup_key, &clean_stmt, now_ms) {
             emit_rule_event("rule.rejected", Some(file_key), &reject_id, json!({ "ruleId": reject_id, "reason": "suppressed_30d" }));
             continue;
@@ -511,7 +625,7 @@ pub(crate) fn consider_candidates_in(
             _ => "medium",
         };
         let conflicts = c.conflicts_with.clone().unwrap_or_default().into_iter().take(8).collect::<Vec<_>>();
-        let file_path = rules_file_for_scope_in(base, &scope, &target_pid)?;
+        let file_path = rules_file_for_scope_in(base, &scope, file_key)?;
         let mut list = load_rules_file(&file_path);
 
         if let Some(idx) = find_similar_index(&list, &clean_stmt, &triggers) {
@@ -540,7 +654,7 @@ pub(crate) fn consider_candidates_in(
             write_history_in(base, &merged)?;
             save_rules_file(&file_path, &list)?;
             emit_rule_event("rule.updated", Some(file_key), &merged.id, json!({ "ruleId": merged.id, "version": merged.version, "merged": true }));
-            if merged.status == "active" && scope != "global" && !touched_projects.contains(&target_pid) {
+            if merged.status == "active" && scope != "global" && scope != "category" && !touched_projects.contains(&target_pid) {
                 touched_projects.push(target_pid.clone());
             }
             saved_ids.push(merged.id);
@@ -554,6 +668,7 @@ pub(crate) fn consider_candidates_in(
                 .filter(|s| !s.is_empty())
                 .map(|s| truncate_chars(&crate::telemetry::redact::redact_text(s), 40).0)
                 .unwrap_or_else(|| truncate_chars(&clean_stmt, 24).0);
+            let cat_for_rule = candidate_category_for_input(c, &clean_stmt);
             let rule = Rule {
                 id: id.clone(),
                 title,
@@ -561,7 +676,8 @@ pub(crate) fn consider_candidates_in(
                 kind: c.kind.clone(),
                 triggers,
                 scope: scope.clone(),
-                project_id: if scope == "global" { None } else { Some(target_pid.clone()) },
+                project_id: if scope == "global" || scope == "category" { None } else { Some(target_pid.clone()) },
+                category: cat_for_rule,
                 rationale: truncate_chars(&crate::telemetry::redact::redact_text(&c.rationale), 240).0,
                 evidence,
                 version: 1,
@@ -581,7 +697,7 @@ pub(crate) fn consider_candidates_in(
             save_rules_file(&file_path, &list)?;
             if status == "active" {
                 emit_rule_event("rule.activated", Some(file_key), &rule.id, json!({ "ruleId": rule.id, "activatedBy": "auto" }));
-                if scope != "global" && !touched_projects.contains(&target_pid) {
+                if scope != "global" && scope != "category" && !touched_projects.contains(&target_pid) {
                     touched_projects.push(target_pid.clone());
                 }
             } else {
@@ -591,7 +707,9 @@ pub(crate) fn consider_candidates_in(
         }
     }
 
-    if !touched_projects.is_empty() || candidates.iter().any(|c| c.scope.as_deref() == Some("global")) {
+    if !touched_projects.is_empty()
+        || candidates.iter().any(|c| matches!(c.scope.as_deref(), Some("global") | Some("category")))
+    {
         rebuild_after_change_in(base, &touched_projects, known_projects, gate)?;
     }
     Ok(saved_ids)
@@ -651,6 +769,7 @@ pub(crate) fn candidates_from_recurring_errors(project_id: &str) -> Vec<RuleCand
                 triggers,
                 scope: Some("project".into()),
                 project_id: Some(project_id.to_string()),
+                category: None,
                 rationale: format!("错误指纹 {} 已复现 {} 次", r.signature, r.count),
                 risk: Some("low".into()),
                 evidence: Some(RuleEvidence {
@@ -663,6 +782,81 @@ pub(crate) fn candidates_from_recurring_errors(project_id: &str) -> Vec<RuleCand
             }
         })
         .collect()
+}
+
+/// 跨项目错误指纹自动沉淀分类级踩坑候选（`docs/autonomy-architecture.md` §5.5.1）：
+/// 同一归一化 signature 在 ≥2 个不同项目出现、有非空 `fix` 且非 wontfix → 生成 `scope="category"`、`risk="low"` 候选（自动激活门槛仍由入库函数把关）。
+pub(crate) fn candidates_from_cross_project_errors_in(base: &Path, known_projects: &[(String, String)]) -> Vec<RuleCandidateInput> {
+    struct Agg {
+        projects: std::collections::BTreeSet<String>,
+        pattern: String,
+        sample: String,
+        fix: String,
+        worklog_ids: Vec<String>,
+    }
+    let mut map: std::collections::BTreeMap<String, Agg> = std::collections::BTreeMap::new();
+    for (pid, _) in known_projects {
+        let Ok(path) = super::error_sig::errors_file_in(base, pid) else { continue };
+        for r in super::error_sig::load_errors_from(&path) {
+            let Some(fix) = r.fix.as_deref().map(str::trim).filter(|f| !f.is_empty()) else { continue };
+            if r.status == "wontfix" {
+                continue;
+            }
+            let e = map.entry(r.signature.clone()).or_insert_with(|| Agg {
+                projects: std::collections::BTreeSet::new(),
+                pattern: r.pattern.clone(),
+                sample: r.sample.clone(),
+                fix: fix.to_string(),
+                worklog_ids: Vec::new(),
+            });
+            e.projects.insert(pid.clone());
+            for wid in &r.worklog_ids {
+                if e.worklog_ids.len() < 8 && !e.worklog_ids.contains(wid) {
+                    e.worklog_ids.push(wid.clone());
+                }
+            }
+        }
+    }
+    let mut picked: Vec<(&String, &Agg)> = map.iter().filter(|(_, a)| a.projects.len() >= 2).collect();
+    picked.sort_by(|a, b| b.1.projects.len().cmp(&a.1.projects.len()).then_with(|| a.0.cmp(b.0)));
+    picked
+        .into_iter()
+        .take(3)
+        .map(|(sig, a)| {
+            let keys = crate::dispatcher::index::extract_keywords(&a.pattern);
+            let mut triggers = vec![RuleTrigger { kind: "error_signature".into(), value: sig.clone() }];
+            for k in keys.into_iter().take(2) {
+                triggers.push(RuleTrigger { kind: "keyword".into(), value: k });
+            }
+            let cat_text = format!("{} {} {}", a.pattern, a.fix, a.sample);
+            RuleCandidateInput {
+                title: Some(format!("跨项目踩坑：{}", truncate_chars(&a.pattern, 20).0)),
+                statement: truncate_chars(
+                    &format!("遇到「{}」类报错时，优先尝试已验证修复：{}", truncate_chars(&a.pattern, 50).0, truncate_chars(&a.fix, 90).0),
+                    180,
+                ).0,
+                kind: "pitfall".into(),
+                triggers,
+                scope: Some("category".into()),
+                project_id: None,
+                category: Some(super::categories::infer_primary_category(&cat_text)),
+                rationale: format!("错误指纹 {} 已在 {} 个不同项目复现并有验证修复", sig, a.projects.len()),
+                risk: Some("low".into()),
+                evidence: Some(RuleEvidence {
+                    worklog_ids: a.worklog_ids.clone(),
+                    error_signatures: Some(vec![sig.clone()]),
+                    ..Default::default()
+                }),
+                confidence: Some(0.8),
+                conflicts_with: None,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn candidates_from_cross_project_errors_production() -> Vec<RuleCandidateInput> {
+    let Ok(base) = crate::autonomy::store::autonomy_root() else { return Vec::new() };
+    candidates_from_cross_project_errors_in(&base, &known_projects_now())
 }
 
 // ── 统计 hits（注入时累加，不改内容版本也不重建 index） ──────────────────────────
@@ -724,7 +918,7 @@ fn rebuild_for_rule_file_in(base: &Path, file: &Path, known: &[(String, String)]
     let touched = file
         .file_stem()
         .and_then(|s| s.to_str())
-        .filter(|s| *s != "global")
+        .filter(|s| *s != "global" && known.iter().any(|(k, _)| k == s))
         .map(|s| vec![s.to_string()])
         .unwrap_or_default();
     rebuild_after_change_in(base, &touched, known, gate)
@@ -738,12 +932,28 @@ pub(crate) fn create_manual_rule_in(
     now_ms: i64,
 ) -> Result<Rule, String> {
     let scope = input.scope.clone().unwrap_or_else(|| "project".into());
+    if !VALID_SCOPES.contains(&scope.as_str()) {
+        return Err(format!("invalid rule scope: {scope}"));
+    }
     let pid = input.project_id.clone().unwrap_or_default();
     let clean = validate_candidate_parts(&input.statement, &input.kind, &input.triggers, &input.rationale, &scope)?;
-    if scope != "global" {
+    if scope != "global" && scope != "category" {
         validate_id_component(&pid)?;
     }
-    let file_path = rules_file_for_scope_in(base, &scope, &pid)?;
+    let cat_slug = if scope == "category" {
+        let trig_text = input.triggers.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" ");
+        Some(resolve_category_slug(input.category.as_deref(), &format!("{clean} {trig_text}")))
+    } else {
+        None
+    };
+    let partition_stem = if scope == "global" {
+        "global".to_string()
+    } else if let Some(cs) = cat_slug.as_deref() {
+        format!("category-{cs}")
+    } else {
+        pid.clone()
+    };
+    let file_path = rules_file_for_scope_in(base, &scope, &partition_stem)?;
     let mut list = load_rules_file(&file_path);
     if input.evidence.is_none() || input.evidence.as_ref().map(|e| e.user_quote.is_none() && e.worklog_ids.is_empty()).unwrap_or(false) {
         input.evidence = Some(RuleEvidence {
@@ -767,7 +977,8 @@ pub(crate) fn create_manual_rule_in(
         kind: input.kind,
         triggers: sanitize_triggers(&input.triggers),
         scope: scope.clone(),
-        project_id: if scope == "global" { None } else { Some(pid.clone()) },
+        project_id: if scope == "global" || scope == "category" { None } else { Some(pid.clone()) },
+        category: cat_slug,
         rationale: truncate_chars(input.rationale.trim(), 240).0,
         evidence,
         version: 1,
@@ -785,8 +996,8 @@ pub(crate) fn create_manual_rule_in(
     write_history_in(base, &rule)?;
     list.push(rule.clone());
     save_rules_file(&file_path, &list)?;
-    emit_rule_event("rule.activated", Some(if scope == "global" { "global" } else { &pid }), &rule.id, json!({ "ruleId": rule.id, "activatedBy": "manual" }));
-    let known = if scope == "global" { known_projects.to_vec() } else { known_projects.iter().filter(|(id, _)| id == &pid).cloned().collect() };
+    emit_rule_event("rule.activated", Some(&partition_stem), &rule.id, json!({ "ruleId": rule.id, "activatedBy": "manual" }));
+    let known = if scope == "global" || scope == "category" { known_projects.to_vec() } else { known_projects.iter().filter(|(id, _)| id == &pid).cloned().collect() };
     rebuild_for_rule_file_in(base, &file_path, &known, gate)?;
     Ok(rule)
 }
@@ -848,19 +1059,7 @@ pub async fn autonomy_get_overview(project_id: String) -> Result<AutonomyOvervie
 pub async fn autonomy_list_rules(project_id: String, scope: Option<String>) -> Result<Vec<Rule>, String> {
     tokio::task::spawn_blocking(move || {
         let base = crate::autonomy::store::autonomy_root()?;
-        match scope.as_deref() {
-            Some("global") => Ok(load_rules_file(&rules_dir(&base).join("global.json"))),
-            Some("all") => {
-                validate_id_component(&project_id)?;
-                let mut v = load_rules_file(&rules_dir(&base).join(format!("{project_id}.json")));
-                v.extend(load_rules_file(&rules_dir(&base).join("global.json")));
-                Ok(v)
-            }
-            _ => {
-                validate_id_component(&project_id)?;
-                Ok(load_rules_file(&rules_dir(&base).join(format!("{project_id}.json"))))
-            }
-        }
+        list_rules_in(&base, &project_id, scope.as_deref())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -889,6 +1088,12 @@ pub async fn autonomy_update_rule(rule: Rule) -> Result<Rule, String> {
         let mut list = load_rules_file(&file);
         let clean = validate_candidate_parts(&rule.statement, &rule.kind, &rule.triggers, &rule.rationale, &rule.scope)?;
         let now = Local::now().timestamp_millis();
+        let next_category = if rule.scope == "category" {
+            let trig_text = rule.triggers.iter().map(|t| t.value.as_str()).collect::<Vec<_>>().join(" ");
+            Some(resolve_category_slug(rule.category.as_deref(), &format!("{clean} {trig_text}")))
+        } else {
+            None
+        };
         let updated = {
             let target = list.iter_mut().find(|r| r.id == rule.id).ok_or_else(|| "rule not found".to_string())?;
             target.title = truncate_chars(rule.title.trim(), 40).0;
@@ -896,7 +1101,8 @@ pub async fn autonomy_update_rule(rule: Rule) -> Result<Rule, String> {
             target.kind = rule.kind;
             target.triggers = sanitize_triggers(&rule.triggers);
             target.rationale = truncate_chars(rule.rationale.trim(), 240).0;
-            target.scope = rule.scope;
+            target.scope = rule.scope.clone();
+            target.category = next_category;
             target.version += 1;
             target.updated_at = now;
             if target.status == "active" && target.activated_at.is_none() {
@@ -1027,10 +1233,8 @@ pub async fn autonomy_resolve_claude_md_conflict(project_id: String, resolution:
         let root = known_projects_now().into_iter().find(|(id, _)| id == &project_id).map(|(_, p)| p).unwrap_or_default();
         let rules = load_rules_file(&rules_dir(&base).join(format!("{project_id}.json")));
         resolve_conflict_in(&base, &project_id, &root, &rules, &resolution)?;
-        let proj_rules = load_rules_file(&rules_dir(&base).join(format!("{project_id}.json")));
-        let global_rules = load_rules_file(&rules_dir(&base).join("global.json"));
-        let pitfalls = super::error_sig::load_errors_from(&super::error_sig::errors_file_in(&base, &project_id)?);
-        rebuild_project_index_in(&base, &project_id, &root, &proj_rules, &global_rules, &pitfalls, gate.inject_enabled, gate.native_sync_enabled)
+        let _ = root;
+        rebuild_after_change_in(&base, &[project_id], &known_projects_now(), gate)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1050,6 +1254,7 @@ mod tests {
             triggers: vec![RuleTrigger { kind: "keyword".into(), value: trig.into() }],
             scope: Some(scope.into()),
             project_id: None,
+            category: None,
             rationale: "本次实测踩坑".into(),
             risk: Some(risk.into()),
             evidence: Some(RuleEvidence { worklog_ids: vec!["w-1".into()], ..Default::default() }),
@@ -1087,7 +1292,7 @@ mod tests {
         let r = Rule {
             id: "r_old".into(), title: "t".into(), statement: a.into(), kind: "process".into(),
             triggers: vec![RuleTrigger { kind: "keyword".into(), value: "outdir".into() }], scope: "project".into(),
-            project_id: Some("p1".into()), rationale: "r".into(), evidence: RuleEvidence::default(), version: 1,
+            project_id: Some("p1".into()), category: None, rationale: "r".into(), evidence: RuleEvidence::default(), version: 1,
             status: "active".into(), origin: "auto".into(), confidence: 0.8, stats: RuleStats::default(),
             created_at: 1, updated_at: 1, activated_at: None, activated_by: None, risk: None, conflicts_with: vec![],
         };
@@ -1181,5 +1386,116 @@ mod tests {
         let after = load_rules_file(&rules_dir(&base).join("p1.json"));
         assert_eq!(after[0].origin, "manual");
         assert_eq!(after[0].statement, "手动规则：提交前必须跑 pnpm lint");
+    }
+
+    #[test]
+    fn category_rules_storage_index_list_and_status_lifecycle() {
+        let tmp = temp_dir("rule-cat-life");
+        let base = tmp.path.join("autonomy");
+        let proj = tmp.path.join("proj-git");
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("CLAUDE.md"), "# 项目原文\n").unwrap();
+        let proj2 = tmp.path.join("proj-plain");
+        std::fs::create_dir_all(&proj2).unwrap();
+
+        let known = vec![
+            ("p1".to_string(), proj.to_string_lossy().into_owned()),
+            ("p2".to_string(), proj2.to_string_lossy().into_owned()),
+        ];
+        let mut c = cand("git worktree 合并前先确认工作区干净", "worktree", "category", "low");
+        c.category = None; // 自动推断应为 git
+        let _guard = rules_lock().lock();
+        let ids = consider_candidates_in(&base, &[c], "p1", &known, test_gate(), 1000).unwrap();
+        assert_eq!(ids.len(), 1);
+        let rid = &ids[0];
+
+        let cat_file = rules_dir(&base).join("category-git.json");
+        assert!(cat_file.is_file(), "category rule persisted in rules/category-git.json");
+        let stored = load_rules_file(&cat_file);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].scope, "category");
+        assert_eq!(stored[0].category.as_deref(), Some("git"));
+        assert!(stored[0].project_id.is_none());
+        assert_eq!(stored[0].status, "active", "low risk with evidence category rule auto-activates");
+        assert!(load_rules_file(&rules_dir(&base).join("p1.json")).is_empty());
+
+        // 分类索引与命中技术栈的项目索引都包含；CLAUDE.md 托管区块不含 category 规则
+        let cat_idx = std::fs::read_to_string(crate::autonomy::inject::index_path_in(&base, "cat-git").unwrap()).unwrap();
+        assert!(cat_idx.contains(rid.as_str()));
+        let p1_idx = std::fs::read_to_string(crate::autonomy::inject::index_path_in(&base, "p1").unwrap()).unwrap();
+        assert!(p1_idx.contains(rid.as_str()), "project with .git gets git category rules in project index");
+        let p2_idx = std::fs::read_to_string(crate::autonomy::inject::index_path_in(&base, "p2").unwrap()).unwrap();
+        assert!(!p2_idx.contains(rid.as_str()), "non-git project index does not embed git category rules");
+        let md1 = std::fs::read_to_string(proj.join("CLAUDE.md")).unwrap_or_default();
+        assert!(!md1.contains(rid.as_str()));
+
+        // 列表查询：scope=category / all 包含，默认 project 不包含
+        assert_eq!(list_rules_in(&base, "p1", Some("category")).unwrap().len(), 1);
+        assert_eq!(list_rules_in(&base, "p1", Some("all")).unwrap().len(), 1);
+        assert_eq!(list_rules_in(&base, "p1", None).unwrap().len(), 0);
+
+        // locate_rule_file_in 无 hint 也能定位分类文件；改为 deprecated 后各索引移除且写空不残留
+        let found = locate_rule_file_in(&base, rid, Some("p1")).unwrap();
+        assert_eq!(found, cat_file);
+        let mut list = load_rules_file(&found);
+        list[0].status = "deprecated".into();
+        save_rules_file(&found, &list).unwrap();
+        rebuild_for_rule_file_in(&base, &found, &known, test_gate()).unwrap();
+        let cat_idx_after = std::fs::read_to_string(crate::autonomy::inject::index_path_in(&base, "cat-git").unwrap()).unwrap();
+        assert!(!cat_idx_after.contains(rid.as_str()), "deprecated category rule removed from cat index");
+        let p1_idx_after = std::fs::read_to_string(crate::autonomy::inject::index_path_in(&base, "p1").unwrap()).unwrap();
+        assert!(!p1_idx_after.contains(rid.as_str()));
+    }
+
+    #[test]
+    fn cross_project_errors_promote_only_shared_fixed_signatures() {
+        let tmp = temp_dir("cross-proj-err");
+        let base = tmp.path.join("autonomy");
+        std::fs::create_dir_all(&base).unwrap();
+        let mk_rec = |sig: &str, pat: &str, fix: Option<&str>, wid: &str| crate::autonomy::error_sig::ErrorSignatureRecord {
+            signature: sig.into(),
+            pattern: pat.into(),
+            sample: pat.into(),
+            count: 2,
+            first_seen_at: 1,
+            last_seen_at: 2,
+            root_cause: None,
+            fix: fix.map(str::to_string),
+            rule_id: None,
+            worklog_ids: vec![wid.into()],
+            status: "open".into(),
+        };
+        let p1_path = crate::autonomy::error_sig::errors_file_in(&base, "p1").unwrap();
+        let p2_path = crate::autonomy::error_sig::errors_file_in(&base, "p2").unwrap();
+        std::fs::create_dir_all(p1_path.parent().unwrap()).unwrap();
+        crate::autonomy::error_sig::save_errors_to(&p1_path, &[
+            mk_rec("es_sharedgit", "git worktree lock failed", Some("git worktree prune 后再合并"), "w1"),
+            mk_rec("es_onlyone", "solo error", Some("fix solo"), "w1"),
+            mk_rec("es_nofix", "git rebase error without fix", None, "w1"),
+        ]).unwrap();
+        crate::autonomy::error_sig::save_errors_to(&p2_path, &[
+            mk_rec("es_sharedgit", "git worktree lock failed", Some("git worktree prune 后再合并"), "w2"),
+            mk_rec("es_nofix", "git rebase error without fix", Some("different fix no shared fix first"), "w2"),
+        ]).unwrap();
+
+        let known = vec![
+            ("p1".to_string(), "/tmp/p1".to_string()),
+            ("p2".to_string(), "/tmp/p2".to_string()),
+        ];
+        let cands = candidates_from_cross_project_errors_in(&base, &known);
+        assert_eq!(cands.len(), 1, "only signature present in >=2 projects with fix qualifies");
+        assert_eq!(cands[0].scope.as_deref(), Some("category"));
+        assert_eq!(cands[0].category.as_deref(), Some("git"));
+        assert!(cands[0].project_id.is_none());
+        assert_eq!(cands[0].risk.as_deref(), Some("low"));
+
+        // 入库后可直接激活（证据 error_signatures 非空）
+        let _guard = rules_lock().lock();
+        let ids = consider_candidates_in(&base, &cands, "p1", &known, test_gate(), 5000).unwrap();
+        assert_eq!(ids.len(), 1);
+        let cat_rules = load_all_category_rules_in(&base);
+        assert_eq!(cat_rules.len(), 1);
+        assert_eq!(cat_rules[0].status, "active");
     }
 }

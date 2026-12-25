@@ -82,6 +82,37 @@ export function matchProjectIdForCwd(projects, cwd) {
   return best;
 }
 
+const CATEGORY_KEYWORDS = [
+  ["git", ["git", "worktree", "分支", "合并", "merge", "rebase", "checkout", "cherry-pick", "暂存", "stash", "冲突解决", "commit"]],
+  ["github", ["github", "gh auth", "gh cli", "api.github.com", "codeload", "pull request", "github token", "github actions", "ghcr"]],
+  ["build", ["构建", "编译", "打包", "签名", "发版", "bundle", "cargo build", "cargo check", "tauri build", "vite build", "outdir", "codesign", "notary", "dmg", "tauri.conf"]],
+  ["test", ["测试", "单测", "vitest", "pytest", "cargo test", "断言", "assert", "e2e", "测试用例", "test failed", "覆盖率", "测试失败"]],
+  ["terminal", ["终端", "xterm", "pty", "resize", "重绘", "sigwinch", "光标", "转义", "ansi", "回滚区", "宽字符", "ime", "终端尺寸"]],
+  ["ui", ["前端", "react", "组件", "css", "样式", "弹窗", "按钮", "布局", "主题", "图标", "ui", "tsx", "颜色", "界面", "下拉"]],
+  ["network", ["网络", "超时", "timeout", "http", "代理", "proxy", "dns", "重试", "429", "403", "502", "503", "限流", "断连", "tls", "证书"]],
+  ["feishu", ["飞书", "feishu", "lark", "cc-connect", "机器人", "卡片", "远程审批", "webhook", "权限卡片"]],
+  ["model", ["模型", "model", "kimi", "deepseek", "claude", "prompt", "上下文", "路由", "协同", "planner", "reviewer", "两档", "分流"]],
+  ["storage", ["sqlite", "数据库", "sql", "json", "序列化", "缓存", "存储", "原子写", "chmod", "0600", "0700", "toml", "文件权限"]],
+  ["quant", ["量化", "聚宽", "jqdata", "akshare", "股票", "选股", "a股", "策略", "回测", "k线", "行情", "因子", "持仓", "tushare", "jquan"]],
+  ["security", ["安全", "审计", "audit", "权限审批", "注入", "injection", "脱敏", "白名单", "密钥", "secret", "鉴权", "g0", "g1", "g2"]],
+];
+
+/** 纯函数：返回本轮 prompt 命中的非 general 分类 slug（按命中关键词数降序，最多 limit 个）。 */
+export function inferPromptCategories(prompt, limit = 3) {
+  const q = String(prompt || "").toLowerCase().slice(0, 2000);
+  if (!q.trim()) return [];
+  const scored = [];
+  CATEGORY_KEYWORDS.forEach(([slug, kws], idx) => {
+    let hits = 0;
+    for (const kw of kws) {
+      if (kw && q.includes(kw)) hits += 1;
+    }
+    if (hits > 0) scored.push({ slug, hits, idx });
+  });
+  scored.sort((a, b) => (b.hits !== a.hits ? b.hits - a.hits : a.idx - b.idx));
+  return scored.slice(0, limit).map((s) => s.slug);
+}
+
 /**
  * 纯函数：对 inject-index 按当前 prompt 打分并渲染紧凑上下文。
  * 返回 { content, ruleIds } 或 null（无匹配规则且无可注入踩坑时）。
@@ -90,6 +121,7 @@ export function selectContext(index, prompt) {
   if (!index || typeof index !== "object") return null;
   const query = String(prompt || "").toLowerCase().slice(0, 2000);
   if (!query.trim()) return null;
+  const promptCats = inferPromptCategories(prompt);
 
   const scored = [];
   const rules = Array.isArray(index.rules) ? index.rules : [];
@@ -105,6 +137,13 @@ export function selectContext(index, prompt) {
     let score = Math.min(hits * 5, 10);
     if (r.origin === "manual") score *= 1.2;
     if (r.scope === "global") score *= 0.8;
+    else if (r.scope === "project") score *= 1.1;
+    else if (r.scope === "category") {
+      const cat = typeof r.category === "string" ? r.category : "";
+      if (cat && cat !== "general" && promptCats.includes(cat)) score *= 1.0;
+      else if (cat === "general") score *= 0.85;
+      else score *= 0.88;
+    }
     if (score >= 4) scored.push({ r, score });
   }
   scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.r.id < b.r.id ? -1 : a.r.id > b.r.id ? 1 : 0));
@@ -191,7 +230,23 @@ function handleUserPromptSubmitContext(payload, sessionId) {
     const index = safeReadJsonCapped(indexPath, MAX_INDEX_READ_BYTES);
     if (!index) return;
 
-    const selected = selectContext(index, typeof payload.prompt === "string" ? payload.prompt : "");
+    const promptText = typeof payload.prompt === "string" ? payload.prompt : "";
+    const promptCats = inferPromptCategories(promptText, 3);
+    let mergedRules = Array.isArray(index.rules) ? [...index.rules] : [];
+    if (promptCats.length > 0) {
+      const seenIds = new Set(mergedRules.map((r) => (r && typeof r.id === "string" ? r.id : "")));
+      for (const cat of promptCats) {
+        if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(cat)) continue;
+        const catIndex = safeReadJsonCapped(join(indexDir, `cat-${cat}.json`), MAX_INDEX_READ_BYTES);
+        if (!catIndex || !Array.isArray(catIndex.rules)) continue;
+        for (const r of catIndex.rules) {
+          if (!r || typeof r.id !== "string" || seenIds.has(r.id)) continue;
+          seenIds.add(r.id);
+          mergedRules.push(r);
+        }
+      }
+    }
+    const selected = selectContext({ ...index, rules: mergedRules }, promptText);
     if (!selected || !selected.content) return;
 
     const h = sha256Hex(selected.content).slice(0, 16);

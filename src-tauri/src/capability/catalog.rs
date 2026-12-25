@@ -46,6 +46,8 @@ pub struct LocalCapabilityItem {
     pub state: String,
     pub managed_by_nezha: bool,
     pub context_chars: usize,
+    #[serde(default)]
+    pub categories: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -287,6 +289,16 @@ fn mcp_item_from_value(
     } else {
         format!("mcp:proj:ext-{}:{name}", &hash16_hex(scope_key_for_untracked)[..8])
     };
+    let arg_text = obj
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    let categories = crate::autonomy::categories::infer_capability_categories(
+        name,
+        &format!("{arg_text} {}", url_host.as_deref().unwrap_or("")),
+        &[],
+    );
     Some(LocalCapabilityItem {
         key,
         kind: "mcp".to_string(),
@@ -306,6 +318,7 @@ fn mcp_item_from_value(
         state: if needs_auth { "needs_auth".to_string() } else { "available".to_string() },
         managed_by_nezha: false,
         context_chars: 0,
+        categories,
     })
 }
 
@@ -433,6 +446,11 @@ pub(crate) fn scan_local_in<F: Fn(&str) -> bool + Copy>(
                 state: "available".to_string(),
                 managed_by_nezha: false,
                 context_chars: 0,
+                categories: crate::autonomy::categories::infer_capability_categories(
+                    &format!("{} plugin", name),
+                    &format!("Claude Code 已安装插件 {name}"),
+                    &[],
+                ),
             });
         }
     }
@@ -467,6 +485,11 @@ pub(crate) fn scan_local_in<F: Fn(&str) -> bool + Copy>(
             state: entry.state.clone(),
             managed_by_nezha: true,
             context_chars: entry.manifest.context_chars,
+            categories: crate::autonomy::categories::infer_capability_categories(
+                &entry.name,
+                &entry.manifest.description,
+                &entry.manifest.tags,
+            ),
         });
     }
 
@@ -504,6 +527,7 @@ fn scan_skills_in_dir(
         }
         seen_names.insert(name.clone());
         let chars = content.chars().count();
+        let categories = crate::autonomy::categories::infer_capability_categories(&name, &desc, &[]);
         out.push(LocalCapabilityItem {
             key: format!("skill:{name}"),
             kind: "skill".to_string(),
@@ -523,6 +547,7 @@ fn scan_skills_in_dir(
             state: "available".to_string(),
             managed_by_nezha: false,
             context_chars: chars,
+            categories,
         });
     }
 }

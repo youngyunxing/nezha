@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { History, Pencil, Plus, RotateCcw, ShieldAlert } from "lucide-react";
 import type { AutonomyOverview, ErrorLibraryView, Rule, RuleTrigger } from "../../types";
 import { ruleKindLabel, ruleMatchesFilter, ruleStatusMeta, formatShortDateTime } from "./autonomyFormat";
+import { ruleScopeLabelZh } from "../../utils/ruleCategory";
 import { RuleEditDialog } from "./RuleEditDialog";
 
 export function RulesTab({
@@ -16,6 +17,7 @@ export function RulesTab({
   const [overview, setOverview] = useState<AutonomyOverview | null>(null);
   const [errorsView, setErrorsView] = useState<ErrorLibraryView | null>(null);
   const [filter, setFilter] = useState<"all" | "proposed" | "active" | "inactive">("all");
+  const [scopeFilter, setScopeFilter] = useState<"all" | "project" | "category" | "global">("all");
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -122,7 +124,7 @@ export function RulesTab({
             kind: payload.kind,
             triggers: payload.triggers,
             scope: payload.scope,
-            projectId: payload.scope === "global" ? null : projectId,
+            projectId: payload.scope === "global" || payload.scope === "category" ? null : projectId,
             rationale: payload.rationale,
             risk: "low",
           },
@@ -150,7 +152,7 @@ export function RulesTab({
   };
 
   const shown = rules
-    .filter((r) => ruleMatchesFilter(r, filter))
+    .filter((r) => ruleMatchesFilter(r, filter) && (scopeFilter === "all" || r.scope === scopeFilter || (scopeFilter === "project" && r.scope === "task")))
     .sort((a, b) => {
       if (a.status === "proposed" && b.status !== "proposed") return -1;
       if (b.status === "proposed" && a.status !== "proposed") return 1;
@@ -193,6 +195,28 @@ export function RulesTab({
           新增规则
         </button>
       </div>
+      <div className="au-toolbar" data-testid="rule-scope-filter-row">
+        <div className="au-chips">
+          {(
+            [
+              ["all", "全部层级"],
+              ["project", "项目级"],
+              ["category", "分类级"],
+              ["global", "全局级"],
+            ] as const
+          ).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              className="au-chip"
+              aria-pressed={scopeFilter === k}
+              onClick={() => setScopeFilter(k)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
 
       {overview?.conflict && (
         <div className="au-notice" role="alert" data-testid="claude-md-conflict-banner">
@@ -234,7 +258,7 @@ export function RulesTab({
             <div className="au-card-body">{r.statement}</div>
             <div className="au-meta-row">
               <span className="au-pill">{ruleKindLabel(r.kind)}</span>
-              <span className="au-pill">{r.scope === "global" ? "全局" : "项目"}</span>
+              <span className="au-pill">{ruleScopeLabelZh(r)}</span>
               <span className="au-pill">{r.origin === "manual" ? "手动" : "自动"}</span>
               <span className="au-muted">
                 v{r.version} · 命中 {r.stats.hits}

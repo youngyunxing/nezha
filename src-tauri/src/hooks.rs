@@ -1011,4 +1011,95 @@ mod hook_script_tests {
         assert!(!ctx.contains("注释剥离") && !ctx.contains("<!--"), "HTML comments stripped");
         assert!(ctx.contains("已知踩坑") && ctx.contains("E0599") && ctx.contains("import trait"));
     }
+
+    #[test]
+    fn category_scope_priority_order_project_over_matched_cat_over_global() {
+        let fixture = Fixture::new("select-cat-order");
+        let js = format!(
+            "import {{ selectContext, inferPromptCategories }} from '{}';\n\
+             const cats = inferPromptCategories('git worktree 分支');\n\
+             const index = {{\n\
+               rules: [\n\
+                 {{ id: 'r_glob', statement: '全局', scope: 'global', origin: 'auto', keywords: ['worktree'] }},\n\
+                 {{ id: 'r_cat_other', statement: '未命中分类', scope: 'category', category: 'ui', origin: 'auto', keywords: ['worktree'] }},\n\
+                 {{ id: 'r_cat', statement: '当轮命中分类', scope: 'category', category: 'git', origin: 'auto', keywords: ['worktree'] }},\n\
+                 {{ id: 'r_proj', statement: '项目规则', scope: 'project', origin: 'auto', keywords: ['worktree'] }}\n\
+               ], pitfalls: []\n\
+             }};\n\
+             const out = selectContext(index, 'git worktree 分支');\n\
+             console.log(JSON.stringify({{ cats, out }}));",
+            fixture.script.display()
+        );
+        let out = Command::new("node")
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(&js)
+            .env("NEZHA_HOOK_LIB_ONLY", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "node stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let parsed: Value = serde_json::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
+        assert_eq!(parsed["cats"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["cats"][0], "git");
+        let ids: Vec<&str> = parsed["out"]["ruleIds"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert_eq!(ids, vec!["r_proj", "r_cat", "r_cat_other", "r_glob"]);
+    }
+
+    #[test]
+    fn hook_merges_only_matched_cat_index_dedup_by_id_and_keeps_hash_dedup() {
+        let fixture = Fixture::new("cat-merge-e2e");
+        let cwd = fixture.setup_project_cwd();
+        fixture.write_rule_index(
+            "projA",
+            json!({
+                "v": 1, "projectId": "projA", "updatedAt": 1,
+                "rules": [
+                    { "id": "r_c_shared", "statement": "已在项目索引的分类规则", "scope": "category", "category": "git", "origin": "auto", "keywords": ["worktree"] },
+                    { "id": "r_p_only", "statement": "项目规则", "scope": "project", "origin": "auto", "keywords": ["worktree"] }
+                ],
+                "pitfalls": []
+            }),
+        );
+        let idx_dir = fixture.data_dir.join("autonomy").join("inject-index");
+        fs::write(
+            idx_dir.join("cat-git.json"),
+            json!({
+                "v": 1, "projectId": "cat-git", "updatedAt": 1,
+                "rules": [
+                    { "id": "r_c_shared", "statement": "已在项目索引的分类规则", "scope": "category", "category": "git", "origin": "auto", "keywords": ["worktree"] },
+                    { "id": "r_c_extra", "statement": "只存在于 cat-git 索引的分类规则", "scope": "category", "category": "git", "origin": "auto", "keywords": ["worktree"] }
+                ],
+                "pitfalls": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            idx_dir.join("cat-feishu.json"),
+            json!({
+                "v": 1, "projectId": "cat-feishu", "updatedAt": 1,
+                "rules": [
+                    { "id": "r_feishu_no", "statement": "不应加载的飞书分类规则", "scope": "category", "category": "feishu", "origin": "auto", "keywords": ["worktree"] }
+                ],
+                "pitfalls": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let payload = json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s-cat-merge", "prompt_id": "p1", "cwd": cwd, "prompt": "git worktree" });
+        let raw1 = fixture.run_capture("claude", payload.clone());
+        let v1: Value = serde_json::from_str(raw1.trim()).expect("first prompt injects stdout json");
+        let ctx = v1["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string();
+        assert!(ctx.contains("r_c_extra"), "rule from cat-git.json must be merged");
+        assert!(ctx.contains("r_p_only"));
+        assert_eq!(ctx.matches("r_c_shared]").count(), 1, "same rule id in project index and cat index injected once");
+        assert!(!ctx.contains("r_feishu_no"), "cat-feishu.json must not be read when prompt only hits git");
+
+        // 同 session 相同渲染内容 hash 去重（即使换 prompt_id 也不重复注入相同内容）
+        let mut payload2 = payload;
+        payload2["prompt_id"] = json!("p2");
+        let raw2 = fixture.run_capture("claude", payload2);
+        assert!(raw2.trim().is_empty(), "same session identical injected content suppressed by hash dedup");
+    }
 }

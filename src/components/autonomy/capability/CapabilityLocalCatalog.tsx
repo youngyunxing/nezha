@@ -3,10 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { History, Loader2, RefreshCw, ShieldCheck } from "lucide-react";
 import type { AuditReport, LocalCapabilityItem, LocalCatalogView } from "../../../types";
 import { AuditReportView, verdictMeta } from "./AuditReportView";
+import { CATEGORY_ORDER, capabilityLayerLabel, categoryLabelZh } from "../../../utils/ruleCategory";
 
 export function CapabilityLocalCatalog({ projectId, runG1, reloadSignal }: { projectId: string; runG1: boolean; reloadSignal: number }) {
   const [catalog, setCatalog] = useState<LocalCatalogView | null>(null);
   const [kindFilter, setKindFilter] = useState<"all" | "skill" | "mcp" | "plugin">("all");
+  const [catFilter, setCatFilter] = useState<string>("all");
   const [query, setQuery] = useState("");
   const [showCount, setShowCount] = useState(30);
   const [loading, setLoading] = useState(false);
@@ -34,15 +36,24 @@ export function CapabilityLocalCatalog({ projectId, runG1, reloadSignal }: { pro
     void load();
   }, [load, reloadSignal]);
 
+  const presentCategories = useMemo(() => {
+    const seen = new Set<string>();
+    for (const it of catalog?.items ?? []) {
+      for (const c of it.categories ?? []) seen.add(c);
+    }
+    return CATEGORY_ORDER.filter((c) => seen.has(c));
+  }, [catalog]);
+
   const filtered = useMemo(() => {
     const all = catalog?.items ?? [];
     const q = query.trim().toLowerCase();
     return all.filter((i) => {
       if (kindFilter !== "all" && i.kind !== kindFilter) return false;
+      if (catFilter !== "all" && !(i.categories ?? []).includes(catFilter)) return false;
       if (q && !`${i.name} ${i.description}`.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [catalog, kindFilter, query]);
+  }, [catalog, kindFilter, catFilter, query]);
 
   const auditItem = async (item: LocalCapabilityItem) => {
     setAuditingKey(item.key);
@@ -114,6 +125,27 @@ export function CapabilityLocalCatalog({ projectId, runG1, reloadSignal }: { pro
         </button>
       </div>
 
+      {presentCategories.length > 0 && (
+        <div className="au-toolbar" data-testid="cap-category-filter-row">
+          <div className="au-chips">
+            <button type="button" className="au-chip" aria-pressed={catFilter === "all"} onClick={() => setCatFilter("all")}>
+              全部分类
+            </button>
+            {presentCategories.map((c) => (
+              <button
+                key={c}
+                type="button"
+                className="au-chip"
+                aria-pressed={catFilter === c}
+                onClick={() => setCatFilter(c)}
+              >
+                {categoryLabelZh(c)}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="au-toolbar">
         <input
           className="au-input"
@@ -168,10 +200,13 @@ export function CapabilityLocalCatalog({ projectId, runG1, reloadSignal }: { pro
               </span>
             </div>
             <div className="au-meta-row">
-              <span className="au-pill">
-                {item.scope === "project" ? "项目" : item.scope === "plugin" ? "插件源" : "用户"}
+              <span className="au-pill" data-testid={`cap-layer-${item.key}`}>
+                {item.scope === "plugin" ? "插件源" : capabilityLayerLabel(item)}
               </span>
-              {item.managedByNezha && <span className="au-pill" data-tone="ok">Nezha 受管</span>}
+              {(item.categories ?? []).map((c) => (
+                <span key={c} className="au-pill">{categoryLabelZh(c)}</span>
+              ))}
+              {item.managedByNezha && <span className="au-pill" data-tone="ok">Flow Router 受管</span>}
               {item.needsAuth && <span className="au-pill" data-tone="warn">缺环境变量</span>}
               {item.version && <span className="au-muted">v{item.version}</span>}
             </div>

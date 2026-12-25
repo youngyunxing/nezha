@@ -9,7 +9,7 @@ import { InstallCardDialog } from "./capability/InstallCardDialog";
 export { AuditReportView } from "./capability/AuditReportView";
 
 export function CapabilityTab({ projectId }: { projectId: string }) {
-  const [runG1, setRunG1] = useState(false);
+  const runG1 = false;
   const [activeCard, setActiveCard] = useState<CapabilityInstallCard | null>(null);
   const [cardBusy, setCardBusy] = useState(false);
   const [cardError, setCardError] = useState("");
@@ -60,10 +60,7 @@ export function CapabilityTab({ projectId }: { projectId: string }) {
   return (
     <div data-testid="capability-tab">
       <div className="au-toolbar">
-        <label className="au-muted">
-          <input type="checkbox" checked={runG1} onChange={(e) => setRunG1(e.target.checked)} />{" "}
-          同时跑 G1 智能体安全审计（较慢，约 10–60 秒）
-        </label>
+        <span className="au-muted">默认按确定性规则做 G0 安全审计，并按项目/分类自动挂载匹配能力（无需手动开关）。</span>
       </div>
 
       {notice && (

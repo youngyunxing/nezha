@@ -457,6 +457,48 @@ interface InjectIndex {
 6. stdout **只写这一个 JSON 字符串**（不带任何 `console.log` / 调试输出，末尾不额外拼文本），写入 `inject-state.json` 失败不影响 stdout 输出（fail-open），最后 `process.exit(0)`。
 7. **事件记录（采用 `inject-log.jsonl` 桥接）**：hook 不直接写 telemetry 目录（避免 Node 进程与 Rust 后台写线程并发写同一文件）。每当真正输出 `additionalContext` 时，顺手执行一次 `appendFileSync(join(eventDir, "inject-log.jsonl"), JSON.stringify({ ts: Date.now(), sessionId: session_id, ruleIds: [...], chars: content.length, hash: h }) + "\n")`（此进程已持有本次 `wx` 锁，单赢家写入无竞争）。`event_watcher` 在现有循环里对每个任务目录分别维护 `events.jsonl` 与 `inject-log.jsonl` 两个 byte offset（某文件不存在只跳过该文件），增量读出 `inject-log` 行后由 Rust 侧转写 telemetry `rule.injected` 事件并累加规则 `hits` 统计（处理失败的行跳过 offset 前进，不阻塞后续行）。
 
+#### 5.5.1 记忆三层作用域与分类横切体系（目录、加载与自动沉淀，用户零开关）
+
+**设计原则**：「层级（`scope`）」决定作用范围与存放文件，「分类（`category`）」是横切技术/场景维度；三层记忆自动沉淀、自动索引、每轮按当前输入精准加载，不向用户暴露任何开关。
+
+1. **三层作用域定义与目录布局**（根目录仍是 `~/.nezha/autonomy/`，不迁移旧数据）：
+   ```
+   ~/.nezha/autonomy/
+     rules/
+       global.json                    # scope="global"：跨所有项目生效的通用偏好/底线（projectId=None）
+       <projectId>.json               # scope="project"（或兼容旧 task）：本项目专属规则（projectId=项目id）
+       category-<slug>.json           # scope="category"：分类级规则（category=slug，projectId=None，跨同分类项目共享）
+     project-meta/<key>.json          # suppressedRules 等元数据；category 分区 key 为 "category-<slug>"
+     inject-index/
+       global.json                    # 无项目 cwd 时的全局规则索引
+       <projectId>.json               # 项目动态索引 = active project 规则 + active global 规则 + 命中项目技术栈分类的 active category 规则
+       cat-<slug>.json                # 分类独立索引（每类单独 ≤20KB，不挤占项目索引预算；0 条时写空索引清陈旧内容）
+     claude-md-sync/...               # 项目 CLAUDE.md 托管区块状态（不变：仅常驻 active project 核心规则）
+   ```
+   - `slug` 校验：`^[a-z0-9][a-z0-9-]{0,31}$`（纯小写字母数字与连字符、不以连字符开头），文件名平铺在 `rules/` 根层（`category-<slug>.json`），因此现有 `locate_rule_file_in`、`record_injected_rule_hits`（扫 `rules/*.json`）**天然支持分类规则的状态修改、版本回滚与命中计数，不漏文件**；`rebuild_for_rule_file_in` 的 touched 过滤只保留 `known_projects` 中真实存在的项目 id（排除 `global` 与 `category-*`），绝不生成伪项目索引或把伪 key 当项目目录写 `CLAUDE.md`。
+2. **标准分类表与自动归类（`autonomy/categories.rs`）**：
+   - 13 个标准分类：`git`、`github`、`build`、`test`、`terminal`、`ui`、`network`、`feishu`、`model`、`storage`、`quant`、`security`、`general`；同时允许自定义合法 slug（规范化后去重）。
+   - `infer_primary_category(text)`：中英双语关键词打分（如 `worktree/分支/合并/git` → `git`，`cargo/tauri build/签名/打包` → `build`，`vitest/单测/测试` → `test`，`xterm/pty/resize/重绘` → `terminal`，`飞书/lark/cc-connect/审批` → `feishu`，`kimi/deepseek/模型/路由/协同` → `model`，`量化/聚宽/jqdata/akshare` → `quant` 等），取最高分非 general 分类，无信号回落 `general`。
+   - `infer_prompt_categories(prompt)`（Rust 与 Hook JS 同规则）：返回当轮 prompt 命中的非 `general` 分类（按分数降序，最多 3 个）。
+   - `infer_project_categories(root)`：只读轻量探测项目根目录标志（`.git` → `git`，`package.json` → `ui`/`build`，`Cargo.toml`/`src-tauri` → `build`，量化依赖或目录名 → `quant`），决定哪些分类规则常驻进该项目 `<pid>.json` 索引。
+3. **入库与自动生效规则**：
+   - `Rule` 新增 `category?: string`（serde `default` 向后兼容），`RuleCandidateInput` 新增可选 `category`。`VALID_SCOPES` 扩展含 `"category"`。
+   - `consider_candidates_in`：当 `scope == "category"` 时，优先用显式 `category`（经 slug/别名规范化，非法则跳过该条并记 `rule.rejected`），缺省自动调 `infer_primary_category(statement + triggers)`；写 `rules/category-<slug>.json`，`project_id = None`、`category = Some(slug)`，抑制名单 key 用 `"category-<slug>"`。`scope == "global"` 写 `global.json`、`category = None`；项目级写 `<projectId>.json`。
+   - 自动激活门槛不变：`decide_initial_status` 仅对 `global`、safety、中高风险、缺证据、冲突强制 `proposed`；**分类级规则与项目级一样**，满足 low risk + 有证据 + 非 safety + 无冲突即**自动激活**（无需用户确认）。
+   - 自动沉淀两个来源：
+     1. worklog 抽取 prompt（`prompts/worklog.md`）允许模型声明 `scope: "category"` + `category` 输出跨项目技术经验；`worklog.rs` 入库前修正非 project 候选的 `project_id = None`（避免 category 候选带着来源项目 id 串味）。
+     2. **跨项目错误指纹自动升级为分类踩坑规则**（`candidates_from_cross_project_errors_in`）：扫描各项目 `errors` 记录，同一归一化 `signature` 在 **≥2 个不同项目**出现、且有非空 `fix` 时，生成 `scope="category"`、`kind="pitfall"`、`risk="low"`、`evidence.errorSignatures` 非空、`category` 由 `pattern+sample+fix` 推断的候选（幂等合并 version/证据，已有规则走 `find_similar_index` 合并或 id 稳定不重复激活）。
+4. **两路加载（常驻 + 动态，严格不重不漏）**：
+   - **常驻层**：项目 `CLAUDE.md` 托管区块保持**只写 `active` 的 `project` 规则**（原有手改冲突保护、纯指针文件保护不变）；`global` 与 `category` 规则一律不进项目常驻区块，避免跨场景污染。
+   - **动态层（`nezha-hook.mjs` `UserPromptSubmit`）**：
+     - 先读 `<pid>.json`（或 cwd 不在已知项目时读 `global.json`）；
+     - 用 JS 端 `inferPromptCategories(prompt)` 得到本轮 `promptCats`（≤3 个），再读对应 `inject-index/cat-<slug>.json`（slug 严格来自内置白名单分类表，无路径风险），把其中的规则按 `id` **去重合并**进候选集（项目索引已含的分类规则不会重复）；
+     - `selectContext` 打分（先保留关键词命中门槛 `hits >= 1`，未命中触发词的规则绝不注入）：
+       `base = min(hits*5, 10)`；`origin === "manual"` ×1.2；随后按作用域乘系数：`project` ×1.1、`category` 且 `category` 命中当轮 `promptCats` ×1.0、`category` 非 general 但未命中本轮分类（仅由项目技术栈带入）×0.88、`category === "general"` ×0.85、`global` ×0.8。
+       阈值 `score >= 4`、最多 8 条、规则文本 ≤1200 字符、踩坑 ≤5 条 ≤600 字符，与 `inject-state.json` 同 session 最近 20 hash 去重、30 个 ruleIds 记录完全保留。
+   - 优先级直觉：**项目专属（1.1）> 当轮命中分类（1.0）> 项目栈弱相关分类（0.88）/ general 分类（0.85）> 全局（0.8）**，同优先级再看关键词命中数与 manual 加成。
+   - `autonomy_rule_inject_enabled = false` 时：`rebuild_project_index_in`、`rebuild_global_index_in` 与所有 `cat-*.json` 索引统一写空索引，hook 自然 0 输出（不变更 `~/.claude/settings.json` 结构）。
+
 ### 5.6 活文档（`autonomy/docs.rs`）
 
 **活文档白名单**（`project-meta/<projectId>.json` 的 `docTargets: Array<{ path, role, autoUpdate }>`，B4 修订）
@@ -636,6 +678,24 @@ interface InjectIndex {
 - 绑定记录：`capability/bindings.jsonl` 每任务一行 `{taskId, capabilities:[{key, version, toolsAllow?, toolsDeny?}], reason, ts}`；**注入上下文里不重复粘贴 Skill 正文/描述**（Claude 原生按 SKILL.md frontmatter 机制加载）。如希望模型优先想到某能力，可在 `UserPromptSubmit` 上下文里只加一行轻提示（如「本任务可用挂载能力：pdf-extract」，默认关，避免污染）。
 - 上下文成本：manifest 记录 Skill 文本字符数 / MCP 工具数与 schema 大小；单任务 Skill 总文本与 MCP 工具数超预算时裁低分能力并在绑定记录里标 `droppedByBudget`。
 
+#### 6.7.1 Skill / MCP 三层归属与分类自动挂载（需要轻量管理，全自动生效、无开关）
+
+**结论：需要管理，但用户不维护配置，系统按三层归属自动放置与挂载。**
+
+1. **三层归属模型**（统一沿用 `scope` / `project_id` / `manifest.tags` 现有字段，不新增重复表）：
+   - **项目层（`project`）**：① 项目原生目录 `.claude/skills/<name>`、项目 `.mcp.json`、`~/.claude.json` 的 `projects[root].mcpServers`（Claude Code 原生加载，Flow Router 只读识别，同名优先级最高）；② 受管安装时选择项目绑定的包（`CapabilityEntry.scope = "project"` 且 `project_id = Some(pid)`）——只在对应项目参与按需挂载，其他项目绝不误挂（`entry_matches_project` 硬门）。
+   - **分类层（`category`）**：受管池（`~/.nezha/capability/`）里具有明确领域分类的 Skill/MCP（`scope = "user"`，`project_id = None`），通过 `manifest.tags` 中的分类标签与 `infer_capability_categories(name, description, tags)` 计算出的分类集合（返回在 `LocalCapabilityItem.categories` 供 UI 展示）归属到 1–3 个标准分类（`git`/`build`/`test`/`feishu`/`github`/`quant` 等；无特定分类归 `general`）。
+   - **全局层（`global`）**：① 用户原生全局 `~/.claude/skills` 与 `~/.claude.json` 顶层 `mcpServers`（Claude Code 原生全局常驻，Flow Router 不重复通过 `--mcp-config`/`--plugin-dir` 注入以免双实例）；② 受管池中 `categories` 为 `["general"]` 的通用能力——跨场景共享，仅在 prompt 关键词/工具名相关时按需挂载。
+2. **任务启动时自动挂载（`bindings.rs`）**：
+   - 只有 `state == "available"` 且 `project_id` 匹配当前项目的包才进入打分；
+   - 原打分（名称命中 +10、`tags` 命中 +6、工具名命中 cap 12、描述词重叠 cap 8）基础上增加：
+     - **分类亲和加成**：`entry` 的非 `general` 分类与当轮 `infer_prompt_categories(prompt)` 相交 → `+4` 分；
+     - **项目绑定优先**：`entry.scope == "project"` 且 `project_id == 当前项目` 额外 `+2` 分（同分排序在项目绑定后仍按总分降序、key 字典序稳定）；
+   - 仍须 `>= MIN_MOUNT_SCORE (6)` 才挂载（单分类加成 +4 不会把完全无关能力推过门槛），单任务上限 Top 3 与 `context_chars` / `tools_schema_chars` / 工具数三维预算裁剪保持不变；挂载产物仍是 `--plugin-dir` / `--mcp-config` / task `settings.json`，退出自动清理。
+3. **界面（只展示归属与筛选，不给开关）**：
+   - 能力 Tab 顶部去掉 G1 checkbox（固定默认 G0 确定性审计）；
+   - 本机能力目录卡片显示**层级徽标**（项目层 / 分类层·按需 / 全局层）与**分类标签**（中文名），新增一行**分类筛选 chips**（`aria-pressed` 按钮，非 switch），方便按分类浏览 Skill/MCP。
+
 ### 6.8 能力事件与健康
 
 统一写 **telemetry `capability` domain**（`~/.nezha/telemetry/events/capability/<date>.jsonl`），事件 kind 严格用 `docs/observability-log.md` §4.5 catalog 表中的完整字符串：`capability.gap` / `capability.searched` / `capability.candidate_selected` / `capability.audited`（审计结果含 reject 都由它的 `verdict` 字段表达） / `capability.install_requested` / `capability.installed` / `capability.install_failed` / `capability.uninstalled` / `capability.health_checked` / `capability.upgraded` / `capability.rolled_back` / `capability.degraded` / `capability.sandbox_denied` / `capability.generated`。事件 `data` 带 `capabilityKey`、`verdict`（审计类）、`findingsByCategory` / 数量摘要（不记大段代码原文）与 `durationMs`。
@@ -692,7 +752,7 @@ interface InjectIndex {
 
 - `autonomy_worklog_enabled=false`：不产生后台 worklog 作业（手动「立即生成」按钮仍可显式触发一次并提示已覆盖开关）。
 - `autonomy_rule_capture_enabled=false`：worklog 仍写，但不解析/入库新规则候选（仍记错误指纹，便于观察）。
-- `autonomy_rule_inject_enabled=false`：hook 在 `UserPromptSubmit` **直接跳过打分与 stdout 输出**（`events.jsonl` 照常写，不影响状态机）；实现方式：`inject.rs` 判断开关关闭时**删除或写空 `inject-index/<projectId>.json`**，这样 hook 连开关值都不用读 Rust settings（hook 只读 `inject-index` 是否存在非空内容 + 开关文件 `autonomy/inject-enabled` 布尔标志文件——**更简单可靠：开关关闭时 `rules.rs` 原子写空索引（`rules: [], pitfalls: []`）或删除索引文件，hook 读到不存在/空索引自然不输出**；开启时再重建索引）。`CLAUDE.md` 托管区块不受此开关影响（由 `native_sync` 控制）。
+- `autonomy_rule_inject_enabled=false`：hook 在 `UserPromptSubmit` **直接跳过打分与 stdout 输出**（`events.jsonl` 照常写，不影响状态机）；实现方式：`inject.rs` 判断开关关闭时**删除或写空 `inject-index/<projectId>.json`**，这样 hook 连开关值都不用读 Rust settings（hook 只读 `inject-index` 是否存在非空内容 + 开关文件 `autonomy/inject-enabled` 布尔标志文件——**更简单可靠：开关关闭时 `rules.rs` 原子写空索引（`rules: [], pitfalls: []`）或删除索引文件，hook 读到不存在/空索引自然不输出**；开启时再重建索引）。`cat-<slug>.json` 分类索引同样写空索引，hook 因此同时停止项目/全局/分类三路动态规则注入。`CLAUDE.md` 托管区块不受此开关影响（由 `native_sync` 控制）。
 - `autonomy_rule_native_sync=false`：清除托管区块、全部规则回到动态注入索引（见 §5.4）。
 - `telemetry_enabled=false`：`emit` 直接返回（不序列化不入队），后台写线程空闲，已有历史文件保留（除非用户点 `telemetry_clear`）。
 - `auto_install_l1=false`：外部下载的 Skill 也全部需 G3 确认（本地已装只读能力展示不受限）。

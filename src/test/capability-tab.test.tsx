@@ -114,22 +114,21 @@ describe("CapabilityTab（本机目录 + G0/G1 审计展示）", () => {
     expect(screen.queryByText("playwright")).toBeNull();
   });
 
-  test("默认 G0 快速审计渲染报告、门禁与 findings，开启 G1 勾选后参数传递正确", async () => {
+  test("默认 G0 快速审计渲染报告与 findings，不再显示 G1 勾选开关，参数 runG1=false", async () => {
     render(<CapabilityTab projectId="p1" />);
     await screen.findByText("pdf-tool");
+    expect(screen.queryByLabelText(/同时跑 G1 智能体安全审计/)).toBeNull();
     fireEvent.click(screen.getAllByRole("button", { name: "G0 审计" })[0]);
     const card = await screen.findByTestId("audit-report-card");
     expect(card.textContent).toContain("审计通过");
     expect(card.textContent).toContain("run.py:12");
     expect(card.textContent).toContain("测试发现项说明");
 
-    fireEvent.click(screen.getByLabelText(/同时跑 G1 智能体安全审计/));
-    const item = screen.getByTestId("cap-item-skill:pdf-tool");
-    fireEvent.click(within(item).getByRole("button", { name: "G0+G1 审计" }));
     await waitFor(() => {
       const calls = invokeMock.mock.calls.filter(([c]) => c === "capability_audit_local_item");
+      expect(calls.length).toBeGreaterThan(0);
       const last = calls[calls.length - 1][1] as { runG1: boolean };
-      expect(last.runG1).toBe(true);
+      expect(last.runG1).toBe(false);
     });
   });
 

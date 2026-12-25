@@ -158,16 +158,25 @@ export function InsightsTab({ projectId }: { projectId: string }) {
         </button>
       </div>
       <div className="au-toolbar">
-        <button
-          type="button"
-          role="switch"
-          aria-label="只看当前项目"
-          aria-checked={onlyCurrentProject}
-          className="au-switch"
-          data-checked={onlyCurrentProject ? "true" : "false"}
-          onClick={() => setOnlyCurrentProject((v) => !v)}
-        />
-        <span className="au-muted">只看当前项目（关闭则统计全部项目）</span>
+        <div className="au-chips">
+          <button
+            type="button"
+            className="au-chip"
+            aria-pressed={!onlyCurrentProject}
+            onClick={() => setOnlyCurrentProject(false)}
+          >
+            全部项目
+          </button>
+          <button
+            type="button"
+            className="au-chip"
+            aria-label="只看当前项目"
+            aria-pressed={onlyCurrentProject}
+            onClick={() => setOnlyCurrentProject(true)}
+          >
+            只看当前项目
+          </button>
+        </div>
       </div>
 
       {error && (
