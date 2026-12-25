@@ -61,25 +61,6 @@ export function DocSyncSection({
     }
   };
 
-  const toggleAuto = async (v: DocTargetView) => {
-    if (!v.allowed) return;
-    setBusy(`toggle:${v.path}`);
-    setError("");
-    try {
-      const next = await invoke<DocTargetView[]>("autonomy_set_doc_target", {
-        projectId,
-        path: v.path,
-        autoUpdate: !v.autoUpdate,
-        role: v.role,
-      });
-      setTargets(Array.isArray(next) ? next : []);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(null);
-    }
-  };
-
   const addCustom = async () => {
     const p = newPath.trim();
     if (!p) return;
@@ -89,7 +70,7 @@ export function DocSyncSection({
       const next = await invoke<DocTargetView[]>("autonomy_set_doc_target", {
         projectId,
         path: p,
-        autoUpdate: false,
+        autoUpdate: true,
         role: "说明文档",
       });
       setTargets(Array.isArray(next) ? next : []);
@@ -158,7 +139,7 @@ export function DocSyncSection({
       <div className="au-details-body">
         <div className="au-muted">
           仅允许 `README.md`/`README_EN.md`/`CHANGELOG.md` 与 `docs/**/*.md`；`AGENTS.md`/`CLAUDE.md`/`docs/状态机.md` 等硬性禁改。
-          开启自动更新后，只有命中文档引用代码变更或脚本变更才触发模型定向编辑，且 `oldString` 必须唯一精确匹配。
+          白名单说明文档默认全部自动更新（无需开关）：只有命中文档引用代码变更或脚本变更才触发模型定向编辑，且 `oldString` 必须唯一精确匹配，改前自动备份。
         </div>
 
         {error && (
@@ -183,16 +164,9 @@ export function DocSyncSection({
             </div>
             {v.allowed ? (
               <div className="au-chips">
-                <button
-                  type="button"
-                  role="switch"
-                  aria-label={`自动更新 ${v.path}`}
-                  aria-checked={v.autoUpdate}
-                  className="au-switch"
-                  data-checked={v.autoUpdate ? "true" : "false"}
-                  disabled={busy !== null}
-                  onClick={() => void toggleAuto(v)}
-                />
+                <span className="au-pill" data-testid={`doc-auto-pill-${v.path}`}>
+                  {v.autoUpdate ? "自动更新" : "历史排除"}
+                </span>
                 <button
                   type="button"
                   className="au-btn au-btn-ghost"
@@ -212,7 +186,7 @@ export function DocSyncSection({
           <input
             className="au-input"
             aria-label="添加活文档白名单路径"
-            placeholder="添加 docs/xxx.md（默认先不自动更新）"
+            placeholder="添加 docs/xxx.md（默认自动更新）"
             value={newPath}
             onChange={(e) => setNewPath(e.target.value)}
           />
@@ -224,7 +198,7 @@ export function DocSyncSection({
         <div className="au-chips">
           <button type="button" className="au-btn" disabled={busy !== null} onClick={() => void runNow(null)}>
             {busy === "run:all" ? <Loader2 size={11} className="au-spin" /> : <Play size={11} />}
-            检查已开启自动更新的文档
+            立即检查白名单自动更新
           </button>
           <button type="button" className="au-btn au-btn-ghost" disabled={busy !== null} onClick={() => void runDrift()}>
             <FileSearch size={11} />

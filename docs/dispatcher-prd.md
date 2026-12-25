@@ -193,7 +193,7 @@
 
 ### 5.1 统一入口
 
-- FR-1：新增桌面总台输入框（全局快捷键 / 侧栏入口），输入自然语言。
+- FR-1：桌面统一入口是**会话列表底部常驻输入框**（`DispatcherInlineBar`，固定在左侧 `TaskPanel` 会话滚动区下方，不挤占终端高度、不弹模态窗口）；全局 `⌘K` 直接聚焦该输入框（不打开弹窗、不切换弹窗开关）。自动跳转**恒开启且界面无开关**；需要确认候选、查看排队或错误提示时，仅在输入框上方弹出轻量浮卡，提交后仍不遮挡会话。
 - FR-2：支持显式短路：
   - `@项目` / `@项目别名`
   - `#会话`
@@ -280,7 +280,7 @@
 - FR-34：可撤销与可返回：自动跳转后 toast 显示「已跳转到「项目 · 会话」 [返回]」约 5 秒；点返回回到跳转前视图（项目 / 任务或新建页）；跳回即视为一次路由纠错信号（写 `routing.feedback correction:"revert_jump"`）。
 - FR-35：不丢草稿：入口保持全局（不随项目切换卸载）；被路由走时用户正在输入的下一条内容保留；如果入口按项目嵌入，则草稿按项目持久化。
 - FR-36：`clarify` / 低置信确认时不跳转：留在入口展示候选/确认卡片，用户点选后再跳。
-- FR-37：飞书等外部入口（Step 14）：后端完成决策后 emit `dispatcher:execute`（携带 `RouteDecision`）给前端 webview，由前端 `useDispatcher` 统一执行 `create/resume/send`（保证 PTY Channel 与前端任务列表一致）并执行内部 `navigateToTask`；前端若缺少该项目/任务，先 `load_projects` / `load_project_tasks` 同步再执行/跳转；窗口不可见则不跳、仅置未读/角标并回执飞书卡片。设置项 `dispatcher_auto_jump`（默认开）控制桌面是否自动跳屏，外部入口是否跳转可单独配置（默认关，不打扰桌面正在工作的用户）。执行结果通过 `dispatcher_report_execution` 回报后端发飞书回执卡。
+- FR-37：飞书等外部入口（Step 14）：后端完成决策后 emit `dispatcher:execute`（携带 `RouteDecision`）给前端 webview，由前端 `useDispatcher` 统一执行 `create/resume/send`（保证 PTY Channel 与前端任务列表一致）并执行内部 `navigateToTask`；前端若缺少该项目/任务，先 `load_projects` / `load_project_tasks` 同步再执行/跳转；窗口不可见则不跳、仅置未读/角标并回执飞书卡片。桌面端自动跳转恒开启（`dispatcher_auto_jump` 后端强制归一化为 `true`，忽略外部 `false` patch，界面不渲染开关；仅保留防抢焦点保护——用户手动切走/窗口隐藏时不强跳，给 5s「返回」或「前往」条），外部入口跳转不抢桌面屏幕。执行结果通过 `dispatcher_report_execution` 回报后端发飞书回执卡。
 - FR-38：打点（经专用命令 `dispatcher_record_execution` 写入 telemetry `routing` domain，见 `observability-log.md` §4.2）：`routing.executed { requestId, action, targetTaskId?, targetProjectId?, result, durationMs, error? }` 与 `routing.navigated { requestId, action, targetProjectId?, targetTaskId?, elapsedMs, blockedReason? }`；`blockedReason` ∈ `user_navigated` / `window_hidden` / `clarify` / `auto_jump_disabled`。
 
 **技术落点（已核对现有代码）**：Nezha 是单窗口 SPA，导航状态集中在 `src/App.tsx`：`activeProject`、`projectViews`（`{ selectedTaskId, isNewTask, localSession }`）、`mountedProjectIds`、`updateProjectView`、`mountProject`、`markTaskRead`。现有新建/恢复/fork 已经有同样的三连跳转（`handleSubmitTask` L1078–1084：`setActiveProject` + `mountProject` + `updateProjectView({selectedTaskId})`；resume/fork 同）。实施时抽出统一 `navigateToTask(projectId, taskId, { source, requestId })` 并在 Dispatcher 结果/事件处调用；无需新路由库、不改后端窗口模型。

@@ -20,7 +20,7 @@
 ## Key Features
 
 ### 1. Unified Dispatcher (`⌘K`)
-- Press `⌘K` (or click “统一入口” at the top of the task sidebar) to send a request: continue an active session, wake a sleeping session, create a new one, or fork.
+- A persistent unified-entry input box sits at the bottom of the session sidebar (no modal dialog to open). Press `⌘K` anywhere to focus it and send a request: continue an active session, wake a sleeping session, create a new one, or fork. Auto-jump is always on (no toggle) with focus-steal protection.
 - Explicit overrides always win: `/new`, `@Project`, `#keyword`, `/fork`, `/fast`, `/deep`, `@model:<id>`. Control tokens are stripped before reaching Claude's TUI.
 - 5-minute sticky follow-up context; auto-jump focus protection (never steals focus after you navigate away or when the window is hidden) with a 5s Undo banner; per-task FIFO queue that **never presses Enter when a session is `input_required`** (waiting for permission/answers).
 

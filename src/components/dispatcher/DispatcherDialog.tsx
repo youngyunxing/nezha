@@ -78,8 +78,6 @@ export function DispatcherDialog({
     setDraft,
     snapshot,
     recent,
-    autoJump,
-    toggleAutoJump,
     submit,
     confirm,
     feedback,
@@ -142,18 +140,6 @@ export function DispatcherDialog({
               </Dialog.Description>
             </div>
             <div className="dp-header-right">
-              <label className="dp-switch-label">
-                <span>自动跳转</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={autoJump}
-                  aria-label="自动跳转"
-                  className="dp-switch"
-                  data-checked={autoJump ? "true" : "false"}
-                  onClick={() => void toggleAutoJump(!autoJump)}
-                />
-              </label>
               <button
                 type="button"
                 className="dp-icon-btn"

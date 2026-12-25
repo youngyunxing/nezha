@@ -5,7 +5,7 @@ import type { Project, RouteDecision, Task } from "../types";
 import { I18nProvider } from "../i18n";
 import { useDispatcher } from "../hooks/useDispatcher";
 import type { ViewSnapshot } from "../utils/dispatchExecutor";
-import { DispatcherDialog } from "../components/dispatcher/DispatcherDialog";
+import { DispatcherInlineBar } from "../components/dispatcher/DispatcherInlineBar";
 import { DispatcherBanner } from "../components/dispatcher/DispatcherBanner";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
@@ -47,7 +47,7 @@ function makeDecision(overrides: Partial<RouteDecision> = {}): RouteDecision {
 
 const invokeState = {
   decideResult: makeDecision(),
-  autoJump: true,
+  storedAutoJump: true,
 };
 
 function Harness({ tasks }: { tasks: Task[] }) {
@@ -78,10 +78,13 @@ function Harness({ tasks }: { tasks: Task[] }) {
     <I18nProvider>
       <input data-testid="fake-terminal-input" readOnly value="" onChange={() => {}} />
       <div data-testid="current-view">{view.selectedTaskId ?? "none"}</div>
-      <button type="button" data-testid="open-dp" onClick={() => dispatcher.setOpen(true)}>
-        打开总台
-      </button>
-      <DispatcherDialog dispatcher={dispatcher} tasks={tasks} projects={PROJECTS} />
+      <DispatcherInlineBar
+        dispatcher={dispatcher}
+        projectId="p1"
+        active={true}
+        tasks={tasks}
+        projects={PROJECTS}
+      />
       <DispatcherBanner
         banner={dispatcher.snapshot.banner}
         onRevert={() => void dispatcher.feedback("revert_jump")}
@@ -91,18 +94,19 @@ function Harness({ tasks }: { tasks: Task[] }) {
         }}
         onClose={dispatcher.clearBanner}
       />
+      <span data-testid="auto-jump-value">{String(dispatcher.autoJump)}</span>
     </I18nProvider>
   );
 }
 
 beforeEach(() => {
   invokeState.decideResult = makeDecision();
-  invokeState.autoJump = true;
+  invokeState.storedAutoJump = true;
   invokeMock.mockReset();
-  invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+  invokeMock.mockImplementation(async (cmd: string) => {
     switch (cmd) {
       case "load_app_settings":
-        return { dispatcher_auto_jump: invokeState.autoJump, send_shortcut: "mod_enter" };
+        return { dispatcher_auto_jump: invokeState.storedAutoJump, send_shortcut: "mod_enter" };
       case "models_get_state":
         return { policy: { tiers: { fast: "ds", standard: "ds", deep: "kimi" } } };
       case "dispatcher_recent":
@@ -115,9 +119,6 @@ beforeEach(() => {
         return { ok: true };
       case "dispatcher_feedback":
         return null;
-      case "save_autonomy_settings":
-        invokeState.autoJump = Boolean((args?.patch as { dispatcherAutoJump?: boolean })?.dispatcherAutoJump);
-        return { dispatcher_auto_jump: invokeState.autoJump };
       default:
         return null;
     }
@@ -128,46 +129,48 @@ afterEach(() => {
   cleanup();
 });
 
-describe("Dispatcher UI + useDispatcher", () => {
-  test("① ⌘K capture shortcut toggles dialog, ignores Ctrl+K / Cmd+Shift+K, draft survives close and reopen", async () => {
+describe("会话下方常驻统一入口 DispatcherInlineBar + useDispatcher", () => {
+  test("① 直接就是输入框（无弹窗无开关），⌘K 聚焦输入框，忽略 Ctrl+K / Cmd+Shift+K，草稿保留", async () => {
     render(<Harness tasks={[makeTask("t0"), makeTask("t1")]} />);
     expect(screen.queryByRole("dialog")).toBeNull();
+    const dock = screen.getByTestId("dispatcher-inline-dock");
+    expect(within(dock).queryByRole("switch")).toBeNull();
+    expect(screen.queryByRole("switch", { name: "自动跳转" })).toBeNull();
+
+    const ta = screen.getByLabelText("统一入口需求输入") as HTMLTextAreaElement;
+    expect(ta.tagName).toBe("TEXTAREA");
 
     fireEvent.keyDown(window, { key: "k", metaKey: true, ctrlKey: true });
     fireEvent.keyDown(window, { key: "k", metaKey: true, shiftKey: true });
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).not.toBe(ta);
 
     fireEvent.keyDown(window, { key: "k", metaKey: true });
-    expect(await screen.findByRole("dialog")).toBeTruthy();
+    expect(document.activeElement).toBe(ta);
 
-    const ta = screen.getByLabelText("统一入口需求输入") as HTMLTextAreaElement;
     fireEvent.change(ta, { target: { value: "写到一半的草稿内容" } });
-    fireEvent.click(screen.getByLabelText("关闭统一入口"));
-    expect(screen.queryByRole("dialog")).toBeNull();
-
-    // 再按大写 K 的 ⌘K 重新打开
     fireEvent.keyDown(window, { key: "K", metaKey: true });
-    expect(await screen.findByRole("dialog")).toBeTruthy();
-    expect((screen.getByLabelText("统一入口需求输入") as HTMLTextAreaElement).value).toBe("写到一半的草稿内容");
+    expect(document.activeElement).toBe(ta);
+    expect(ta.value).toBe("写到一半的草稿内容");
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  test("② auto jump sends cleanPrompt via send_input, closes dialog, and 返回 restores view + sends revert_jump feedback", async () => {
+  test("② 自动跳转恒开：即使磁盘存 false 也忽略并跳屏，send_input 发送干净文本，返回可恢复视图", async () => {
+    invokeState.storedAutoJump = false;
     render(<Harness tasks={[makeTask("t0"), makeTask("t1")]} />);
-    fireEvent.keyDown(window, { key: "k", metaKey: true });
-    const ta = await screen.findByLabelText("统一入口需求输入");
+    await waitFor(() => expect(screen.getByTestId("auto-jump-value").textContent).toBe("true"));
+    const ta = screen.getByLabelText("统一入口需求输入");
     fireEvent.change(ta, { target: { value: "/fast 帮我补个测试" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     await waitFor(() => expect(screen.getByTestId("current-view").textContent).toBe("t1"), { timeout: 2500 });
-    // send_input 两次：paste 干净文本 + 延时后回车（不携带 /fast）
     const sendCalls = invokeMock.mock.calls.filter(([cmd]) => cmd === "send_input");
     expect(sendCalls[0][1]).toEqual({ taskId: "t1", data: "\x1b[200~干净的需求\x1b[201~" });
     expect(sendCalls[1][1]).toEqual({ taskId: "t1", data: "\r" });
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "save_autonomy_settings")).toBe(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
 
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull(), { timeout: 1500 });
     const banner = screen.getByTestId("dispatcher-banner");
     expect(banner.getAttribute("data-kind")).toBe("jumped");
-
     fireEvent.click(within(banner).getByText("返回"));
     await waitFor(() => expect(screen.getByTestId("current-view").textContent).toBe("t0"));
     expect(screen.queryByTestId("dispatcher-banner")).toBeNull();
@@ -175,7 +178,7 @@ describe("Dispatcher UI + useDispatcher", () => {
     expect(fb?.[1]).toMatchObject({ correction: "revert_jump" });
   });
 
-  test("③ low confidence clarify stays in dialog without sending; 不是这个 marks reassign and restores input draft", async () => {
+  test("③ low confidence clarify 在输入框上方浮卡展示候选（不开模态窗），不是这个恢复原草稿", async () => {
     invokeState.decideResult = makeDecision({
       autoExecute: false,
       action: "clarify",
@@ -186,15 +189,14 @@ describe("Dispatcher UI + useDispatcher", () => {
       cleanPrompt: "帮我弄一下那个",
     });
     render(<Harness tasks={[makeTask("t0"), makeTask("t1")]} />);
-    fireEvent.keyDown(window, { key: "k", metaKey: true });
-    const ta = await screen.findByLabelText("统一入口需求输入");
+    const ta = screen.getByLabelText("统一入口需求输入");
     fireEvent.change(ta, { target: { value: "帮我弄一下那个" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     await screen.findByTestId("dispatcher-confirm-panel");
     expect(invokeMock.mock.calls.filter(([c]) => c === "send_input")).toHaveLength(0);
     expect(screen.getByTestId("current-view").textContent).toBe("t0");
-    expect(screen.queryByRole("dialog")).not.toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
 
     fireEvent.click(screen.getByText("不是这个"));
     await waitFor(() => {
@@ -205,34 +207,21 @@ describe("Dispatcher UI + useDispatcher", () => {
     expect(fb?.[1]).toMatchObject({ correction: "reassign" });
   });
 
-  test("④ running target queues message with position and supports cancel", async () => {
+  test("④ running target 在浮卡排队显示位置并支持取消", async () => {
     invokeState.decideResult = makeDecision({ cleanPrompt: "排队第一条" });
     render(<Harness tasks={[makeTask("t0"), makeTask("t1", "running")]} />);
-    fireEvent.click(screen.getByTestId("open-dp"));
-    const ta = await screen.findByLabelText("统一入口需求输入");
+    const ta = screen.getByLabelText("统一入口需求输入");
     fireEvent.change(ta, { target: { value: "排队第一条" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     const list = await screen.findByTestId("dispatcher-queue-list");
-    await waitFor(() => expect(list.textContent).toContain("第 1 位"));
+    await waitFor(() => expect(list.textContent).toContain("排队第一条"));
     expect(invokeMock.mock.calls.filter(([c]) => c === "send_input")).toHaveLength(0);
     fireEvent.click(within(list).getByRole("button", { name: "取消排队" }));
     await waitFor(() => expect(screen.queryByTestId("dispatcher-queue-list")).toBeNull());
   });
 
-  test("⑤ 自动跳转 switch persists via save_autonomy_settings and updates aria-checked", async () => {
-    render(<Harness tasks={[makeTask("t1")]} />);
-    fireEvent.click(screen.getByTestId("open-dp"));
-    const sw = await screen.findByRole("switch", { name: "自动跳转" });
-    await waitFor(() => expect(sw.getAttribute("aria-checked")).toBe("true"));
-    fireEvent.click(sw);
-    await waitFor(() => expect(sw.getAttribute("aria-checked")).toBe("false"));
-    expect(invokeMock.mock.calls.find(([c]) => c === "save_autonomy_settings")?.[1]).toEqual({
-      patch: { dispatcherAutoJump: false },
-    });
-  });
-
-  test("⑥ input_required decision never writes PTY; candidate 只跳转去处理权限 only navigates", async () => {
+  test("⑥ input_required decision 绝不写 PTY；只跳转去处理权限仅导航并收起确认浮卡", async () => {
     invokeState.decideResult = makeDecision({
       autoExecute: false,
       action: "continue_active",
@@ -241,8 +230,7 @@ describe("Dispatcher UI + useDispatcher", () => {
       candidates: [{ taskId: "t-in", projectId: "p1", score: 9, reason: "权限阻塞" }],
     });
     render(<Harness tasks={[makeTask("t0"), makeTask("t-in", "input_required")]} />);
-    fireEvent.click(screen.getByTestId("open-dp"));
-    const ta = await screen.findByLabelText("统一入口需求输入");
+    const ta = screen.getByLabelText("统一入口需求输入");
     fireEvent.change(ta, { target: { value: "帮我回它" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
@@ -250,6 +238,7 @@ describe("Dispatcher UI + useDispatcher", () => {
     expect(screen.queryByText("确认转入")).toBeNull();
     fireEvent.click(screen.getByText("只跳转去处理权限"));
     await waitFor(() => expect(screen.getByTestId("current-view").textContent).toBe("t-in"));
+    await waitFor(() => expect(screen.queryByTestId("dispatcher-confirm-panel")).toBeNull());
     expect(invokeMock.mock.calls.filter(([c]) => c === "send_input")).toHaveLength(0);
   });
 });

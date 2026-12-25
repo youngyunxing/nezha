@@ -583,3 +583,125 @@
 .dp-collab-chip:hover {
   background: var(--accent-subtle);
 }
+
+/* ── 会话列表底部常驻统一入口（无模态弹窗、无自动跳转开关） ── */
+.dp-inline-dock {
+  position: relative;
+  flex-shrink: 0;
+  padding: 6px 8px 8px;
+  border-top: 1px solid var(--border-dim);
+  background: var(--bg-sidebar);
+}
+
+.dp-inline-card {
+  border: 1px solid var(--border-medium);
+  border-radius: 8px;
+  background: var(--bg-card);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dp-inline-card:focus-within {
+  border-color: var(--accent);
+}
+
+.dp-inline-topline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.dp-inline-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.dp-inline-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.45;
+  font-family: inherit;
+  max-height: 120px;
+}
+
+.dp-inline-textarea::placeholder {
+  color: var(--text-muted);
+}
+
+.dp-inline-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.dp-inline-send-hint {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.dp-inline-send-btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
+.dp-inline-popover {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 4px;
+  width: 460px;
+  max-width: min(560px, 72vw);
+  max-height: 56vh;
+  overflow-y: auto;
+  z-index: 950;
+  background: var(--bg-card);
+  border: 1px solid var(--border-medium);
+  border-radius: 10px;
+  box-shadow: var(--shadow-popover);
+  padding: 8px;
+}
+
+.dp-inline-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px 4px;
+}
+
+.dp-inline-popover-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.dp-inline-toast-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 0 2px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dp-inline-toast-line span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

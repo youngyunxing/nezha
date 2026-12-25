@@ -41,8 +41,8 @@ export interface UseDispatcherResult {
   snapshot: DispatchSnapshot;
   recent: RecentDispatch[];
   recentLoading: boolean;
+  /** 恒为 true（自动跳转默认开且无开关） */
   autoJump: boolean;
-  toggleAutoJump: (next: boolean) => Promise<void>;
   submit: (text?: string) => Promise<void>;
   confirm: (opts: Parameters<DispatchExecutor["confirmAction"]>[0]) => Promise<void>;
   feedback: (correction: Parameters<DispatchExecutor["sendFeedback"]>[0]) => Promise<void>;
@@ -58,12 +58,10 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
   const [draft, setDraft] = useState("");
   const [recent, setRecent] = useState<RecentDispatch[]>([]);
   const [recentLoading, setRecentLoading] = useState(false);
-  const [autoJump, setAutoJump] = useState(true);
+  const autoJump = true;
 
   const argsRef = useRef(args);
   argsRef.current = args;
-  const autoJumpRef = useRef(true);
-  autoJumpRef.current = autoJump;
   const policyRef = useRef<ModelPolicy | null>(null);
 
   const deps = useMemo<DispatcherDeps>(
@@ -71,7 +69,7 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
       getTasks: () => argsRef.current.tasks,
       getProjects: () => argsRef.current.projects,
       getModelPolicy: () => policyRef.current,
-      isAutoJumpEnabled: () => autoJumpRef.current,
+      isAutoJumpEnabled: () => true,
       getUserNavEpoch: () => argsRef.current.userNavEpochRef.current,
       isWindowVisible: () => (typeof document === "undefined" ? true : document.visibilityState !== "hidden"),
       getCurrentView: () => argsRef.current.getCurrentView(),
@@ -135,15 +133,6 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
 
   const refreshSettings = useCallback(async () => {
     try {
-      const s = await invoke<{ dispatcher_auto_jump?: boolean }>("load_app_settings");
-      if (typeof s?.dispatcher_auto_jump === "boolean") {
-        setAutoJump(s.dispatcher_auto_jump);
-        autoJumpRef.current = s.dispatcher_auto_jump;
-      }
-    } catch {
-      /* 默认开启 */
-    }
-    try {
       const m = await invoke<ModelsState>("models_get_state");
       policyRef.current = m?.policy ?? null;
     } catch {
@@ -190,29 +179,16 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     if (open) void refreshRecent();
   }, [open, refreshRecent]);
 
-  // 全局 ⌘K：window capture 阶段监听，优先于 xterm 内部按键处理。
+  // 全局 ⌘K：window capture 阶段监听，优先于 xterm 内部按键处理；聚焦会话下方常驻输入框，不弹模态窗。
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isDispatcherToggleShortcut(e)) return;
       e.preventDefault();
       e.stopPropagation();
-      setOpen((prev) => !prev);
+      window.dispatchEvent(new CustomEvent("nezha:focus-dispatch-input"));
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, []);
-
-  const toggleAutoJump = useCallback(async (next: boolean) => {
-    setAutoJump(next);
-    autoJumpRef.current = next;
-    try {
-      await invoke("save_autonomy_settings", { patch: { dispatcherAutoJump: next } });
-      window.dispatchEvent(new CustomEvent("nezha:app-settings-changed"));
-    } catch (err) {
-      setAutoJump(!next);
-      autoJumpRef.current = !next;
-      argsRef.current.notify(`保存自动跳转开关失败：${String(err)}`, "error");
-    }
   }, []);
 
   const submit = useCallback(
@@ -274,7 +250,6 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     recent,
     recentLoading,
     autoJump,
-    toggleAutoJump,
     submit,
     confirm,
     feedback,

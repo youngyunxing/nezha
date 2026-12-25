@@ -80,7 +80,7 @@ function makeProposal(overrides: Partial<InsightProposal> = {}): InsightProposal
 }
 
 const targetList: DocTargetView[] = [
-  { path: "README.md", role: "说明文档", autoUpdate: false, configured: false, exists: true, allowed: true },
+  { path: "README.md", role: "说明文档", autoUpdate: true, configured: false, exists: true, allowed: true },
   { path: "AGENTS.md", role: "权威文件", autoUpdate: false, configured: false, exists: true, allowed: false },
 ];
 
@@ -194,26 +194,16 @@ describe("InsightsTab 看板、复盘与导出", () => {
 });
 
 describe("DocSyncSection 活文档白名单、备份还原与漂移体检", () => {
-  test("白名单开关、禁改保护展示与手动定向更新", async () => {
+  test("白名单默认自动更新徽标（无开关）、禁改保护展示与手动定向更新", async () => {
     render(<DocSyncSection projectId="p1" selectedTaskId="t1" />);
-    const sw = await screen.findByRole("switch", { name: "自动更新 README.md" });
-    expect(sw.getAttribute("aria-checked")).toBe("false");
+    const row = await screen.findByTestId("doc-target-README.md");
+    expect(within(row).queryByRole("switch")).toBeNull();
+    expect(screen.getByTestId("doc-auto-pill-README.md").textContent).toContain("自动更新");
 
-    expect(screen.queryByRole("switch", { name: "自动更新 AGENTS.md" })).toBeNull();
+    expect(screen.queryByRole("switch")).toBeNull();
     expect(screen.getByText("禁改保护")).toBeTruthy();
 
-    fireEvent.click(sw);
-    await waitFor(() => {
-      const calls = invokeMock.mock.calls.filter(([c]) => c === "autonomy_set_doc_target");
-      expect(calls[calls.length - 1][1]).toEqual({
-        projectId: "p1",
-        path: "README.md",
-        autoUpdate: true,
-        role: "说明文档",
-      });
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "定向更新" }));
+    fireEvent.click(within(row).getByRole("button", { name: "定向更新" }));
     await waitFor(() => {
       const calls = invokeMock.mock.calls.filter(([c]) => c === "autonomy_run_doc_update_now");
       expect(calls[calls.length - 1][1]).toEqual({ projectId: "p1", taskId: "t1", path: "README.md" });
@@ -222,7 +212,7 @@ describe("DocSyncSection 活文档白名单、备份还原与漂移体检", () =
 
   test("添加非法文档路径显示后端拒绝原因；备份一键还原与漂移体检可用", async () => {
     render(<DocSyncSection projectId="p1" selectedTaskId={null} />);
-    await screen.findByRole("switch", { name: "自动更新 README.md" });
+    await screen.findByTestId("doc-auto-pill-README.md");
 
     fireEvent.change(screen.getByLabelText("添加活文档白名单路径"), { target: { value: "CLAUDE.md" } });
     fireEvent.click(screen.getByRole("button", { name: "加入白名单" }));

@@ -1,5 +1,5 @@
 import { Fragment, useState } from "react";
-import { X, Keyboard, Settings as SettingsIcon, Type, Zap, ExternalLink, Cpu, Brain, MessageSquare } from "lucide-react";
+import { X, Keyboard, Settings as SettingsIcon, Type, Zap, ExternalLink, Cpu } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   ThemeVariant,
@@ -17,8 +17,6 @@ import { ShortcutsPanel } from "./app-settings/ShortcutsPanel";
 import { FontPanel } from "./app-settings/FontPanel";
 import { HooksPanel } from "./app-settings/HooksPanel";
 import { ModelRoutingPanel } from "./app-settings/ModelRoutingPanel";
-import { AutonomySettingsPanel } from "./app-settings/AutonomySettingsPanel";
-import { FeishuSettingsPanel } from "./app-settings/FeishuSettingsPanel";
 import { getAgentSettingsFilePath } from "./app-settings/shared";
 import type { AgentKey, AppSettingsNavItem, NavKey, NavSection } from "./app-settings/types";
 
@@ -28,8 +26,6 @@ const NAV_ITEMS: AppSettingsNavItem[] = [
   { key: "shortcuts", labelKey: "appSettings.shortcuts", section: "application", icon: Keyboard },
   { key: "hooks", labelKey: "appSettings.hooks", section: "application", icon: Zap },
   { key: "model-routing", labelKey: "appSettings.modelRouting", section: "application", icon: Cpu },
-  { key: "autonomy", labelKey: "appSettings.autonomy", section: "application", icon: Brain },
-  { key: "feishu", labelKey: "appSettings.feishu", section: "application", icon: MessageSquare },
   {
     key: "claude",
     labelKey: "Claude Code",
@@ -194,10 +190,6 @@ export function AppSettingsDialog({
             <HooksPanel key="hooks" />
           ) : activeNav === "model-routing" ? (
             <ModelRoutingPanel key="model-routing" />
-          ) : activeNav === "autonomy" ? (
-            <AutonomySettingsPanel key="autonomy" />
-          ) : activeNav === "feishu" ? (
-            <FeishuSettingsPanel key="feishu" />
           ) : (
             <AgentConfigPanel
               key={activeNav}

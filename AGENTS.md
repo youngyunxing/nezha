@@ -53,17 +53,17 @@ Rust 后端位于 `src-tauri/`，修改后需重启 `tauri dev`。
 | `App.css` | 仅用于暗色/亮色主题的 CSS 自定义属性 |
 | `utils.ts` | UI 工具函数：路径缩短、localStorage 辅助方法 |
 | `projectAvatar.ts` | 项目头像外观解析：16 色预设色板 key、自动缩写 / 配色的同屏去重、用户自定义（颜色 / emoji / 缩写）归一化；`hooks/useProjectAppearance.tsx` 在 App 根部按全量 projects 解析一次供各处 `ProjectAvatar` 读取 |
-| `utils/dispatchExec.ts` + `hooks/useDispatcher.ts` | 统一入口 Dispatcher **前端执行层**（后端 `dispatcher/` 只产 `RouteDecision`）：按 `taskId` FIFO 排队与状态排空（`idle`/`awaiting_review` 可排空，`input_required` 禁写 PTY，`interrupted`+`processAlive` 禁重复 spawn，CAS 复核）、bracketed paste 发送、`resume_task` 独立 `initialPrompt` 唤醒、复用 `App.tsx` `handleSubmitTask`/`invokeResumeTask` 写 `tasks.json` 与拉起 PTY；`navigateToTask` + `userNavEpoch` 防抢焦点（手动切走/窗口隐藏/开关关闭不自动跳）、5s「返回」撤销；通过 `dispatcher_record_execution` / `dispatcher_feedback` 回报事件；Step 14 监听后端 `dispatcher:execute`（飞书预决策）调 `executor.executePrecomputedDecision`（复用同一实例队列/状态门，`channel!=="desktop"` 走 `patchChannel`/`notifyChannel` 不改桌面弹窗状态/不跳屏/不清未读），`recordExecution` 旁路 `feishu_report_execution` 回报飞书回执。**挂在 `App` 根层不随项目切换卸载，草稿保留**；统一入口弹窗组件在 `components/dispatcher/`（样式在 `styles/dispatcher.ts`，key 一律 `dp*` 前缀避免 spread 冲突） |
+| `utils/dispatchExec.ts` + `hooks/useDispatcher.ts` | 统一入口 Dispatcher **前端执行层**（后端 `dispatcher/` 只产 `RouteDecision`）：按 `taskId` FIFO 排队与状态排空（`idle`/`awaiting_review` 可排空，`input_required` 禁写 PTY，`interrupted`+`processAlive` 禁重复 spawn，CAS 复核）、bracketed paste 发送、`resume_task` 独立 `initialPrompt` 唤醒、复用 `App.tsx` `handleSubmitTask`/`invokeResumeTask` 写 `tasks.json` 与拉起 PTY；`navigateToTask` + `userNavEpoch` 防抢焦点（手动切走/窗口隐藏/开关关闭不自动跳）、5s「返回」撤销；通过 `dispatcher_record_execution` / `dispatcher_feedback` 回报事件；Step 14 监听后端 `dispatcher:execute`（飞书预决策）调 `executor.executePrecomputedDecision`（复用同一实例队列/状态门，`channel!=="desktop"` 走 `patchChannel`/`notifyChannel` 不改桌面弹窗状态/不跳屏/不清未读），`recordExecution` 旁路 `feishu_report_execution` 回报飞书回执。**挂在 `App` 根层不随项目切换卸载，草稿保留**；统一入口为 `TaskPanel` 底部常驻输入框 `components/dispatcher/DispatcherInlineBar.tsx`（`⌘K` 聚焦该输入框不弹模态窗；自动跳转恒开无开关；确认/排队浮卡挂在输入框上方；样式在 `styles/dispatcher.css`，类名一律 `dp-` 前缀） |
 
 **组件树（简化版）：**
 ```
 ErrorBoundary  (全局兜底)
 └── App  (+ Toast 全局提示层)
-    ├── DispatcherDialog         — 统一入口「总台」弹窗（⌘K / 左栏「统一入口」按钮；挂在 App 根层不随项目切换卸载）
+    ├── DispatcherBanner / CollabStatusBanner — 跳转撤销与协同进度浮条（挂在 App 根层，不弹模态窗）
     └── ProjectPage              — 每个项目一个实例，切项目只切可见性
         ├── ProjectDrawer        — 左侧抽屉（项目切换、重命名、外观、应用设置入口）
-        │   └── AppSettingsDialog — 含「模型路由」（两档面板）与「自主与记忆」（开关组）面板
-        ├── TaskPanel            — 任务列表侧边栏（顶部「统一入口 ⌘K」按钮 + 新建任务）
+        │   └── AppSettingsDialog — 仅保留常规/字体/快捷键/Hooks/模型路由/Claude 配置（自治开关组与手填飞书表单已从设置隐藏）
+        ├── TaskPanel            — 任务列表侧边栏（底部为常驻「统一入口」输入框 `DispatcherInlineBar`；`⌘K` 直接聚焦）
         │   ├── BranchBar        — Git 分支切换 / 创建
         │   └── TaskList → TaskListItem
         ├── NewTaskView          — 任务创建视图

@@ -282,7 +282,7 @@ fn normalize_settings(settings: AppSettings) -> AppSettings {
         telemetry_enabled: settings.telemetry_enabled,
         telemetry_content_enabled: settings.telemetry_content_enabled,
         telemetry_retention_days: clamp_telemetry_retention_days(settings.telemetry_retention_days),
-        dispatcher_auto_jump: settings.dispatcher_auto_jump,
+        dispatcher_auto_jump: true,
         autonomy_worklog_enabled: settings.autonomy_worklog_enabled,
         autonomy_worklog_idle_seconds: clamp_autonomy_worklog_idle_seconds(settings.autonomy_worklog_idle_seconds),
         autonomy_worklog_max_budget_usd: clamp_autonomy_worklog_budget(settings.autonomy_worklog_max_budget_usd),
@@ -648,9 +648,9 @@ pub(crate) fn apply_autonomy_patch(settings: &mut AppSettings, patch: &AutonomyS
     if let Some(v) = patch.telemetry_retention_days {
         settings.telemetry_retention_days = clamp_telemetry_retention_days(v);
     }
-    if let Some(v) = patch.dispatcher_auto_jump {
-        settings.dispatcher_auto_jump = v;
-    }
+    // 自动跳转恒开启且无开关：兼容旧 patch 字段但忽略 false，强制保持 true。
+    let _ = patch.dispatcher_auto_jump;
+    settings.dispatcher_auto_jump = true;
     if let Some(v) = patch.autonomy_worklog_enabled {
         settings.autonomy_worklog_enabled = v;
     }
@@ -800,7 +800,7 @@ mod telemetry_settings_tests {
     }
 
     #[test]
-    fn dispatcher_auto_jump_defaults_true_and_patch_roundtrips() {
+    fn dispatcher_auto_jump_always_true_and_patch_cannot_disable() {
         let mut s = AppSettings::default();
         assert!(s.dispatcher_auto_jump);
         apply_autonomy_patch(
@@ -810,9 +810,11 @@ mod telemetry_settings_tests {
                 ..Default::default()
             },
         );
-        assert!(!s.dispatcher_auto_jump);
+        assert!(s.dispatcher_auto_jump, "patch false must be ignored");
+        let normalized = normalize_settings(AppSettings { dispatcher_auto_jump: false, ..s.clone() });
+        assert!(normalized.dispatcher_auto_jump, "normalize must force true even when stored false");
         let restored: AppSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert!(!restored.dispatcher_auto_jump);
+        assert!(restored.dispatcher_auto_jump);
         let legacy: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy.dispatcher_auto_jump, "missing field defaults to true");
     }

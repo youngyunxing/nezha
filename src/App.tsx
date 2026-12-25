@@ -53,7 +53,6 @@ import { useCollabWorkflow } from "./hooks/useCollabWorkflow";
 import { CollabConfirmDialog } from "./components/collab/CollabConfirmDialog";
 import { CollabStatusBanner } from "./components/collab/CollabStatusBanner";
 import type { DispatchCreateTaskInput, ViewSnapshot } from "./utils/dispatchExecutor";
-import { DispatcherDialog } from "./components/dispatcher/DispatcherDialog";
 import { DispatcherBanner } from "./components/dispatcher/DispatcherBanner";
 import { shouldFinishTaskOnEscape } from "./taskEscape";
 import { loadAttentionSeen, saveAttentionSeen, type AttentionSeenMap } from "./attentionSeen";
@@ -2244,7 +2243,7 @@ function App() {
               onUiFontFamilyChange={setUiFontFamily}
               monoFontFamily={monoFontFamily}
               onMonoFontFamilyChange={setMonoFontFamily}
-              onOpenDispatcher={() => dispatcher.setOpen(true)}
+              dispatcher={dispatcher}
               onUserNavigate={notifyUserNavigate}
             />
           );
@@ -2264,12 +2263,6 @@ function App() {
         onDelete={handleDeletePreset}
       />
 
-      <DispatcherDialog
-        dispatcher={dispatcher}
-        tasks={tasks}
-        projects={projects}
-        onOpenCollab={(draftText) => collab.openConfirm(draftText, activeProject?.id ?? null)}
-      />
       <CollabConfirmDialog
         open={collab.confirmOpen}
         prefillPrompt={collab.confirmPrefill.prompt}

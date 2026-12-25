@@ -208,9 +208,9 @@ pub(crate) fn list_doc_target_views_in(base: &Path, project_id: &str, project_ro
     let mut out: Vec<DocTargetView> = Vec::new();
     for path in paths {
         let configured = by_path.get(&path);
-        let auto_update = configured.map(|c| c.auto_update).unwrap_or(false);
-        let role = configured.map(|c| c.role.clone()).unwrap_or_else(|| "说明文档".to_string());
         let allowed = is_allowed_living_doc_path(&path);
+        let auto_update = allowed && configured.map(|c| c.auto_update).unwrap_or(true);
+        let role = configured.map(|c| c.role.clone()).unwrap_or_else(|| "说明文档".to_string());
         let exists = resolve_existing_doc_in(project_root, &path).is_ok();
         out.push(DocTargetView { path, role, auto_update, configured: configured.is_some(), exists, allowed });
     }
@@ -224,6 +224,38 @@ pub(crate) fn list_doc_target_views_in(base: &Path, project_id: &str, project_ro
         };
         rank(&a.path).cmp(&rank(&b.path)).then_with(|| a.path.cmp(&b.path))
     });
+    out
+}
+
+/// 自动更新候选（用户零配置）：默认候选说明文档（README/CHANGELOG/docs 下白名单 md/mdx）全量自动纳入，
+/// 再并入 `project-meta.docTargets` 里显式 `autoUpdate: true` 的补充项；显式写 `autoUpdate: false` 的历史条目排除。
+/// 硬禁文件（AGENTS/CLAUDE/docs/状态机.md 等）由 `is_allowed_living_doc_path` 一律过滤。
+pub(crate) fn select_auto_doc_candidates(meta: &super::rules::ProjectMeta, target_root: &Path) -> Vec<String> {
+    let mut disabled: BTreeSet<String> = BTreeSet::new();
+    for d in &meta.doc_targets {
+        if !d.auto_update {
+            disabled.insert(normalize_rel(&d.path));
+        }
+    }
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out: Vec<String> = Vec::new();
+    {
+        let mut push_candidate = |p: String| {
+            let norm = normalize_rel(&p);
+            if !norm.is_empty() && is_allowed_living_doc_path(&norm) && !disabled.contains(&norm) && seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        };
+        for p in default_candidate_doc_paths(target_root) {
+            push_candidate(p);
+        }
+        for d in &meta.doc_targets {
+            if d.auto_update {
+                push_candidate(d.path.clone());
+            }
+        }
+    }
+    out.truncate(15);
     out
 }
 
@@ -774,17 +806,12 @@ async fn run_doc_update_job(job: super::jobs::AutonomyJob) -> Result<Value, Stri
             }
             let mut m2 = meta.clone();
             if !m2.doc_targets.iter().any(|d| normalize_rel(&d.path) == *mp) {
-                m2.doc_targets.push(DocTarget { path: mp.clone(), role: "说明文档".into(), auto_update: false });
+                m2.doc_targets.push(DocTarget { path: mp.clone(), role: "说明文档".into(), auto_update: true });
                 let _ = save_project_meta_in(&base, &project_id, &m2);
             }
             vec![mp.clone()]
         } else {
-            meta.doc_targets
-                .iter()
-                .filter(|d| d.auto_update)
-                .map(|d| normalize_rel(&d.path))
-                .filter(|p| is_allowed_living_doc_path(p))
-                .collect()
+            select_auto_doc_candidates(&meta, &target_root)
         };
         candidate_paths.truncate(15);
         if candidate_paths.is_empty() {
@@ -1264,8 +1291,8 @@ mod tests {
         fs::write(proj.join("docs").join("guide.md"), "g").unwrap();
 
         let views0 = list_doc_target_views_in(&base, "p1", &proj);
-        assert!(views0.iter().any(|v| v.path == "README.md" && v.exists && !v.auto_update && !v.configured));
-        assert!(views0.iter().any(|v| v.path == "docs/guide.md" && v.exists && !v.auto_update));
+        assert!(views0.iter().any(|v| v.path == "README.md" && v.exists && v.auto_update && !v.configured));
+        assert!(views0.iter().any(|v| v.path == "docs/guide.md" && v.exists && v.auto_update));
 
         let mut meta = load_project_meta_in(&base, "p1");
         meta.doc_targets.push(DocTarget { path: "docs/guide.md".into(), role: "指南".into(), auto_update: true });
@@ -1273,6 +1300,34 @@ mod tests {
         let views1 = list_doc_target_views_in(&base, "p1", &proj);
         let guide = views1.iter().find(|v| v.path == "docs/guide.md").unwrap();
         assert!(guide.configured && guide.auto_update);
+    }
+
+    #[test]
+    fn auto_doc_candidates_cover_defaults_without_manual_config_and_never_touch_rule_docs() {
+        let tmp = temp_dir("auto-doc-cands");
+        let proj = tmp.path.join("proj");
+        fs::create_dir_all(proj.join("docs")).unwrap();
+        fs::write(proj.join("README.md"), "r").unwrap();
+        fs::write(proj.join("docs").join("guide.md"), "g").unwrap();
+        fs::write(proj.join("docs").join("状态机.md"), "s").unwrap();
+        fs::write(proj.join("AGENTS.md"), "a").unwrap();
+
+        let meta = crate::autonomy::rules::ProjectMeta::default();
+        let cands = select_auto_doc_candidates(&meta, &proj);
+        assert!(cands.contains(&"README.md".to_string()));
+        assert!(cands.contains(&"docs/guide.md".to_string()));
+        assert!(!cands.iter().any(|p| p.contains("状态机") || p == "AGENTS.md"));
+
+        // 显式 opt-out 的条目排除；显式补充的白名单文件并入
+        fs::write(proj.join("docs").join("extra.md"), "e").unwrap();
+        let mut meta2 = meta;
+        meta2.doc_targets.push(DocTarget { path: "docs/guide.md".into(), role: "指南".into(), auto_update: false });
+        meta2.doc_targets.push(DocTarget { path: "docs/extra.md".into(), role: "额外".into(), auto_update: true });
+        meta2.doc_targets.push(DocTarget { path: "AGENTS.md".into(), role: "规则".into(), auto_update: true });
+        let cands2 = select_auto_doc_candidates(&meta2, &proj);
+        assert!(!cands2.contains(&"docs/guide.md".to_string()));
+        assert!(cands2.contains(&"docs/extra.md".to_string()));
+        assert!(!cands2.contains(&"AGENTS.md".to_string()));
     }
 
     #[test]

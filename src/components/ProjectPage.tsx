@@ -21,6 +21,7 @@ import type { QuickInput as QuickInputItem } from "../quickInputs";
 import type { HandoffOptions } from "./running-view/FlowHandoff";
 import type { ProjectRenameResult } from "../projectName";
 import { TaskPanel } from "./TaskPanel";
+import type { useDispatcher } from "../hooks/useDispatcher";
 import { NewTaskDialog } from "./new-task/NewTaskDialog";
 import { RunningView } from "./RunningView";
 import { FileExplorer } from "./FileExplorer";
@@ -117,7 +118,7 @@ export function ProjectPage({
   onUiFontFamilyChange,
   monoFontFamily,
   onMonoFontFamilyChange,
-  onOpenDispatcher,
+  dispatcher,
   onUserNavigate,
 }: {
   project: Project;
@@ -208,7 +209,7 @@ export function ProjectPage({
   onUiFontFamilyChange: (family: FontFamily) => void;
   monoFontFamily: FontFamily;
   onMonoFontFamilyChange: (family: FontFamily) => void;
-  onOpenDispatcher?: () => void;
+  dispatcher?: ReturnType<typeof useDispatcher>;
   onUserNavigate?: () => void;
 }) {
   // 会话标签的配色键：按任务 / 本地会话记（见 mainTabs.ts）
@@ -436,7 +437,10 @@ export function ProjectPage({
         onRenamingTaskIdChange={setRenamingTaskId}
         taskDisplayWindow={taskDisplayWindow}
         onTaskDisplayWindowChange={onTaskDisplayWindowChange}
-        onOpenDispatcher={onOpenDispatcher}
+        dispatcher={dispatcher}
+        allTasks={tasks}
+        allProjects={allProjects}
+        panelVisible={visible}
       />
       <div style={s.mainContent}>
         {(sessionTabLabel !== null || openFiles.length > 0 || openDiff) && (

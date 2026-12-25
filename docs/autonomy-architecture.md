@@ -460,7 +460,7 @@ interface InjectIndex {
 ### 5.6 活文档（`autonomy/docs.rs`）
 
 **活文档白名单**（`project-meta/<projectId>.json` 的 `docTargets: Array<{ path, role, autoUpdate }>`，B4 修订）
-- **默认只允许「说明类」文档进入自动更新候选**：`README.md`、`README_EN.md`、`CHANGELOG.md`（按需）以及用户在面板显式添加的 `docs/*.md` 指南文档；每项 `{ path, role, autoUpdate }`，首次发现时 `autoUpdate` **默认为 false**，需用户在面板勾选开启（或在白名单内说明文档标记默认建议项由用户一次确认）。**防自举循环原则：规则类权威文件永不进入自动活文档清单。**
+- **默认自动更新（用户零配置，无开关）**：默认候选 = 项目（或任务 worktree）下实际存在的 `README.md`、`README_EN.md`、`CHANGELOG.md` 与白名单内 `docs/**/*.md(x)`（排除 `docs/状态机.md` 等硬禁文件），合并 `project-meta/<projectId>.json` 中 `docTargets` 里 `autoUpdate != false` 的补充项，去重后上限 15 个进入候选；只有 `decide_doc_trigger` 命中确定性理由（用户明确要求更新文档、`package.json` scripts 变动且文档含对应命令、文档反引号引用的代码路径变更）才进入模型定向编辑，每次最多改 `MAX_DOCS_PER_RUN` 篇，改前自动备份到私有目录（0600/0700）且不 commit，支持一键还原。`list_doc_target_views_in` 未配置项 `autoUpdate` 默认 `true`，`DocSyncSection` 只展示只读状态徽标、不再渲染开关。**防自举循环原则：规则类权威文件（`AGENTS.md`/`CLAUDE.md`/`docs/状态机.md` 等）永不进入自动活文档清单。**
 - **硬性禁改名单（即使 `autoUpdate=true` 也拒绝写，Rust 双重校验）**：`AGENTS.md`、`CLAUDE.md`（规则托管走 §5.4 专用函数）、`docs/状态机.md`、`knowledge/references/**`、`.workbuddy/**`、`.git/**`，以及任何 canonicalize 后不在项目根目录内的路径（防 `../` 穿越与 symlink 逃逸；`CLAUDE.md` 软链接到别处也拒绝）。用户可在面板把非禁改的说明文档加入/移出白名单或改 `autoUpdate`。
 
 **触发判据**（worklog 作业里由确定性 diff 判断，不靠模型猜）
@@ -684,7 +684,7 @@ interface InjectIndex {
 | `capability_web_search_enabled` | `false` | Step 11 | 网页 HTML 搜索源独立开关（默认关；即使开也永不自动安装网页链接来源） |
 | `capability_auto_mount` | `true` | Step 11 | task 级能力按需挂载总开关（false 时 `run_task`/`resume_task` 不追加 `--mcp-config`/`--plugin-dir`） |
 | `capability_strict_mcp` | `false` | Step 11 | 「纯净 MCP 模式」：仅当本任务确有挂载 MCP 时追加 `--strict-mcp-config`（默认 false 保留用户项目原有 MCP） |
-| `dispatcher_auto_jump` | `true` | Step 5 | FR-33/37 自动跳转开关 |
+| `dispatcher_auto_jump` | `true` | Step 5 | 自动跳转恒开（`normalize_settings` 强制 `true`，忽略 `false` patch，界面无开关；防抢焦点规则仍生效） |
 
 保存命令：`save_autonomy_settings(patch: AutonomySettingsPatch)`（payload 只含本节白名单字段，全部 `Option<T>` + `#[serde(default)]`）：内部在现有 settings 读写锁内做 **读原 settings → 只覆盖 patch 中非空白名单字段 → 原子写回**（不整表替换，避免覆盖其他设置面板并发修改的字段）；若涉及 `claude_global_hooks` 变化则调 `hooks::regenerate_claude_settings` 并按开关 `uninject_claude_settings_at` 清理全局 marker 项。
 
