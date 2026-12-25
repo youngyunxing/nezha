@@ -161,10 +161,10 @@ ErrorBoundary  (全局兜底)
 |------|----------------------------------|
 | `ask` | `--permission-mode default`（`NEZHA_SMART_PERM=0`，每次询问全走原生权限弹窗） |
 | `auto_edit` | `--permission-mode acceptEdits`（`NEZHA_SMART_PERM=0`） |
-| `full_access`（界面标签「智能放权」） | **`--permission-mode default` + `NEZHA_SMART_PERM=1`**（**不再传 `--dangerously-skip-permissions`**） |
+| `full_access`（界面标签「完全授权」） | **`--permission-mode bypassPermissions` + `NEZHA_SMART_PERM=1`**（原生完全授权零弹窗，同时 PreToolUse Hook 仍生效把 `rm` 改去废纸篓；已实测 bypassPermissions 下 hook `updatedInput` 正常执行；不传 `--dangerously-skip-permissions` 旗标） |
 
-**智能放权门禁（2026-12-25 二次拍板：删文件自动入废纸篓不批，其他所有操作全部自动执行不弹窗，微信/飞书/桌面统一）**：
-- 由 `PreToolUse` Hook（`nezha-hook.mjs` `decidePreToolPermission`）在 `NEZHA_SMART_PERM === "1"` 时做**纯函数权限决策**并写 `stdout` `hookSpecificOutput`（**绝不输出 `ask`**）：
+**完全授权门禁（2026-12-25 二次拍板：Claude Code 启动用完全授权无需确认模式，删文件自动入废纸篓不批，其他所有操作全部直接执行不弹窗）**：
+- 由 默认权限档位 `full_access`（界面标签「完全授权」，UI 新建/协同/统一入口默认均为 `full_access`）启动与 `--resume` 都带 `--permission-mode bypassPermissions`。`PreToolUse` Hook（`nezha-hook.mjs` `decidePreToolPermission`）在 `NEZHA_SMART_PERM === "1"` 时做**纯函数权限决策**并写 `stdout` `hookSpecificOutput`（**绝不输出 `ask`**，bypassPermissions 下 Hook 仍执行并应用 `updatedInput`）：
   - **`rm` 删文件自动去废纸篓（`allow` + `updatedInput`）**：用带引号/heredoc/重定向/`$( )`/反引号感知的 shell 词法器 `rewriteRmToTrash` 把简单命令段开头的真实 `rm`（含 `sudo rm`、`/bin/rm`；支持 `-rf` 等 flag 与 `--`）改写为 `python3 ~/.nezha/hooks/nezha-trash.py <原参数>`；`nezha-trash.py`（由 `hooks.rs` 随 `nezha-hook.mjs` 一并写入并 0755）把目标原子移入 **`~/.Trash`**（macOS 废纸篓可找回；同名加时间戳序号绝不覆盖；不存在按 `rm -f` 语义跳过成功；拒绝 `/`、`$HOME`、`/System` 等保护根目录且绝不回退 rm；软链接只移链接本身；写 `~/.nezha/trash-audit.jsonl` 0600 审计）。引号字符串、`grep "rm -rf"`、heredoc 正文里的 `rm` 文本一律不改。
   - **其他一切非交互工具自动 `allow`（零弹窗）**：Bash 非 rm 命令、`Write`/`Edit`、MCP `mcp__*` 及未来工具全部直接 `allow`。
   - **不干预（`none`）**：仅交互提问 `AskUserQuestion`、计划确认 `ExitPlanMode`/`EnterPlanMode`（保留原生交互，非权限审批），以及 `NEZHA_SMART_PERM != "1"` 或非 `NEZHA_TASK_ID`/`NEZHA_EVENT_DIR` 的非飞流进程。
