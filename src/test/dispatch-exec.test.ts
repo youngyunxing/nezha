@@ -80,6 +80,10 @@ describe("dispatchExec pure helpers", () => {
     expect(describeRecentStatus("executed_ok")).toEqual({ label: "已送达", tone: "ok" });
     expect(describeRecentStatus("queued").label).toBe("排队中");
     expect(describeRecentStatus("rejected").tone).toBe("muted");
+    expect(describeRecentStatus("decided", false)).toEqual({ label: "待确认", tone: "warn" });
+    expect(describeRecentStatus("decided")).toEqual({ label: "已决策", tone: "muted" });
+    expect(describeRecentStatus("superseded")).toEqual({ label: "已被新消息取代", tone: "muted" });
+    expect(describeRecentStatus("expired")).toEqual({ label: "已过期未执行", tone: "muted" });
     expect(describeBlockReason("casual_greeting")).toContain("直接说要做什么");
   });
 

@@ -325,6 +325,9 @@ export interface RecentDispatch {
   targetProjectId?: string;
   status: string;
   reason: string;
+  blockReason?: string;
+  autoExecute?: boolean;
+  channel?: string;
 }
 
 /** `unified_session_list_records` 返回的统一会话问答记录（`unified_session.rs`，camelCase） */

@@ -152,7 +152,7 @@ export function describeBlockReason(reason: string | undefined): string {
 
 export type RecentTone = "ok" | "warn" | "fail" | "muted";
 
-export function describeRecentStatus(status: string): { label: string; tone: RecentTone } {
+export function describeRecentStatus(status: string, autoExecute?: boolean): { label: string; tone: RecentTone } {
   switch (status) {
     case "executed_ok":
       return { label: "已送达", tone: "ok" };
@@ -164,7 +164,15 @@ export function describeRecentStatus(status: string): { label: string; tone: Rec
       return { label: "失败", tone: "fail" };
     case "rejected":
       return { label: "已否决", tone: "muted" };
+    case "superseded":
+      return { label: "已被新消息取代", tone: "muted" };
+    case "expired":
+      return { label: "已过期未执行", tone: "muted" };
     case "decided":
+      // auto_execute=false 的 confirm/clarify 项停在该状态是「还在等用户确认」，用 warn 与真已送达区分开
+      return autoExecute === false
+        ? { label: "待确认", tone: "warn" }
+        : { label: "已决策", tone: "muted" };
     default:
       return { label: "已决策", tone: "muted" };
   }

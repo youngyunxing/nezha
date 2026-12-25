@@ -18,6 +18,10 @@ pub(crate) const RECENT_FAILED: &str = "executed_failed";
 pub(crate) const RECENT_NEEDS_ATTENTION: &str = "needs_attention";
 pub(crate) const RECENT_QUEUED: &str = "queued";
 pub(crate) const RECENT_REJECTED: &str = "rejected";
+pub(crate) const RECENT_SUPERSEDED: &str = "superseded";
+pub(crate) const RECENT_EXPIRED: &str = "expired";
+/// `decided` 状态超过 30 分钟未进入执行回报，读取视图按已过期收敛（避免旧待确认项永久挂前台）。
+pub(crate) const RECENT_DECIDED_TTL_MS: i64 = 30 * 60 * 1000;
 pub(crate) const RECENT_CAP: usize = 200;
 
 static RECENT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -92,10 +96,46 @@ pub(crate) fn save_recent_to(path: &Path, items: &[RecentDispatch]) -> Result<()
     write_json_atomic(path, &items.to_vec())
 }
 
+fn effective_recent_channel(channel: Option<&str>) -> &str {
+    channel.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("desktop")
+}
+
+/// 纯函数：同渠道写入新决策时，其它仍是 `decided` 的旧记录改为 `superseded`（同 requestId 与其它状态不动）。
+pub(crate) fn mark_superseded_decided_for_channel(
+    items: &mut [RecentDispatch],
+    request_id: &str,
+    channel: &str,
+) {
+    let ch = effective_recent_channel(Some(channel));
+    for r in items.iter_mut() {
+        if r.status == RECENT_DECIDED
+            && r.request_id != request_id
+            && effective_recent_channel(r.channel.as_deref()) == ch
+        {
+            r.status = RECENT_SUPERSEDED.to_string();
+        }
+    }
+}
+
+/// 纯函数：总台/快照读取视图收敛——仍为 `decided` 且超 TTL 未执行回报的条目标 `expired`（不改原切片）。
+pub(crate) fn converge_recent_view(items: &[RecentDispatch], now_ms: i64) -> Vec<RecentDispatch> {
+    items
+        .iter()
+        .map(|r| {
+            let mut c = r.clone();
+            if c.status == RECENT_DECIDED && now_ms.saturating_sub(c.ts) > RECENT_DECIDED_TTL_MS {
+                c.status = RECENT_EXPIRED.to_string();
+            }
+            c
+        })
+        .collect()
+}
+
 pub(crate) fn recent_snapshot() -> Vec<RecentDispatch> {
-    recent_path()
+    let raw = recent_path()
         .map(|p| load_recent_from(&p))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    converge_recent_view(&raw, chrono::Local::now().timestamp_millis())
 }
 
 pub(crate) fn record_decision_to_recent(
@@ -106,7 +146,8 @@ pub(crate) fn record_decision_to_recent(
 ) -> Result<(), String> {
     let _guard = recent_lock().lock();
     let path = recent_path()?;
-    let cur = load_recent_from(&path);
+    let mut cur = load_recent_from(&path);
+    mark_superseded_decided_for_channel(&mut cur, &decision.request_id, channel);
     let excerpt = crate::telemetry::redact::redact_text(raw_prompt.trim());
     let (prompt_excerpt, _) = truncate_chars(&excerpt, 200);
     let item = RecentDispatch {
@@ -233,6 +274,44 @@ mod tests {
         assert_eq!(list.len(), 200);
         assert_eq!(list[0].request_id, "r204");
         assert_eq!(list[199].request_id, "r5", "oldest 5 items (r0..r4) pushed out");
+    }
+
+    #[test]
+    fn stale_decided_superseded_by_same_channel_new_decision_and_expired_by_ttl() {
+        let now = 10_000_000i64;
+        let mut list = vec![
+            item("old-desk", now - 60_000),
+            item("old-desk-legacy-none-ch", now - 50_000),
+            item("old-feishu", now - 40_000),
+            item("done-ok", now - 30_000),
+            item("expired-dec", now - RECENT_DECIDED_TTL_MS - 1),
+        ];
+        list[1].channel = None; // 旧版未落 channel 的记录归 desktop
+        list[2].channel = Some("feishu".into());
+        list[3].status = RECENT_OK.into();
+        list[4].channel = Some("wechat".into());
+
+        mark_superseded_decided_for_channel(&mut list, "new-desk", "desktop");
+        assert_eq!(list[0].status, RECENT_SUPERSEDED, "同 desktop 旧 decided 被新决策取代");
+        assert_eq!(list[1].status, RECENT_SUPERSEDED, "无 channel 旧记录视为 desktop 一并取代");
+        assert_eq!(list[2].status, RECENT_DECIDED, "不同 channel 的 feishu 待确认不受桌面新决策影响");
+        assert_eq!(list[3].status, RECENT_OK, "已执行成功记录绝不改成 superseded");
+        assert_eq!(list[4].status, RECENT_DECIDED, "旧 decided 未被本次取代时保持原样，过期交由读取视图收敛");
+
+        // 纯视图过期收敛：超 30min 的 decided → expired，其它状态不变；原切片不被改写
+        let view = converge_recent_view(&list, now);
+        assert_eq!(view[4].status, RECENT_EXPIRED);
+        assert_eq!(view[2].status, RECENT_DECIDED, "feishu 未满 30min 不提前过期");
+        assert_eq!(view[3].status, RECENT_OK);
+        assert_eq!(list[4].status, RECENT_DECIDED, "纯视图函数不改原数组");
+
+        // sticky 只认 executed_ok，不受 superseded/expired 影响
+        let valid = std::collections::HashSet::from(["t-old-desk".to_string()]);
+        assert_eq!(
+            crate::dispatcher::sticky::find_sticky_target(&view, "继续", now, &valid, 300_000),
+            None,
+            "被取代的旧 decided 绝不会成为 sticky 目标"
+        );
     }
 
     #[test]

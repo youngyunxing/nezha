@@ -30,7 +30,7 @@ function RecentRows({ items, onJumpTask }: { items: RecentDispatch[]; onJumpTask
         <span>{items.length} 条</span>
       </div>
       {items.slice(0, 6).map((r) => {
-        const st = describeRecentStatus(r.status);
+        const st = describeRecentStatus(r.status, r.autoExecute);
         return (
           <div key={r.requestId} className="dp-recent-row">
             <div className="dp-row-main">

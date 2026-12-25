@@ -118,7 +118,7 @@
 | `routing.feedback` | 用户对路由结果改派 / 新建 / 纠正 / 撤销跳转 | `requestId, correction:"reassign"\|"new_session"\|"edit_prompt"\|"revert_jump"` |
 | `routing.navigated` | 自动跳转结果（前端） | `requestId, action, targetProjectId?, targetTaskId?, elapsedMs, blockedReason?:"user_navigated"\|"window_hidden"\|"clarify"\|"auto_jump_disabled"` |
 
-> 与 `~/.nezha/dispatch/recent.json` 的分工：`recent.json` 是上述事件的**有损派生视图**（最多 200 条 `{requestId, ts, promptExcerpt, action, targetTaskId?, targetProjectId?, status, reason}`，原子整体覆盖写，供总台「最近派发/纠错」秒读）；删除或损坏可由 `routing.*` 事件重放重建，丢了不影响审计完整性。
+> 与 `~/.nezha/dispatch/recent.json` 的分工：`recent.json` 是上述事件的**有损派生视图**（最多 200 条 `{requestId, ts, promptExcerpt, action, targetTaskId?, targetProjectId?, status, reason, blockReason?, autoExecute?, channel?}`，原子整体覆盖写，供总台「最近派发/纠错」秒读）；删除或损坏可由 `routing.*` 事件重放重建，丢了不影响审计完整性。**`status` 状态机（2026-12-25 收敛旧待确认项）**：`decided`（刚决策未执行，前端对 `autoExecute=false` 显示「待确认」，其余「已决策」）→ 执行回报后转 `executed_ok`（sent/created/resumed_with_prompt）/ `queued` / `needs_attention` / `executed_failed`；用户反馈「不是这个」转 `rejected`。为避免旧待确认项永久滞留误导总台：**同一规范 channel（缺失 channel 的旧记录归为 `desktop`）写入新决策时，其它仍是 `decided` 的旧记录落盘改为 `superseded`（前端显示「已被新消息取代」，muted）**；`recent_snapshot` 读取时把仍为 `decided` 且距 `ts` 超 30 分钟（`RECENT_DECIDED_TTL_MS`）的条目在视图中转为 `expired`（「已过期未执行」，muted，不在纯读取时强写磁盘）。`sticky` 短跟进只认 `executed_ok`，不受这些状态影响。
 
 ### 4.3 `model` 模型选择（来源：`model_provider.rs` / `pty.rs` / `agent_assist.rs`）
 
