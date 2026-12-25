@@ -2,7 +2,7 @@
   <img src="docs/images/logo.png" alt="分流 Logo" width="128" />
 </p>
 
-<h1 align="center">Flow Router（分流）：一个入口进来，按事分流到会话，按难度分流到模型</h1>
+<h1 align="center">Flow Router（飞流）：一个入口进来，按事分流到会话，按难度分流到模型</h1>
 
 <p align="center">
   面向 Claude Code 的 AI 编程工作台 · 统一入口 · 两档模型智能分流 · 自我记忆与能力闭环
@@ -10,7 +10,7 @@
 
 ## 关于这个项目
 
-「Flow Router」（中文副标「分流」，取“分流路由”之意）是 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)（哪吒）的个人增强 fork，沿用 GPL-3.0 开源。它在原生 Claude Code 终端之上提供多项目任务管理，并围绕一个理念扩展：**把需求从统一入口放进来，由系统决定交给哪个会话、用哪档模型、挂载哪些能力与规则，并把每次踩坑沉淀成下次可复用的记忆。**
+「飞流」（英文 `Flow Router`，取“飞流汇聚、百川分流”之意）是 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)（哪吒）的个人增强 fork，沿用 GPL-3.0 开源。它在原生 Claude Code 终端之上提供多项目任务管理，并围绕一个理念扩展：**把需求从统一入口放进来，由系统决定交给哪个会话、用哪档模型、挂载哪些能力与规则，并把每次踩坑沉淀成下次可复用的记忆。**
 
 - 品牌名仅改变对外显示名；数据目录仍是 `~/.nezha`，bundle identifier 仍是 `com.hanshutx.nezha`，原有项目、任务、规则与日志完整兼容。
 - 仅支持 macOS（Apple Silicon）桌面端；运行前先安装好 Claude Code。
@@ -33,7 +33,7 @@
 - 手动新建会话也可直接选「自动 / 基础快速 / 高级复杂」并查看「为什么选这档」。
 
 ### 3. 多项目工作台与打磨过的终端体验
-- 左侧项目栏支持收起为 48px 图标栏（顶部常驻品牌图标，展开时显示「Flow Router 分流」品牌字标）、项目自定义头像/颜色/缩写、活跃项目事件上浮与用户拖拽排序；未读与 Dock 角标提醒。
+- 左侧项目栏支持收起为 48px 图标栏（顶部常驻品牌图标，展开时显示「Flow Router 飞流」品牌字标）、项目自定义头像/颜色/缩写、活跃项目事件上浮与用户拖拽排序；未读与 Dock 角标提醒。
 - 任务列表分组清晰（活跃统一进「活跃」档不按日期乱沉底，已完成按日期分组）；支持 Git Worktree 隔离开发、快捷指令预设与流转（回放、导出 Markdown、Fork、转交）。
 - 原生 xterm.js 终端：IME 中文输入、屏幕回放、字体调节、白天/黑夜/护眼主题；针对 Claude Code TUI 做了**三层防重复渲染治理**（前端 `createFitStabilizer` 尺寸稳定确认 + Rust PTY 300ms resize 合并闸门 + WebGL atlas 两阶段刷新），切任务/缩放窗口不再整屏重画叠帧。
 - `Cmd + ↑/↓` 与按钮快速跳到底部/顶部；文件浏览器、只读代码/Markdown 查看、图片预览。
@@ -114,7 +114,7 @@
    xattr -rd com.apple.quarantine /Applications/NeZha.app
    ```
 3. 打开应用添加本地项目目录，即可手动新建会话，或按 `⌘K` 使用统一入口；在「设置 → 模型路由」查看或调整两档模型映射（默认对接本机 CC Switch 聚合的 DeepSeek / Kimi）。
-4. 「Flow Router（分流）」仅改显示名，老用户的 `~/.nezha` 项目与任务数据直接沿用；安装路径仍为 `/Applications/NeZha.app` 以保护你的 TCC 权限与 Dock 固定项（菜单栏、窗口标题、关于面板显示 `Flow Router`，Finder 文件名仍为 `NeZha.app` 属预期）。
+4. 「Flow Router（飞流）」仅改显示名，老用户的 `~/.nezha` 项目与任务数据直接沿用；安装路径仍为 `/Applications/NeZha.app` 以保护你的 TCC 权限与 Dock 固定项（菜单栏、窗口标题、关于面板显示 `Flow Router`，Finder 文件名仍为 `NeZha.app` 属预期）。
 
 ## 开发与构建
 
@@ -137,7 +137,7 @@ pnpm tauri dev        # 完整桌面开发模式
 ### 版本与发布约定
 
 - 版本号同步修改四处：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
-- 显示名（`productName`）为 `"Flow Router"`（中文副标「分流」）；bundle identifier（`com.hanshutx.nezha`）与数据目录 `~/.nezha` 不改。
+- 显示名（`productName`）为 `"Flow Router"`（中文名「飞流」）；bundle identifier（`com.hanshutx.nezha`）与数据目录 `~/.nezha` 不改。
 - 发版流程：推送版本分支 → 快进合并 `main` → 创建 annotated tag → 用签名 DMG 执行 `gh release create <tag>`。
 
 ### 签名打包（必须带签名配置）
@@ -190,7 +190,7 @@ codesign -d -r- "$app" 2>&1
 
 ## 许可证与鸣谢
 
-本项目基于上游 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)，以 [GPL-3.0](./LICENSE) 开源分发。「Flow Router / 分流」品牌名与方向 A「汇流分岔」图标设计为本个人 fork 迭代。
+本项目基于上游 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)，以 [GPL-3.0](./LICENSE) 开源分发。「Flow Router / 飞流」品牌名与方向 A「汇流分岔」图标设计为本个人 fork 迭代。
 
 感谢上游与以下开源项目：
 - [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) — 原始「哪吒」项目

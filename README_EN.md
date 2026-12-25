@@ -2,7 +2,7 @@
   <img src="docs/images/logo.png" alt="Flow Router Logo" width="128" />
 </p>
 
-<h1 align="center">Flow Router (分流) — One Entry, Routed to the Right Session, Model, and Tools</h1>
+<h1 align="center">Flow Router (飞流) — One Entry, Routed to the Right Session, Model, and Tools</h1>
 
 <p align="center">
   A macOS workspace for Claude Code with a unified dispatcher, two-tier model routing, self-memory, audited capabilities, and bounded multi-model workflows.
@@ -10,7 +10,7 @@
 
 ## About
 
-**Flow Router (分流)** is a personal fork of [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha), distributed under GPL-3.0. It builds on native Claude Code terminal sessions with multi-project task management and adds one central idea: **every request enters through one dispatcher, which routes it to the right session, picks an appropriate model tier, mounts only relevant rules and capabilities, and turns mistakes into reusable memory.**
+**Flow Router (飞流)** is a personal fork of [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha), distributed under GPL-3.0. It builds on native Claude Code terminal sessions with multi-project task management and adds one central idea: **every request enters through one dispatcher, which routes it to the right session, picks an appropriate model tier, mounts only relevant rules and capabilities, and turns mistakes into reusable memory.**
 
 - Only the display brand changes. The data directory stays `~/.nezha` and the bundle identifier stays `com.hanshutx.nezha`, so existing projects, tasks, rules, and logs remain intact.
 - macOS (Apple Silicon) only. Requires Claude Code installed and signed in.
@@ -30,7 +30,7 @@
 - New tasks auto-select a tier from difficulty 1–5 (default thresholds: 1–3 → fast, ≥4 → deep), falling back safely to standard (fast model) on router errors. Explicit `/fast` / `/deep` always overrides; resuming an existing session keeps its model.
 
 ### 3. Multi-Project Workspace & Flicker-Free Terminal
-- Collapsible project rail (48px icon rail / 220px drawer) with a persistent “Flow Router / 分流” brand mark, custom avatars/colors, event-driven active project reordering, drag-to-reorder, unread & Dock badges, Git Worktree tasks, prompt presets, and session handoff/Fork/Markdown export.
+- Collapsible project rail (48px icon rail / 220px drawer) with a persistent “Flow Router / 飞流” brand mark, custom avatars/colors, event-driven active project reordering, drag-to-reorder, unread & Dock badges, Git Worktree tasks, prompt presets, and session handoff/Fork/Markdown export.
 - Tuned xterm.js integration with **three-layer protection against duplicate redraws**: frontend `createFitStabilizer` size confirmation + a 300ms Rust PTY resize coalescing gate + two-phase WebGL glyph atlas refresh. Switching tasks or resizing no longer floods scrollback with repeated Claude frames.
 
 <p align="center">
@@ -111,7 +111,7 @@ pnpm tauri build --bundles app \
   --config '{"build":{"beforeBuildCommand":"","frontendDist":"/tmp/nezha-signed-dist"}}'
 ```
 
-Because `productName` is `"分流"`, the produced bundle folder name under `src-tauri/target/release/bundle/macos/` may be localized. Locate it with `ls -dt src-tauri/target/release/bundle/macos/*.app | head -n 1` and verify:
+The produced bundle folder under `src-tauri/target/release/bundle/macos/` is named after `productName` (`Flow Router.app`). Locate it with `ls -dt src-tauri/target/release/bundle/macos/*.app | head -n 1` and verify:
 
 ```bash
 app=$(ls -dt src-tauri/target/release/bundle/macos/*.app | head -n 1)
@@ -124,7 +124,7 @@ Expect `Identifier=com.hanshutx.nezha`, an `Apple Development` authority, the ma
 
 ### Installation Path & Replacement
 
-We keep the installed bundle at `/Applications/NeZha.app` (and bundle id `com.hanshutx.nezha`, data dir `~/.nezha`) to preserve TCC permissions and Dock pinning; the menu bar, window title, and About panel show “分流”.
+We keep the installed bundle at `/Applications/NeZha.app` (and bundle id `com.hanshutx.nezha`, data dir `~/.nezha`) to preserve TCC permissions and Dock pinning; the menu bar, window title, and About panel show “Flow Router” (Chinese brand name “飞流”).
 
 - **Normal replacement**: quit the running app (`⌘Q`), `mv /Applications/NeZha.app /tmp/NeZha-prev.app`, then `ditto "$app" /Applications/NeZha.app` and verify `codesign` + `cmp`.
 - **Zero-downtime replacement (no kill)**: atomically `mv` the old `.app` into a fresh `/tmp` backup directory (preserving inode for running processes), `ditto` the new `.app` into `/Applications/NeZha.app`, verify `codesign --verify --deep --strict` and `cmp`, and let the user manually restart when convenient.
@@ -137,4 +137,4 @@ We keep the installed bundle at `/Applications/NeZha.app` (and bundle id `com.ha
 
 ## License & Credits
 
-Forked from [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) and licensed under [GPL-3.0](./LICENSE). Built on [Tauri](https://github.com/tauri-apps/tauri), [React](https://github.com/facebook/react), [xterm.js](https://github.com/xtermjs/xterm.js), and [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme). Brand name “Flow Router (分流)” and Concept A “Converge & Diverge” icon belong to this fork's redesign.
+Forked from [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) and licensed under [GPL-3.0](./LICENSE). Built on [Tauri](https://github.com/tauri-apps/tauri), [React](https://github.com/facebook/react), [xterm.js](https://github.com/xtermjs/xterm.js), and [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme). Brand name “Flow Router (飞流)” and Concept A “Converge & Diverge” icon belong to this fork's redesign.

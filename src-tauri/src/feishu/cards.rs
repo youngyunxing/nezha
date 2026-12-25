@@ -38,7 +38,7 @@ pub(crate) fn exec_result_label_zh(result: &str) -> &str {
         "queued" => "已加入排队，会话空闲后自动发送",
         "blocked_input_required" => "目标会话正在等待权限/提问确认，未自动代按（请到桌面处理）",
         "need_trust" => "目录尚未通过 Claude 信任确认，请先在桌面打开该目录完成信任",
-        "need_reconnect" => "目标会话进程仍在后台运行但终端断开，请先在分流桌面端重连",
+        "need_reconnect" => "目标会话进程仍在后台运行但终端断开，请先在飞流桌面端重连",
         "failed" => "执行失败（详情见桌面任务与错误提示）",
         other => other,
     }
@@ -111,7 +111,7 @@ pub(crate) fn build_route_card(info: &RouteCardInfo<'_>, confirm_token: Option<&
         lines.push(format!("**当前未自动执行原因**：`{br}`"));
     }
     lines.push(format!("**需求**：{}", clean_text(info.prompt_excerpt, 300)));
-    lines.push("---\n提示：权限确认/AskUserQuestion 仍需回到分流桌面端 处理，飞书不会代批权限。".to_string());
+    lines.push("---\n提示：权限确认/AskUserQuestion 仍需回到飞流桌面端 处理，飞书不会代批权限。".to_string());
 
     let mut buttons: Vec<Value> = Vec::new();
     if let Some(tok) = confirm_token.filter(|t| !t.is_empty()) {
@@ -126,7 +126,7 @@ pub(crate) fn build_route_card(info: &RouteCardInfo<'_>, confirm_token: Option<&
 
 pub(crate) fn build_progress_card(action: &str, target_label: &str, note: &str, request_id: &str) -> Value {
     build_card_2(
-        "分流 · 已接收与排队进度",
+        "飞流 · 已接收与排队进度",
         "blue",
         &[
             format!("**目标**：{target_label}"),
@@ -149,25 +149,25 @@ pub(crate) fn build_final_card(action: &str, result: &str, target_label: &str, d
         lines.push(format!("**说明**：{}", clean_text(d, 400)));
     }
     if result != "queued" {
-        lines.push("---\n请到分流桌面端 查看会话最新输出与权限请求。窗口隐藏或未自动跳转时会话仍照常运行。".to_string());
+        lines.push("---\n请到飞流桌面端 查看会话最新输出与权限请求。窗口隐藏或未自动跳转时会话仍照常运行。".to_string());
     }
     let buttons = if request_id.is_empty() {
         vec![]
     } else {
         vec![button("不是这个 / 纠正", "default", json!({ "action": "wrong_route", "requestId": request_id }))]
     };
-    build_card_2(if result == "queued" { "分流 · 排队进度" } else { "分流 · 执行结果回执" }, tpl, &lines, buttons)
+    build_card_2(if result == "queued" { "飞流 · 排队进度" } else { "飞流 · 执行结果回执" }, tpl, &lines, buttons)
 }
 
 pub(crate) fn build_help_card(online_note: &str) -> Value {
     build_card_2(
-        "Flow Router（分流）远程入口",
+        "Flow Router（飞流）远程入口",
         "indigo",
         &[
             "直接发送自然语言需求即可自动路由到对应项目/会话（与桌面 ⌘K 统一入口同一套路由决策）。".to_string(),
             "**可用指令**：\n`/bind <任务名或ID关键词>`：把当前单聊/话题绑定到指定会话\n`/bind`：绑定到本会话最近一次目标任务\n`/unbind`：解除当前会话绑定\n`/status`：查看连接与绑定状态".to_string(),
             "**支持路由前缀**：`/new`、`@项目名`、`#关键词`、`/fast`、`/deep`。".to_string(),
-            "**安全边界**：默认 fail-closed 白名单；权限审批/问答确认只在分流桌面端 处理；卡片确认按钮 10 分钟内有效且一次性使用；分流 App 完全退出后暂停响应，不会离线守护执行。".to_string(),
+            "**安全边界**：默认 fail-closed 白名单；权限审批/问答确认只在飞流桌面端 处理；卡片确认按钮 10 分钟内有效且一次性使用；飞流 App 完全退出后暂停响应，不会离线守护执行。".to_string(),
             format!("**当前状态**：{}", clean_text(online_note, 200)),
         ],
         vec![],
@@ -182,7 +182,7 @@ mod tests {
     fn card_json2_uses_body_elements_buttons_with_behaviors_callback_no_action_module() {
         let card = build_route_card(
             &RouteCardInfo {
-                title: "分流 · 路由回执",
+                title: "飞流 · 路由回执",
                 template: "blue",
                 project_name: Some("Nezha"),
                 task_label: Some("修登录"),
@@ -212,7 +212,7 @@ mod tests {
 
         let s = card_to_content_string(&card);
         let roundtrip: Value = serde_json::from_str(&s).unwrap();
-        assert_eq!(roundtrip["header"]["title"]["content"], "分流 · 路由回执");
+        assert_eq!(roundtrip["header"]["title"]["content"], "飞流 · 路由回执");
         // 模型档位显示友好名
         assert_eq!(model_label_friendly(Some("fast"), None), "基础 / 快速");
         assert_eq!(model_label_friendly(Some("deep"), Some("k")), "高级 / 复杂（k）");

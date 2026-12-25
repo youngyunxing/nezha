@@ -199,7 +199,7 @@ export function RemoteBridgePanel() {
           <li>飞书平台自动追加到「微信同款项目」（如 claude-weixin），原微信通道、工作目录和定时任务全部保留。</li>
           <li><strong>支持远程权限与问答审批</strong>：权限请求推成「允许 / 拒绝 / 全部允许」卡片按钮，提问推选项卡，在飞书点按钮即可批准/拒绝。</li>
           <li>机器人 `allow_from` 自动锁定为扫码者本人 `open_id`；管理 token 只留后端不上界面。绑定前自动备份原配置。</li>
-          <li>跑在本地常驻 cc-connect 进程里：即使关掉分流 App，飞书远程对话与权限审批照常在线。</li>
+          <li>跑在本地常驻 cc-connect 进程里：即使关掉飞流 App，飞书远程对话与权限审批照常在线。</li>
         </ul>
       </div>
     </div>

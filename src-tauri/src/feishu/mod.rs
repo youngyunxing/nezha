@@ -1,7 +1,7 @@
 //! 飞书 WebSocket 远程入口 Adapter（Step 14 / `docs/dispatcher-prd.md` §9.1）。
 //! 边界：
 //! - Adapter 只负责收发、白名单、幂等、绑定与卡片；路由决策复用 `crate::dispatcher::dispatcher_decide`，执行复用前端单例 `DispatchExecutor`；
-//! - 凭证只落 `~/.nezha/channels/feishu/config.json`（0600），不进 `AppSettings`/telemetry/日志；长连接只在分流 App 运行期间响应（B5）；
+//! - 凭证只落 `~/.nezha/channels/feishu/config.json`（0600），不进 `AppSettings`/telemetry/日志；长连接只在飞流 App 运行期间响应（B5）；
 //! - `parking_lot::MutexGuard` 绝不跨 `.await` 持有；后台处理全部 `tokio::spawn` 离开 WS 读循环，ACK 立即发出。
 
 pub(crate) mod cards;
@@ -183,7 +183,7 @@ pub(crate) fn plan_bound_route(t: &Task, project_name: &str, request_id: &str, p
 
     match t.status.as_str() {
         "input_required" => BoundTargetPlan::Blocked {
-            message: "目标绑定会话正在等待权限/提问确认（input_required）。为防止误选权限菜单，飞书不会代写输入；请到分流桌面端处理后再发。".to_string(),
+            message: "目标绑定会话正在等待权限/提问确认（input_required）。为防止误选权限菜单，飞书不会代写输入；请到飞流桌面端处理后再发。".to_string(),
             block_reason: "target_input_required".to_string(),
         },
         "cancelled" => BoundTargetPlan::Blocked {
@@ -191,7 +191,7 @@ pub(crate) fn plan_bound_route(t: &Task, project_name: &str, request_id: &str, p
             block_reason: "task_cancelled".to_string(),
         },
         "interrupted" => BoundTargetPlan::Blocked {
-            message: "目标绑定会话处于中断/未连接状态。为避免重复拉起同一进程，请先在分流桌面端对该任务点击重连或手动恢复后再发。".to_string(),
+            message: "目标绑定会话处于中断/未连接状态。为避免重复拉起同一进程，请先在飞流桌面端对该任务点击重连或手动恢复后再发。".to_string(),
             block_reason: "need_reconnect".to_string(),
         },
         "idle" | "awaiting_review" | "running" | "pending" => {
@@ -340,7 +340,7 @@ async fn emit_decision_to_desktop(app: &AppHandle, d: &RouteDecision, reply_to: 
     let cfg = rt().lock().config_cache.clone();
     let card = cards::build_route_card(
         &cards::RouteCardInfo {
-            title: "分流 · 路由与执行受理",
+            title: "飞流 · 路由与执行受理",
             template: "blue",
             project_name: None,
             task_label: Some(target_label),
@@ -397,7 +397,7 @@ async fn route_decision_flow(app: &AppHandle, d: RouteDecision, reply_to: ReplyT
 
     let mut card = cards::build_route_card(
         &cards::RouteCardInfo {
-            title: if confirmable { "分流 · 路由建议（请确认后执行）" } else { "分流 · 需要澄清目标" },
+            title: if confirmable { "飞流 · 路由建议（请确认后执行）" } else { "飞流 · 需要澄清目标" },
             template: if confirmable { "orange" } else { "grey" },
             project_name: project_name.as_deref(),
             task_label: Some(&target_label),
@@ -480,13 +480,13 @@ async fn process_inbound_message(app: AppHandle, m: model::InboundMessage) {
         };
         let body = if m.chat_type == "p2p" {
             format!(
-                "**飞书入口已连接，但你的账号不在白名单内（默认 fail-closed）。**\n\n你的 `open_id` 是：\n`{}`\n\n请在分流桌面端 → 设置 → 飞书远程入口 →「用户白名单」中加入此 open_id 后重发消息。",
+                "**飞书入口已连接，但你的账号不在白名单内（默认 fail-closed）。**\n\n你的 `open_id` 是：\n`{}`\n\n请在飞流桌面端 → 设置 → 飞书远程入口 →「用户白名单」中加入此 open_id 后重发消息。",
                 m.sender_open_id
             )
         } else {
-            "你的账号不在本机器人的飞书白名单内，本次消息已忽略。请联系管理员在分流桌面端设置中添加。".to_string()
+            "你的账号不在本机器人的飞书白名单内，本次消息已忽略。请联系管理员在飞流桌面端设置中添加。".to_string()
         };
-        let card = cards::build_card_2("分流 · 白名单拦截提示", "grey", &[body], vec![]);
+        let card = cards::build_card_2("飞流 · 白名单拦截提示", "grey", &[body], vec![]);
         reply_card_safe(&cfg, &target, &card, "白名单提示").await;
         return;
     }
@@ -505,9 +505,9 @@ async fn process_inbound_message(app: AppHandle, m: model::InboundMessage) {
             reply_in_thread: false,
         };
         let card = cards::build_card_2(
-            "分流 · 离线期间消息未自动执行",
+            "飞流 · 离线期间消息未自动执行",
             "grey",
-            &["这条消息产生于分流断连/离线窗口内（距本次上线超过 60 秒）。按安全边界不会离线补执行；如需处理请重新发送一次。".to_string()],
+            &["这条消息产生于飞流断连/离线窗口内（距本次上线超过 60 秒）。按安全边界不会离线补执行；如需处理请重新发送一次。".to_string()],
             vec![],
         );
         reply_card_safe(&cfg, &target, &card, "离线跳过提示").await;
@@ -561,13 +561,13 @@ async fn process_inbound_message(app: AppHandle, m: model::InboundMessage) {
         let bound_str = bound.map(|b| format!("已绑定：{}（`{}`）", b.label, b.task_id)).unwrap_or_else(|| "未绑定（走统一入口智能路由）".to_string());
         let st = rt().lock().status.clone();
         let card = cards::build_card_2(
-            "分流 · 连接与绑定状态",
+            "飞流 · 连接与绑定状态",
             "blue",
             &[
                 format!("**连接**：{}（{}）", st.state, st.detail),
                 format!("**当前会话 key**：`{binding_key}`"),
                 format!("**绑定情况**：{bound_str}"),
-                format!("**运行边界**：仅分流 App 运行期间响应；权限审批回桌面处理。"),
+                format!("**运行边界**：仅飞流 App 运行期间响应；权限审批回桌面处理。"),
             ],
             vec![],
         );
@@ -591,7 +591,7 @@ async fn process_inbound_message(app: AppHandle, m: model::InboundMessage) {
         let mut g = rt().lock();
         note_activity_in(&mut g, "system", &format!("解除绑定 key={binding_key}"));
         }
-        let card = cards::build_card_2("分流 · 已解绑", "blue", &["已解除当前会话绑定。后续发送的消息将走统一入口智能路由。".to_string()], vec![]);
+        let card = cards::build_card_2("飞流 · 已解绑", "blue", &["已解除当前会话绑定。后续发送的消息将走统一入口智能路由。".to_string()], vec![]);
         reply_card_safe(&cfg, &reply_to, &card, "解绑卡").await;
         return;
     }
@@ -628,10 +628,10 @@ async fn process_inbound_message(app: AppHandle, m: model::InboundMessage) {
                 }
             })
             .await;
-            cards::build_card_2("分流 · 已绑定默认会话", "green", &[format!("已把当前会话绑定到：**{label}**（任务 ID `{}`）。\n后续这里发的消息将直接送入该会话；发 `/unbind` 解绑。", t.id)], vec![])
+            cards::build_card_2("飞流 · 已绑定默认会话", "green", &[format!("已把当前会话绑定到：**{label}**（任务 ID `{}`）。\n后续这里发的消息将直接送入该会话；发 `/unbind` 解绑。", t.id)], vec![])
         } else {
             cards::build_card_2(
-                "分流 · 未找到要绑定的任务",
+                "飞流 · 未找到要绑定的任务",
                 "orange",
                 &["请发 `/bind 任务名或内容关键词` 指定任务；或先发一条需求让分流路由到目标会话后，再发 `/bind` 绑定最近一次目标。".to_string()],
                 vec![],
@@ -670,7 +670,7 @@ async fn process_inbound_message(app: AppHandle, m: model::InboundMessage) {
                     emit_routing_decision(&d_blocked);
                     let card = cards::build_route_card(
                         &cards::RouteCardInfo {
-                            title: "分流 · 已命中绑定但未自动写入",
+                            title: "飞流 · 已命中绑定但未自动写入",
                             template: "orange",
                             project_name: Some(&proj_name),
                             task_label: Some(&task_display_label(&t)),
@@ -731,7 +731,7 @@ async fn process_inbound_message(app: AppHandle, m: model::InboundMessage) {
         }
         Err(e) => {
             let card = cards::build_card_2(
-                "分流 · 路由决策失败",
+                "飞流 · 路由决策失败",
                 "red",
                 &[format!("决策调用出错：{}\n\n请稍后重发，或加 `@项目名` 前缀明确目标项目。", clean_text(&e, 200))],
                 vec![],
@@ -865,7 +865,7 @@ fn handle_card_action_sync_toast(app: &AppHandle, payload: &Value) -> Option<Str
                                 let card = cards::build_progress_card(
                                     cards::action_label_zh(&decision.action),
                                     &target_label,
-                                    "已通过卡片按钮确认，已下发到分流桌面端执行（最终结果稍后回复）。",
+                                    "已通过卡片按钮确认，已下发到飞流桌面端执行（最终结果稍后回复）。",
                                     &decision.request_id,
                                 );
                                 reply_card_safe(&cfg, &reply_to, &card, "确认后下发卡").await;
@@ -988,7 +988,7 @@ fn start_connection_inner(app: AppHandle, cfg: FeishuConfig) {
                 g.status.state = "connected".to_string();
                 g.status.connected_at = Some(now);
                 g.status.last_error = None;
-                g.status.detail = "长连接在线（仅 分流 App 运行期间有效）".to_string();
+                g.status.detail = "长连接在线（仅 飞流 App 运行期间有效）".to_string();
                 note_activity_in(&mut g, "system", &format!("飞书 WebSocket 已连接（service_id={}）", endpoint.service_id));
                 need
             };
@@ -1013,9 +1013,9 @@ fn start_connection_inner(app: AppHandle, cfg: FeishuConfig) {
                 let cfg_c = cfg.clone();
                 for chat_id in chats {
                     let card = cards::build_card_2(
-                        "分流 · 飞书入口已重新上线",
+                        "飞流 · 飞书入口已重新上线",
                         "turquoise",
-                        &["分流已恢复长连接在线。断连/退出期间的消息不会自动补执行（B5 安全边界），如需处理请重新发送。权限审批仍只在分流桌面端处理。".to_string()],
+                        &["飞流已恢复长连接在线。断连/退出期间的消息不会自动补执行（B5 安全边界），如需处理请重新发送。权限审批仍只在飞流桌面端处理。".to_string()],
                         vec![],
                     );
                     if ws::reply_card_message(&cfg_c, "", &chat_id, false, &card).await.is_ok() {

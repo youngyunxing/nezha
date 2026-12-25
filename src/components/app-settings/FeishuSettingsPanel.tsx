@@ -145,7 +145,7 @@ export function FeishuSettingsPanel() {
     try {
       const v = await invoke<FeishuConfigView>("feishu_disconnect");
       applyView(v, true);
-      setNotice("已断开长连接并关闭自动连接开关。分流 App 完全退出后飞书同样不会响应。");
+      setNotice("已断开长连接并关闭自动连接开关。飞流 App 完全退出后飞书同样不会响应。");
     } catch (e) {
       setError(String(e));
     } finally {
@@ -204,7 +204,7 @@ export function FeishuSettingsPanel() {
       </div>
 
       <div className="au-notice" data-tone="info" data-testid="feishu-b5-notice">
-        运行边界：仅在分流 App 运行期间响应（最小化/隐藏窗口也可接收执行，且不会抢占桌面屏幕、不清未读）；App 完全退出后暂停响应，不做离线守护。权限审批与提问确认始终回桌面处理。
+        运行边界：仅在飞流 App 运行期间响应（最小化/隐藏窗口也可接收执行，且不会抢占桌面屏幕、不清未读）；App 完全退出后暂停响应，不做离线守护。权限审批与提问确认始终回桌面处理。
       </div>
 
       {error && (
