@@ -3,15 +3,18 @@ import type { CollabPlan, CollabReview, CollabRunRecord, Project, Task, TaskStat
 import {
   buildExecutorPrompt,
   buildUserFollowUpPrompt,
+  checkBudgetWindowJs,
   computeEffectivePassJs,
   evaluateExecutorTurn,
+  formatLiveTurnStatusNote,
   isBudgetPauseReason,
+  isProgressChanged,
   matchProjectMention,
-  pickInitialCollabBannerRunId,
-  pickLatestCollabRun,
+  pickCollabRunForProject,
   recoverInterruptedRun,
   resolveResumeStage,
   stripCollabFlags,
+  STALL_NO_PROGRESS_MS,
 } from "../utils/collabLogic";
 import { CollabRunner, type CollabRunnerCallbacks, type CollabRunnerClock, type CollabRunnerIO } from "../utils/collabRunner";
 
@@ -162,13 +165,30 @@ describe("collabLogic 纯函数边界", () => {
     expect(isBudgetPauseReason("页面重新加载或应用重启中断了自动编排")).toBe(false);
     expect(isBudgetPauseReason(null)).toBe(false);
 
+    // 总时长不再触发预算暂停（无论字段 0 还是旧值 30，跑多久都不因时间停）
+    const limits = { maxSubtasks: 4, maxFixRounds: 1, maxDurationMinutes: 30, maxTotalTokens: 1_000_000, maxEstimatedCostUsd: 5 };
+    expect(checkBudgetWindowJs(limits, 0, 600 * 60_000, 1000)).toBeNull();
+    expect(checkBudgetWindowJs({ ...limits, maxDurationMinutes: 0 }, 0, 9999 * 60_000, 1000)).toBeNull();
+    expect(checkBudgetWindowJs(limits, 0, 1000, 1_000_001)).toContain("Token");
+
+    // 实质进展比较：字节/mtime/token/状态任一变化即活跃；全同则未变化
+    const s0 = { bytesSum: 100, mtimeSum: 500, totalTokens: 10, stateKey: "running:1" };
+    expect(isProgressChanged(null, s0)).toBe(true);
+    expect(isProgressChanged(s0, { ...s0 })).toBe(false);
+    expect(isProgressChanged(s0, { ...s0, bytesSum: 120 })).toBe(true);
+    expect(isProgressChanged(s0, { ...s0, totalTokens: 15 })).toBe(true);
+    expect(isProgressChanged(s0, { ...s0, stateKey: "idle:2" })).toBe(true);
+    expect(formatLiveTurnStatusNote(125_000, 8_000)).toContain("总时长不限");
+    expect(formatLiveTurnStatusNote(125_000, 8_000)).toContain("2 分 5 秒");
+
     const a = { ...makeInitialForTest("done"), runId: "r-done", updatedAt: 300 };
     const b = { ...makeInitialForTest("paused_budget"), runId: "r-paused", updatedAt: 200 };
-    const c = { ...makeInitialForTest("done"), runId: "r-done2", updatedAt: 100 };
-    expect(pickInitialCollabBannerRunId([a, b, c])).toBe("r-paused");
-    expect(pickLatestCollabRun([b, a])).toBe(a);
-    expect(pickInitialCollabBannerRunId([a, c])).toBeNull();
-    expect(pickLatestCollabRun([])).toBeNull();
+    const otherProj = { ...makeInitialForTest("paused_budget"), runId: "r-other-proj", projectId: "p2", updatedAt: 999 };
+    expect(pickCollabRunForProject([a, b, otherProj], "p1")?.runId).toBe("r-paused");
+    expect(pickCollabRunForProject([a, otherProj], "p1")?.runId).toBe("r-done");
+    expect(pickCollabRunForProject([a, b, otherProj], "p2")?.runId).toBe("r-other-proj");
+    expect(pickCollabRunForProject([], "p1")).toBeNull();
+    expect(STALL_NO_PROGRESS_MS).toBe(15 * 60 * 1000);
 
     const p = buildUserFollowUpPrompt("做小红书视频", "封面换成橙底白字");
     expect(p).toContain("封面换成橙底白字");
@@ -504,6 +524,59 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
     expect(h.runner.getRun(runId)!.stage).toBe("done");
     expect(h.cancelledIds).toHaveLength(0); // 保留现场结束绝不取消任务
     expect(h.tasks[0].status).toBe("running");
+  });
+
+  test("15 分钟实质零变化触发看门狗暂停但绝不杀进程；总时长再长也不限时", async () => {
+    // 每次 sleep 额外推进 65s：15 个 sleep 就模拟了 16 分钟零变化
+    const h = makeHarness({ completeAfterSleeps: 1_000_000, sleepStepMs: 65_000 });
+    const runId = h.runner.startRun({ ...baseStart, limits: { ...baseStart.limits, maxDurationMinutes: 30 } });
+    await settle(120);
+    const r = h.runner.getRun(runId)!;
+    expect(r.stage).toBe("paused_budget");
+    expect(r.budgetPauseReason).toContain("15 分钟");
+    expect(r.budgetPauseReason).toContain("非时间限制");
+    expect(h.cancelledIds).toHaveLength(0);
+    expect(h.tasks[0].status).toBe("running");
+    expect(h.tasks[0].status).toBe("running");
+  });
+
+  test("持续有会话文件/token 变化时跑多久都不触发看门狗；心跳实时刷新且不落盘；手动暂停可立即接管", async () => {
+    const h = makeHarness({ completeAfterSleeps: 1_000_000, sleepStepMs: 65_000 });
+    let signal = 100;
+    h.io.getTaskProgressSignals = vi.fn(async (ids: string[]) =>
+      ids.map((id) => ({ taskId: id, sessionBytes: (signal += 50), sessionMtimeMs: 1000 + signal })),
+    );
+    const runId = h.runner.startRun(baseStart);
+    // 等执行器创建并进入 executing
+    await settle(30);
+    expect(h.runner.getRun(runId)!.stage).toBe("executing");
+    const savesBefore = (h.io.saveRun as ReturnType<typeof vi.fn>).mock.calls.length;
+
+    // 再跑 ~32 分钟模拟时长（30×65s），因每次都有新字节写入，看门狗绝不触发
+    await settle(260);
+    const r = h.runner.getRun(runId)!;
+    expect(r.stage).toBe("executing");
+    expect(r.statusNote).toContain("总时长不限");
+    expect(r.statusNote).toContain("本轮已运行");
+    expect((h.io.saveRun as ReturnType<typeof vi.fn>).mock.calls.length, "纯内存心跳绝不刷盘写 saveRun").toBe(savesBefore);
+
+    // 手动暂停编排接管：不杀执行器；模型还在跑时禁止直接写追加；模型停下后即可发追加
+    expect(h.runner.pauseForUser(runId)).toBe(true);
+    const pr = h.runner.getRun(runId)!;
+    expect(pr.stage).toBe("paused_budget");
+    expect(pr.budgetPauseReason).toContain("用户手动暂停");
+    expect(h.cancelledIds).toHaveLength(0);
+
+    h.tasks[0].status = "running";
+    const denied = await h.runner.submitUserFollowUp(runId, "边跑边插一句");
+    expect(denied.ok).toBe(false);
+    expect(denied.error).toContain("还没停下");
+
+    h.tasks[0].status = "idle";
+    const okRes = await h.runner.submitUserFollowUp(runId, "改用本地封面生成即可");
+    expect(okRes.ok).toBe(true);
+    await settle(20);
+    h.runner.finishRunNow(runId);
   });
 
   test("hydrate 恢复把中断的活跃记录标暂停并持久化，不创建新任务", async () => {

@@ -49,7 +49,7 @@ export function CollabConfirmDialog({
 
   const [maxSubtasks, setMaxSubtasks] = useState("4");
   const [maxFixRounds, setMaxFixRounds] = useState("1");
-  const [maxDurationMinutes, setMaxDurationMinutes] = useState("30");
+  const [maxDurationMinutes, setMaxDurationMinutes] = useState("0");
   const [maxTotalTokens, setMaxTotalTokens] = useState("1500000");
   const [maxCostUsd, setMaxCostUsd] = useState("5");
 

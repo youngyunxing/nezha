@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowUpRight, Loader2, MessageSquare, Send, X } from "lucide-react";
@@ -53,6 +53,7 @@ export function UnifiedSessionPanel({
   onOpenTarget,
   onClosePanel,
   active = true,
+  collabDock,
 }: {
   dispatcher: DispatcherApi;
   tasks: Task[];
@@ -60,6 +61,8 @@ export function UnifiedSessionPanel({
   onOpenTarget: (target: UnifiedSessionOpenTarget) => void;
   onClosePanel?: () => void;
   active?: boolean;
+  /** 内嵌在输入框正上方的协同进度/交互插槽（流式布局，绝不覆盖输入框） */
+  collabDock?: ReactNode;
 }) {
   const {
     draft,
@@ -413,6 +416,7 @@ export function UnifiedSessionPanel({
           </div>
         )}
 
+        {collabDock}
         <div className="us-composer">
           <textarea
             ref={taRef}

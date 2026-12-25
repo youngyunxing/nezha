@@ -6,6 +6,7 @@ import { I18nProvider } from "../i18n";
 import { useDispatcher } from "../hooks/useDispatcher";
 import type { ViewSnapshot } from "../utils/dispatchExecutor";
 import { UnifiedSessionPanel, type UnifiedSessionOpenTarget } from "../components/unified/UnifiedSessionPanel";
+import appTsxRaw from "../../src/App.tsx?raw";
 import { DispatcherBanner } from "../components/dispatcher/DispatcherBanner";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
@@ -70,7 +71,15 @@ const invokeState = {
   records: [] as UnifiedSessionRecord[],
 };
 
-function Harness({ tasks, onOpenTarget }: { tasks: Task[]; onOpenTarget?: (t: UnifiedSessionOpenTarget) => void }) {
+function Harness({
+  tasks,
+  onOpenTarget,
+  collabDock,
+}: {
+  tasks: Task[];
+  onOpenTarget?: (t: UnifiedSessionOpenTarget) => void;
+  collabDock?: React.ReactNode;
+}) {
   const [view, setView] = useState<ViewSnapshot>({
     projectId: "p1",
     selectedTaskId: "t0",
@@ -110,6 +119,7 @@ function Harness({ tasks, onOpenTarget }: { tasks: Task[]; onOpenTarget?: (t: Un
         tasks={tasks}
         projects={PROJECTS}
         onOpenTarget={onOpenTarget ?? (() => {})}
+        collabDock={collabDock}
       />
       <DispatcherBanner
         banner={dispatcher.snapshot.banner}
@@ -346,5 +356,33 @@ describe("右侧统一会话面板 UnifiedSessionPanel", () => {
     expect(screen.getByText("统一会话的回复内容")).toBeTruthy();
     expect(screen.queryByText("我自己在左侧终端敲的话")).toBeNull();
     expect(screen.queryByText("终端里的回复内容")).toBeNull();
+  });
+});
+
+describe("协同进度区内嵌布局（绝不覆盖统一会话输入框）", () => {
+  test("collabDock 与输入框在同一 us-bottom-dock 流式容器内且排在输入框之前，App 无全局悬浮卡片", () => {
+    render(
+      <Harness
+        tasks={[makeTask("t0")]}
+        collabDock={<div data-testid="test-collab-dock">协同进度卡</div>}
+      />,
+    );
+    const dock = screen.getByTestId("test-collab-dock");
+    const composer = document.querySelector(".us-composer")!;
+    expect(composer).toBeTruthy();
+    // 同一底部流式 dock 容器内（输入框的兄弟节点且排在其上方），不是浮在页面上的独立 fixed 层
+    expect(dock.parentElement?.classList.contains("us-bottom-dock")).toBe(true);
+    expect(composer.parentElement).toBe(dock.parentElement);
+    expect(Boolean(dock.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    // 样式红线断言：.cl-banner 规则块禁止出现 position: fixed（防未来改回悬浮遮挡输入框）
+    // 样式红线断言：App 根层不再直接渲染全局悬浮 CollabStatusBanner，只在 renderCollabDockForProject 内渲染
+    const idxFn = appTsxRaw.indexOf("function renderCollabDockForProject");
+    expect(idxFn).toBeGreaterThan(0);
+    const headBefore = appTsxRaw.slice(0, idxFn);
+    const tailAfterFn = appTsxRaw.slice(idxFn + "function renderCollabDockForProject".length);
+    // App 中只允许存在 renderCollabDockForProject 里的这一处 <CollabStatusBanner
+    expect(headBefore).not.toContain("<CollabStatusBanner");
+    expect(tailAfterFn.split("<CollabStatusBanner").length - 1).toBe(1);
   });
 });

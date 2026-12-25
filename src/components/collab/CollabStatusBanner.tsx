@@ -24,6 +24,7 @@ export function CollabStatusBanner({
   onResume,
   onFinishNow,
   onSubmitFollowUp,
+  onPauseForUser,
 }: {
   run: CollabRunRecord | null;
   visible: boolean;
@@ -34,9 +35,10 @@ export function CollabStatusBanner({
   onResume: (runId: string, opts?: { skipPlanner?: boolean }) => void;
   onFinishNow: (runId: string) => void;
   onSubmitFollowUp?: (runId: string, instruction: string) => Promise<{ ok: boolean; error?: string }>;
+  onPauseForUser?: (runId: string) => void;
 }) {
   const [showPlan, setShowPlan] = useState(false);
-  const [showReview, setShowReview] = useState(true);
+  const [showReview, setShowReview] = useState(false);
   const [followupDraft, setFollowupDraft] = useState("");
   const [followupBusy, setFollowupBusy] = useState(false);
   const [followupError, setFollowupError] = useState<string | null>(null);
@@ -54,7 +56,8 @@ export function CollabStatusBanner({
   const paused = run.stage === "paused_budget";
   const failed = run.stage === "failed";
   const budgetPaused = paused && isBudgetPauseReason(run.budgetPauseReason);
-  const nonBudgetPaused = paused && !isBudgetPauseReason(run.budgetPauseReason);
+  const manualPaused = paused && (run.budgetPauseReason ?? "").includes("用户手动暂停");
+  const nonBudgetPaused = paused && !budgetPaused && !manualPaused;
   const lastReview = run.reviews[run.reviews.length - 1] ?? null;
 
   const linkedIds: string[] = [];
@@ -116,9 +119,9 @@ export function CollabStatusBanner({
             {active ? <Loader2 size={11} className="au-spin" /> : paused ? <PauseCircle size={11} /> : null}
             {collabStageLabel(run)}
           </span>
-          {nonBudgetPaused && (
+          {(nonBudgetPaused || manualPaused) && (
             <span className="au-pill cl-tag-gap" data-tone="warn" data-testid="collab-non-budget-tag">
-              非预算暂停
+              {manualPaused ? "手动暂停接管" : "非预算暂停"}
             </span>
           )}
         </div>
@@ -136,8 +139,8 @@ export function CollabStatusBanner({
 
       <div className="au-muted" data-testid="collab-budget-line">
         token（仅计执行器/子任务会话）{run.usedTotalTokens.toLocaleString()} / {run.limits.maxTotalTokens.toLocaleString()} · 最多修复 {run.limits.maxFixRounds} 轮（已修{" "}
-        {run.fixRoundsCompleted}）· 限时 {run.limits.maxDurationMinutes} 分钟
-        {nonBudgetPaused ? "（本次暂停非 Token/预算耗尽）" : ""}
+        {run.fixRoundsCompleted}）· 总时长不限（15 分钟零变化自动暂停保护）
+        {nonBudgetPaused ? "（本次暂停非 Token/预算耗尽）" : manualPaused ? "（手动暂停编排，未终止进程）" : ""}
       </div>
 
       {linkedTasks.length > 0 && (
@@ -158,7 +161,7 @@ export function CollabStatusBanner({
             ))}
           </div>
           <div className="au-muted cl-hint">
-            点任务芯片打开对应 Claude 终端看实时输出；想手动聊请先点「保留现场结束编排」，或直接用下方追加框。
+            点任务芯片打开对应 Claude 终端看实时输出；自动跑时想插话点下方「暂停编排接管」，停下后直接在追加框发话。
           </div>
         </>
       )}
@@ -235,6 +238,11 @@ export function CollabStatusBanner({
         {canSkipPlanner && (
           <button type="button" className="au-btn" onClick={() => onResume(run.runId, { skipPlanner: true })}>
             跳过 Planner 直接执行
+          </button>
+        )}
+        {active && onPauseForUser && (
+          <button type="button" className="au-btn au-btn-primary" onClick={() => onPauseForUser(run.runId)} data-testid="collab-pause-user-btn">
+            暂停编排接管
           </button>
         )}
         {(paused || active) && (

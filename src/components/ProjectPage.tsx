@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState, useCallback, useEffect, useRef } from "react";
+import { lazy, Suspense, useMemo, useState, useCallback, useEffect, useRef, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AutonomyPanel } from "./autonomy/AutonomyPanel";
 import { UnifiedSessionPanel, type UnifiedSessionOpenTarget } from "./unified/UnifiedSessionPanel";
@@ -122,6 +122,7 @@ export function ProjectPage({
   dispatcher,
   onOpenUnifiedRecord,
   onUserNavigate,
+  collabDock,
 }: {
   project: Project;
   visible?: boolean;
@@ -214,6 +215,7 @@ export function ProjectPage({
   dispatcher?: ReturnType<typeof useDispatcher>;
   onOpenUnifiedRecord?: (target: UnifiedSessionOpenTarget) => void;
   onUserNavigate?: () => void;
+  collabDock?: ReactNode;
 }) {
   // 会话标签的配色键：按任务 / 本地会话记（见 mainTabs.ts）
   const sessionColorKey = selectedTaskId
@@ -682,6 +684,7 @@ export function ProjectPage({
                   onOpenTarget={(t) => onOpenUnifiedRecord?.(t)}
                   onClosePanel={() => handleTogglePanel("unified")}
                   active={visible}
+                  collabDock={collabDock}
                 />
               </ErrorBoundary>
             </div>

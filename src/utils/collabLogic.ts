@@ -42,7 +42,8 @@ export function sanitizeRunLimitsJs(input: Partial<CollabRunLimits>): CollabRunL
   return {
     maxSubtasks: clamp(input.maxSubtasks, 1, 4, 4),
     maxFixRounds: clamp(input.maxFixRounds, 0, 2, 1),
-    maxDurationMinutes: clamp(input.maxDurationMinutes, 5, 120, 30),
+    // maxDurationMinutes 仅为兼容旧记录 JSON 保留，默认 0，预算检查不再读取（总时长不限）
+    maxDurationMinutes: clamp(input.maxDurationMinutes, 0, 120, 0),
     maxTotalTokens: clamp(input.maxTotalTokens, 200_000, 10_000_000, 1_500_000),
     maxEstimatedCostUsd: clamp(input.maxEstimatedCostUsd, 0.5, 50, 5),
   };
@@ -52,17 +53,13 @@ export function estimateCostUsd(tokens: number): number {
   return Math.round((tokens / 1_000_000) * 5 * 100) / 100;
 }
 
-/** 与 Rust `policy::check_budget_window` 同口径：返回非空字符串表示预算耗尽需暂停。 */
+/** 与 Rust `policy::check_budget_window` 同口径：只查 Token/成本软预算（总时长不限），返回非空字符串表示需暂停。 */
 export function checkBudgetWindowJs(
   limits: CollabRunLimits,
-  windowStartedAtMs: number,
-  nowMs: number,
+  _windowStartedAtMs: number,
+  _nowMs: number,
   usedTotalTokens: number,
 ): string | null {
-  const elapsedMin = Math.max(0, nowMs - windowStartedAtMs) / 60_000;
-  if (elapsedMin >= limits.maxDurationMinutes) {
-    return `时间预算已耗尽（${limits.maxDurationMinutes} 分钟），已暂停协同并保留当前进度`;
-  }
   if (usedTotalTokens >= limits.maxTotalTokens) {
     return `Token 预算已耗尽（${usedTotalTokens} ≥ ${limits.maxTotalTokens}），已暂停协同`;
   }
@@ -77,7 +74,7 @@ export function extendLimitsForResumeJs(limits: CollabRunLimits): CollabRunLimit
   return sanitizeRunLimitsJs({
     ...limits,
     maxFixRounds: Math.min(2, limits.maxFixRounds + 1),
-    maxDurationMinutes: Math.min(120, limits.maxDurationMinutes + 20),
+    maxDurationMinutes: limits.maxDurationMinutes, // 时间不追加（本来就无总时长限制）
     maxTotalTokens: limits.maxTotalTokens + 1_000_000,
     maxEstimatedCostUsd: limits.maxEstimatedCostUsd + 5,
   });
@@ -204,11 +201,11 @@ export function isCollabActiveStage(stage: string): stage is CollabActiveStage {
   return stage === "planning" || stage === "executing" || stage === "fixing" || stage === "reviewing";
 }
 
-/** 区分「真预算耗尽暂停」与「Planner/Reviewer 超时、恢复中断等非预算暂停」（共用 paused_budget stage 但 UI 不应误导为 Token 不足）。 */
+/** 区分「真预算耗尽暂停」与「Planner/Reviewer 超时、手动暂停、无进展保护等非预算暂停」（共用 paused_budget stage）。 */
 export function isBudgetPauseReason(reason: string | null | undefined): boolean {
   const r = (reason ?? "").trim();
   if (!r) return false;
-  return r.includes("时间预算已耗尽") || r.includes("Token 预算已耗尽") || r.includes("估算成本预算已达上限");
+  return r.includes("Token 预算已耗尽") || r.includes("估算成本预算已达上限") || r.includes("时间预算已耗尽"); // 末项仅兼容旧历史文案
 }
 
 /** 用户在暂停/完成后追加的要求：包装为发给执行器的新一轮 prompt（不改原始 objective、不污染历史需求）。 */
@@ -221,17 +218,44 @@ export function buildUserFollowUpPrompt(objective: string, instruction: string):
   );
 }
 
-/** App 重启 hydrate 后自动展示哪条协同进度卡：优先最近更新的活跃推进/暂停/失败 run；纯 done/cancelled 历史不主动弹。 */
-export function pickInitialCollabBannerRunId(runs: readonly CollabRunRecord[]): string | null {
-  const sorted = [...runs].sort((a, b) => b.updatedAt - a.updatedAt);
-  const hit = sorted.find((r) => isCollabActiveStage(r.stage) || r.stage === "paused_budget" || r.stage === "failed");
-  return hit?.runId ?? null;
+/** 某项目内嵌进度区展示的协同 run：本项目内优先挑活跃推进/暂停/失败中最新一条，其次最新一条（done 也可再追加交互）。 */
+export function pickCollabRunForProject(runs: readonly CollabRunRecord[], projectId: string): CollabRunRecord | null {
+  const own = runs.filter((r) => r.projectId === projectId).sort((a, b) => b.updatedAt - a.updatedAt);
+  if (own.length === 0) return null;
+  const activeLike = own.find((r) => isCollabActiveStage(r.stage) || r.stage === "paused_budget" || r.stage === "failed");
+  return activeLike ?? own[0] ?? null;
 }
 
-/** 收起进度卡后右下角「重开胶囊」展示的最近一条协同（按 updatedAt 降序取第一条）。 */
-export function pickLatestCollabRun(runs: readonly CollabRunRecord[]): CollabRunRecord | null {
-  if (runs.length === 0) return null;
-  return [...runs].sort((a, b) => b.updatedAt - a.updatedAt)[0] ?? null;
+/** 防卡死看门狗阈值：连续 15 分钟无「会话 JSONL 字节/mtime、token、任务状态/updatedAt」任一实质变化才暂停（总时长不限）。 */
+export const STALL_NO_PROGRESS_MS = 15 * 60 * 1000;
+
+export interface ProgressSnapshot {
+  bytesSum: number;
+  mtimeSum: number;
+  totalTokens: number;
+  stateKey: string;
+}
+
+/** 纯函数：判断本轮实质进展快照是否发生变化（首次快照也视为一次基线变化）。不用 PTY spinner 字节，防 API 挂死假活跃。 */
+export function isProgressChanged(prev: ProgressSnapshot | null, next: ProgressSnapshot): boolean {
+  if (!prev) return true;
+  return (
+    prev.bytesSum !== next.bytesSum ||
+    prev.mtimeSum !== next.mtimeSum ||
+    prev.totalTokens !== next.totalTokens ||
+    prev.stateKey !== next.stateKey
+  );
+}
+
+/** 纯函数：执行中实时可见心跳文案（让用户看到本轮已跑多久、距上次实质变化多久，证明界面与模型都在推进）。 */
+export function formatLiveTurnStatusNote(turnElapsedMs: number, sinceProgressMs: number): string {
+  const fmt = (ms: number) => {
+    const totalS = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(totalS / 60);
+    const s = totalS % 60;
+    return m > 0 ? `${m} 分 ${s} 秒` : `${s} 秒`;
+  };
+  return `执行中（总时长不限）· 本轮已运行 ${fmt(turnElapsedMs)} · 最近实质变化于 ${fmt(sinceProgressMs)}前`;
 }
 
 /** 页面重载/应用重启恢复时：把处于自动编排阶段的记录转为暂停待确认，绝不盲目重复拉起 PTY。 */

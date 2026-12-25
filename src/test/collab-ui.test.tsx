@@ -205,6 +205,8 @@ describe("CollabStatusBanner 协同状态卡", () => {
     fireEvent.click(within(linked).getByRole("button"));
     expect(onJump).toHaveBeenCalledWith("p1", "t_exec");
 
+    expect(screen.queryByTestId("collab-review-detail")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /展开 最近审查/ }));
     expect(screen.getByTestId("collab-review-detail").textContent).toContain("并发竞态未加锁");
     expect(screen.getByTestId("collab-review-detail").textContent).toContain("与 Executor 同模型");
 
@@ -237,6 +239,7 @@ describe("CollabStatusBanner 协同状态卡", () => {
     );
     expect(screen.getByTestId("collab-non-budget-tag").textContent).toContain("非预算暂停");
     expect(screen.getByTestId("collab-budget-line").textContent).toContain("本次暂停非 Token/预算耗尽");
+    expect(screen.getByTestId("collab-budget-line").textContent).toContain("总时长不限");
     expect(screen.queryByText(/不会自动 merge/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "重试 Planner 规划" }));
     expect(onResume).toHaveBeenCalledWith("run_ui_1");
@@ -291,6 +294,60 @@ describe("CollabStatusBanner 协同状态卡", () => {
     fireEvent.change(screen.getByTestId("collab-followup-input"), { target: { value: "继续" } });
     fireEvent.click(screen.getByTestId("collab-followup-send"));
     await waitFor(() => expect(screen.getByTestId("collab-followup-error").textContent).toContain("执行器正在弹权限菜单"));
+  });
+
+  test("active 阶段提供「暂停编排接管」按钮；Reviewer 详情默认折叠防遮挡；手动暂停标签区分", () => {
+    const onPause = vi.fn();
+    const { rerender } = render(
+      <CollabStatusBanner
+        run={makeRun({ stage: "executing", reviews: [] })}
+        visible
+        tasks={[task]}
+        onClose={() => {}}
+        onJumpTask={() => {}}
+        onCancel={() => {}}
+        onResume={() => {}}
+        onFinishNow={() => {}}
+        onPauseForUser={onPause}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("collab-pause-user-btn"));
+    expect(onPause).toHaveBeenCalledWith("run_ui_1");
+
+    rerender(
+      <CollabStatusBanner
+        run={makeRun({ stage: "paused_budget", pausedFromStage: "executing", budgetPauseReason: "用户手动暂停编排接管（只停了自动流程）" })}
+        visible
+        tasks={[task]}
+        onClose={() => {}}
+        onJumpTask={() => {}}
+        onCancel={() => {}}
+        onResume={() => {}}
+        onFinishNow={() => {}}
+        onPauseForUser={onPause}
+      />,
+    );
+    expect(screen.getByTestId("collab-non-budget-tag").textContent).toContain("手动暂停接管");
+    expect(screen.getByTestId("collab-budget-line").textContent).toContain("手动暂停编排，未终止进程");
+  });
+
+  test("内嵌卡片默认折叠 Reviewer 详情且不含 position:fixed 浮层行为", () => {
+    render(
+      <CollabStatusBanner
+        run={makeRun({
+          stage: "done",
+          reviews: [{ verdict: "pass", effectivePass: true, summary: "ok", findings: [], checkedCriteria: [], modelLabel: "R", crossModelApplied: true, round: 1, durationMs: 10 }],
+        })}
+        visible
+        tasks={[{ ...task, status: "idle" }]}
+        onClose={() => {}}
+        onJumpTask={() => {}}
+        onCancel={() => {}}
+        onResume={() => {}}
+        onFinishNow={() => {}}
+      />,
+    );
+    expect(screen.queryByTestId("collab-review-detail")).toBeNull();
   });
 
   test("active 阶段取消按钮调用 onCancel，收起按钮调用 onClose 不取消", () => {

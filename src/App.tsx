@@ -51,7 +51,7 @@ import { useTerminalManager } from "./hooks/useTerminalManager";
 import { useDispatcher } from "./hooks/useDispatcher";
 import { useCollabWorkflow } from "./hooks/useCollabWorkflow";
 import type { WorkspaceMergeReport, CommitMergeReport } from "./types";
-import { collabStageLabel, matchProjectMention } from "./utils/collabLogic";
+import { collabStageLabel, matchProjectMention, pickCollabRunForProject } from "./utils/collabLogic";
 import { CollabStatusBanner } from "./components/collab/CollabStatusBanner";
 import type { DispatchCreateTaskInput, ViewSnapshot } from "./utils/dispatchExecutor";
 import { DispatcherBanner } from "./components/dispatcher/DispatcherBanner";
@@ -2200,7 +2200,7 @@ function App() {
       limits: {
         maxSubtasks: 4,
         maxFixRounds: 1,
-        maxDurationMinutes: 30,
+        maxDurationMinutes: 0, // 0 = 不限总时长（防卡死由 15 分钟无实质进展看门狗负责）
         maxTotalTokens: 1_500_000,
         maxEstimatedCostUsd: 5,
       },
@@ -2253,6 +2253,42 @@ function App() {
     autoCollab: handleAutoCollabRequest,
     commitAndMerge: handleNaturalLanguageCommit,
   });
+
+  // 内嵌在对应项目统一会话面板输入框正上方的协同进度/交互区（流式布局，绝不遮挡输入框）
+  function renderCollabDockForProject(projectId: string) {
+    const r = pickCollabRunForProject(collab.runs, projectId);
+    if (!r) return undefined;
+    if (collab.collapsedIds.includes(r.runId)) {
+      return (
+        <button
+          type="button"
+          className="cl-dock-collapsed-bar"
+          data-testid="collab-dock-collapsed-bar"
+          title={`协同目标：${r.objective}\n${r.statusNote}`}
+          onClick={() => collab.expandRun(r.runId)}
+        >
+          协同：{collabStageLabel(r)} · 点击展开进度/参与
+        </button>
+      );
+    }
+    return (
+      <CollabStatusBanner
+        run={r}
+        visible
+        tasks={tasks}
+        onClose={() => collab.collapseRun(r.runId)}
+        onJumpTask={navigateToDispatchTask}
+        onCancel={collab.cancelRun}
+        onResume={(id, opts) => {
+          collab.resumeRun(id, opts);
+          collab.expandRun(id);
+        }}
+        onFinishNow={collab.finishRunNow}
+        onSubmitFollowUp={collab.submitFollowUp}
+        onPauseForUser={collab.pauseForUser}
+      />
+    );
+  }
 
   // 头像外观(缩写 / 颜色去重)按全量 projects 解析一次,供各处 ProjectAvatar 读取。
   const appTree = (
@@ -2331,6 +2367,7 @@ function App() {
               monoFontFamily={monoFontFamily}
               onMonoFontFamilyChange={setMonoFontFamily}
               dispatcher={dispatcher}
+              collabDock={renderCollabDockForProject(project.id)}
               onOpenUnifiedRecord={handleOpenUnifiedSessionTarget}
               onUserNavigate={notifyUserNavigate}
             />
@@ -2351,33 +2388,6 @@ function App() {
         onDelete={handleDeletePreset}
       />
 
-      <CollabStatusBanner
-        run={collab.bannerRun}
-        visible={collab.bannerVisible}
-        tasks={tasks}
-        onClose={collab.dismissBanner}
-        onJumpTask={navigateToDispatchTask}
-        onCancel={collab.cancelRun}
-        onResume={(id, opts) => {
-          collab.resumeRun(id, opts);
-          collab.showRunInBanner(id);
-        }}
-        onFinishNow={collab.finishRunNow}
-        onSubmitFollowUp={collab.submitFollowUp}
-      />
-      {collab.pillRun && (
-        <button
-          type="button"
-          className="cl-reopen-pill"
-          data-testid="collab-reopen-pill"
-          title={`协同目标：${collab.pillRun.objective}\n${collab.pillRun.statusNote}`}
-          onClick={() => {
-            if (collab.pillRun) collab.showRunInBanner(collab.pillRun.runId);
-          }}
-        >
-          协同进度：{collabStageLabel(collab.pillRun)} · 点击展开/参与
-        </button>
-      )}
       <DispatcherBanner
         banner={dispatcher.snapshot.banner}
         onRevert={() => void dispatcher.feedback("revert_jump")}

@@ -11,12 +11,16 @@ import {
   decideAfterReview,
   evaluateExecutorTurn,
   extendLimitsForResumeJs,
+  formatLiveTurnStatusNote,
   isCollabActiveStage,
+  isProgressChanged,
   makeInitialRunRecord,
   recoverInterruptedRun,
   resolveParallelAllowedJs,
   resolveResumeStage,
   sanitizeRunLimitsJs,
+  STALL_NO_PROGRESS_MS,
+  type ProgressSnapshot,
   type TurnEvalState,
 } from "./collabLogic";
 import type { CollabRunLimits } from "../types";
@@ -42,6 +46,8 @@ export interface CollabRunnerIO {
     input: Record<string, unknown>;
   }): Promise<CollabReview>;
   getSessionUsage(sessionPath: string, projectPath: string): Promise<SessionUsage>;
+  /** 可选：采样各执行器会话 JSONL 字节/mtime（实质进展看门狗信号；测试可不注入） */
+  getTaskProgressSignals?(taskIds: string[]): Promise<Array<{ taskId: string; sessionBytes: number; sessionMtimeMs: number }>>;
   saveRun(run: CollabRunRecord): Promise<void>;
 }
 
@@ -151,6 +157,16 @@ export class CollabRunner {
     this.emit(next);
     this.schedulePersist(updated);
     return updated;
+  }
+
+  /** 仅内存实时刷新（如 1.5s 心跳文案）：触发 UI 刷新但不改 updatedAt 排序、不写盘，避免每秒刷磁盘。 */
+  private patchLive(runId: string, ctrl: symbol | null, updater: (r: CollabRunRecord) => CollabRunRecord): void {
+    if (ctrl !== null && !this.isCurrent(runId, ctrl)) return;
+    const idx = this.runs.findIndex((r) => r.runId === runId);
+    if (idx < 0) return;
+    const next = this.runs.slice();
+    next[idx] = updater(this.runs[idx]);
+    this.emit(next);
   }
 
   /** 页面启动加载历史：进行中的自动编排转暂停待确认，绝不自动重新拉 PTY。 */
@@ -319,6 +335,9 @@ export class CollabRunner {
     if (task.status === "input_required") {
       return { ok: false, error: "执行器正在弹权限/提问菜单，请先点上方执行器卡片去窗口处理后再发追加要求。" };
     }
+    if (task.status === "running" || task.status === "pending") {
+      return { ok: false, error: "执行器当前这一轮模型输出还没停下（暂停只停了自动编排器）。请等本轮回答停下后再发追加，或到终端按 ESC 打断后再发。" };
+    }
 
     const prompt = buildUserFollowUpPrompt(cur.objective, cleanIns);
     const sender = this.callbacks.sendFollowUpToExecutor
@@ -360,6 +379,22 @@ export class CollabRunner {
     );
     void this.stepRun(runId, ctrl).catch((e) => this.failRun(runId, ctrl, `追加要求编排异常：${errText(e)}`));
     return { ok: true };
+  }
+
+  /** 手动暂停自动编排接管（active 阶段可用）：只停编排循环，绝不终止执行器进程或当前模型输出。 */
+  pauseForUser(runId: string): boolean {
+    const cur = this.getRun(runId);
+    if (!cur || !isCollabActiveStage(cur.stage)) return false;
+    const fromStage = cur.stage;
+    this.ctrlMap.delete(runId); // 让正在 waitForTasksTurn 的旧 ctrl 下一轮判 stale 退出
+    this.patch(runId, null, (r) => ({
+      ...r,
+      stage: "paused_budget",
+      pausedFromStage: fromStage,
+      budgetPauseReason: "用户手动暂停编排接管（只停了自动流程，模型/终端进程未终止；等当前输出停下后可在下方追加要求，或到窗口直接对话）",
+      statusNote: "已暂停自动编排，等待你的下一步指示",
+    }));
+    return true;
   }
 
   private pauseRun(runId: string, ctrl: symbol, fromStage: string, reason: string) {
@@ -406,7 +441,10 @@ export class CollabRunner {
     }
     let sum = 0;
     for (const v of perTask.values()) sum += v;
-    this.patch(runId, ctrl, (cur) => ({ ...cur, usedTotalTokens: Math.max(cur.usedTotalTokens, sum) }));
+    // 仅在 token 真有增长时写盘更新；数值不变时零写入（配合实时心跳避免周期性磁盘抖动）
+    if (sum > run.usedTotalTokens) {
+      this.patch(runId, ctrl, (cur) => ({ ...cur, usedTotalTokens: Math.max(cur.usedTotalTokens, sum) }));
+    }
     return sum;
   }
 
@@ -496,6 +534,10 @@ export class CollabRunner {
           return;
         }
         if (outcome.kind === "budget") {
+          this.pauseRun(runId, ctrl, "executing", outcome.reason);
+          return;
+        }
+        if (outcome.kind === "stalled") {
           this.pauseRun(runId, ctrl, "executing", outcome.reason);
           return;
         }
@@ -731,36 +773,73 @@ export class CollabRunner {
     | { kind: "finished" }
     | { kind: "failed"; reason: string }
     | { kind: "budget"; reason: string }
+    | { kind: "stalled"; reason: string }
     | { kind: "stale" }
   > {
     const evalStates = new Map<string, TurnEvalState>();
     for (const id of taskIds) evalStates.set(id, { sawRunning: false, nonRunningSinceMs: null });
 
     let tick = 0;
+    let lastProgressAt = this.clock.now();
+    let lastSnap: ProgressSnapshot | null = null;
+    let liveTokens = 0;
+    let fileBytesSum = 0;
+    let fileMtimeSum = 0;
+
     for (;;) {
       if (!this.isCurrent(runId, ctrl)) return { kind: "stale" };
       tick += 1;
-      // 每 4 次轮询（约 6s）采样一次真实会话 token 消耗；完成后再精确采样一次
+      const now = this.clock.now();
+
+      // 每 4 次轮询（约 6s）采样一次真实会话 token 消耗
       if (tick === 1 || tick % 4 === 0) {
-        const tokens = await this.refreshTokens(runId, ctrl);
+        liveTokens = await this.refreshTokens(runId, ctrl);
         if (!this.isCurrent(runId, ctrl)) return { kind: "stale" };
         const cur = this.getRun(runId);
         if (!cur) return { kind: "stale" };
-        const budgetReason = checkBudgetWindowJs(
-          cur.limits,
-          cur?.budgetWindowStartedAt || startedAt,
-          this.clock.now(),
-          tokens,
-        );
+        const budgetReason = checkBudgetWindowJs(cur.limits, cur.budgetWindowStartedAt || startedAt, now, liveTokens);
         if (budgetReason) return { kind: "budget", reason: budgetReason };
       }
 
+      // 每 2 次轮询（约 3s）采样一次会话 JSONL 文件字节/mtime（实质落盘进展，不受 spinner 假活跃干扰）
+      if ((tick === 1 || tick % 2 === 0) && this.io.getTaskProgressSignals) {
+        try {
+          const sigs = await this.io.getTaskProgressSignals(taskIds);
+          if (!this.isCurrent(runId, ctrl)) return { kind: "stale" };
+          fileBytesSum = sigs.reduce((acc, s) => acc + (s.sessionBytes || 0), 0);
+          fileMtimeSum = sigs.reduce((acc, s) => acc + (s.sessionMtimeMs || 0), 0);
+        } catch {
+          // 信号采样失败不阻断本轮，按既有 token/状态信号继续判断
+        }
+      }
+
       const allTasks = this.callbacks.getTasks();
+      const stateKey = taskIds
+        .map((id) => {
+          const t = allTasks.find((x) => x.id === id);
+          return `${t?.status ?? "?"}:${t?.updatedAt ?? 0}`;
+        })
+        .join("|");
+      const snap: ProgressSnapshot = { bytesSum: fileBytesSum, mtimeSum: fileMtimeSum, totalTokens: liveTokens, stateKey };
+      if (isProgressChanged(lastSnap, snap)) {
+        lastProgressAt = now;
+        lastSnap = snap;
+      }
+
+      // 防卡死看门狗：只按「实质零变化时长」暂停保护，绝不按总时长暂停；暂停不杀进程
+      if (now - lastProgressAt >= STALL_NO_PROGRESS_MS) {
+        const mins = Math.round(STALL_NO_PROGRESS_MS / 60_000);
+        return {
+          kind: "stalled",
+          reason: `连续 ${mins} 分钟未检测到新文件落盘、token 增长或状态变化（非时间限制，执行器进程仍在运行）。若只是超长思考可点「继续协同」继续观察；想插话可直接用下方追加要求或去窗口接管。`,
+        };
+      }
+
       let allFinished = true;
       for (const id of taskIds) {
         const task = allTasks.find((t) => t.id === id);
         const prev = evalStates.get(id) ?? { sawRunning: false, nonRunningSinceMs: null };
-        const next = evaluateExecutorTurn(task?.status, prev, startedAt, this.clock.now());
+        const next = evaluateExecutorTurn(task?.status, prev, startedAt, now);
         evalStates.set(id, { sawRunning: next.sawRunning, nonRunningSinceMs: next.nonRunningSinceMs });
         if (next.failed) {
           return { kind: "failed", reason: `任务 ${id}：${next.reason ?? "执行失败"}` };
@@ -768,6 +847,11 @@ export class CollabRunner {
         if (!next.finished) allFinished = false;
       }
       if (allFinished) return { kind: "finished" };
+
+      // 仅内存刷新实时可见心跳（不改 updatedAt、不落盘），界面每 1.5s 有可见变化
+      this.patchLive(runId, ctrl, (cur) =>
+        cur.stage === "executing" ? { ...cur, statusNote: formatLiveTurnStatusNote(now - startedAt, now - lastProgressAt) } : cur,
+      );
       await this.clock.sleep(1500);
     }
   }
