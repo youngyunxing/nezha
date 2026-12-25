@@ -123,3 +123,148 @@
   color: var(--danger, var(--warning));
   line-height: 1.4;
 }
+
+
+/* ── 协同总入口对话区（内嵌统一会话 dock，输入框固定在底部不被顶走） ── */
+.cl-banner-hub {
+  max-height: min(56vh, 480px);
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.cl-steer-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+  padding: 6px;
+  margin: 4px 0 6px;
+  border: 1px solid var(--border-dim);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  flex-shrink: 1;
+  min-height: 0;
+}
+
+.cl-steer-msg {
+  max-width: 90%;
+  padding: 6px 9px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.cl-steer-msg[data-role="user"] {
+  align-self: flex-end;
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.cl-steer-msg[data-role="hub"] {
+  align-self: flex-start;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border: 1px solid var(--border-dim);
+}
+
+.cl-steer-role {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.cl-steer-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
+.cl-steer-empty {
+  font-size: 11.5px;
+  padding: 4px 2px;
+}
+
+.cl-steer-box {
+  flex-shrink: 0;
+  margin-top: auto;
+}
+
+/* ── 左侧协同主项与默认收起的子任务分组 ── */
+.tl-collab-hub-btn {
+  width: calc(100% - 12px);
+  margin: 2px 6px;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border: 1px solid var(--border-medium);
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  display: block;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.tl-collab-hub-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-medium);
+}
+
+.tl-collab-hub-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tl-collab-hub-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tl-collab-group-wrap {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  box-sizing: border-box;
+}
+
+.tl-collab-group-btn {
+  width: 100%;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  padding: 0 4px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.tl-collab-group-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}

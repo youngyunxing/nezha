@@ -2293,6 +2293,7 @@ function App() {
         }}
         onFinishNow={collab.finishRunNow}
         onSubmitFollowUp={collab.submitFollowUp}
+        onSteer={collab.steerFromUser}
         onPauseForUser={collab.pauseForUser}
       />
     );
@@ -2376,6 +2377,12 @@ function App() {
               onMonoFontFamilyChange={setMonoFontFamily}
               dispatcher={dispatcher}
               collabDock={renderCollabDockForProject(project.id)}
+              collabRuns={collab.runs}
+              onOpenCollabHub={(runId) => {
+                collab.expandRun(runId);
+                window.dispatchEvent(new CustomEvent("nezha:open-unified-session"));
+                window.dispatchEvent(new CustomEvent("nezha:focus-collab-hub", { detail: { runId } }));
+              }}
               onOpenUnifiedRecord={handleOpenUnifiedSessionTarget}
               onUserNavigate={notifyUserNavigate}
             />

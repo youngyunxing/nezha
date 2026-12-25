@@ -121,7 +121,7 @@ function makeSteerHarness(opts?: SteerHarnessOpts) {
     objective: "做小红书收益视频和图文",
     originalPrompt: "做小红书收益视频和图文",
     difficulty: 4,
-    limits: { parallelWorkers: true },
+    limits: {},
     parallelWorkers: true,
     allowVerify: false,
     permissionMode: "full_access",
@@ -286,57 +286,50 @@ describe("协同总入口：对总控说话调整子 Agent", () => {
   });
 
   test("尚未启动子 Agent 时说话：补充要求并入 objective 并触发 Planner 按新目标重规划", async () => {
-    const runPlanner = vi.fn(async (_o: string) => ({ ...makePlan(), goal: "重规划目标" }));
-    const h = makeSteerHarness();
-    void runPlanner;
-    // 用空 workerTaskIds 构造一个暂停态 run 注入 hydrate
-    const idleRun = {
-      ...({
-        runId: "run_pre",
-        projectId: "p1",
-        objective: "原始目标",
-        originalPrompt: "原始目标",
-        stage: "paused_budget",
-        statusNote: "暂停",
-        limits: { maxSubtasks: 4, maxFixRounds: 1, maxDurationMinutes: 0, maxTotalTokens: 100000, maxEstimatedCostUsd: 5 },
-        parallelWorkers: true,
-        verifyCommand: null,
-        allowVerify: false,
-        permissionMode: "full_access",
-        modelId: null,
-        plan: null,
-        executorTaskId: null,
-        workerTaskIds: [],
-        fixRoundsCompleted: 0,
-        reviews: [],
-        startedAt: 1,
-        updatedAt: 1,
-        stageStartedAt: 1,
-        executorStartedAt: 1,
-        budgetWindowStartedAt: 1,
-        usedTotalTokens: 0,
-      } as unknown as CollabRunRecord),
-    };
-    // 用新的 runner 实例方便断言 runPlanner 入参
     const runPlanSpy = vi.fn(async () => ({ ...makePlan(), goal: "含补充的新方案" }));
-    const r2 = new CollabRunner(
-      { ...({
-        runPlanner: runPlanSpy,
-        runReviewer: vi.fn(async () => mkReview()),
-        getSessionUsage: vi.fn(async () => ({ totalTokens: 0, contextTokens: 0, durationSecs: 1 })),
-        saveRun: vi.fn(async () => {}),
-      } as unknown as CollabRunnerIO), ...{} } as CollabRunnerIO,
-      {
-        ...({
-          getTasks: () => [],
-          getProjects: () => [{ id: "p1", name: "P", path: "/tmp/p" } as Project],
-          submitNewTask: vi.fn(async () => null),
-          resumeTaskWithPrompt: vi.fn(async () => false),
-          cancelTask: vi.fn(async () => {}),
-        } as CollabRunnerCallbacks),
-      },
-    );
-    void h;
+    const io: CollabRunnerIO = {
+      runPlanner: runPlanSpy,
+      runReviewer: vi.fn(async () => mkReview()),
+      getSessionUsage: vi.fn(async () => ({ totalTokens: 0, contextTokens: 0, durationSecs: 1 })),
+      saveRun: vi.fn(async () => {}),
+    };
+    const callbacks: CollabRunnerCallbacks = {
+      getTasks: () => [],
+      getProjects: () => [{ id: "p1", name: "P", path: "/tmp/p", lastOpenedAt: 1 }],
+      submitNewTask: vi.fn(async () => null),
+      resumeTaskWithPrompt: vi.fn(async () => false),
+      cancelTask: vi.fn(async () => {}),
+    };
+    const r2 = new CollabRunner(io, callbacks);
+    const idleRun: CollabRunRecord = {
+      runId: "run_pre",
+      projectId: "p1",
+      objective: "原始目标",
+      originalPrompt: "原始目标",
+      difficulty: 4,
+      stage: "paused_budget",
+      statusNote: "暂停",
+      limits: { maxSubtasks: 4, maxFixRounds: 1, maxDurationMinutes: 0, maxTotalTokens: 100000, maxEstimatedCostUsd: 5 },
+      parallelWorkers: true,
+      verifyCommand: null,
+      allowVerify: false,
+      permissionMode: "full_access",
+      modelId: null,
+      plan: null,
+      executorTaskId: null,
+      workerTaskIds: [],
+      fixRoundsCompleted: 0,
+      reviews: [],
+      startedAt: 1,
+      updatedAt: 1,
+      stageStartedAt: 1,
+      executorStartedAt: 1,
+      budgetWindowStartedAt: 1,
+      budgetPauseReason: null,
+      pausedFromStage: null,
+      error: null,
+      usedTotalTokens: 0,
+    };
     r2.hydrate([idleRun]);
     const res = await r2.steerFromUser("run_pre", "只做图文，不做视频");
     expect(res.ok).toBe(true);

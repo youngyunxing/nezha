@@ -1,4 +1,4 @@
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ExternalLink, Loader2, PauseCircle, Send, X } from "lucide-react";
 import type { CollabRunRecord, Task } from "../../types";
 import { isBudgetPauseReason, isCollabActiveStage, collabStageLabel } from "../../utils/collabLogic";
@@ -24,6 +24,7 @@ export function CollabStatusBanner({
   onResume,
   onFinishNow,
   onSubmitFollowUp,
+  onSteer,
   onPauseForUser,
 }: {
   run: CollabRunRecord | null;
@@ -35,6 +36,7 @@ export function CollabStatusBanner({
   onResume: (runId: string, opts?: { skipPlanner?: boolean }) => void;
   onFinishNow: (runId: string) => void;
   onSubmitFollowUp?: (runId: string, instruction: string) => Promise<{ ok: boolean; error?: string }>;
+  onSteer?: (runId: string, instruction: string) => Promise<{ ok: boolean; error?: string; replyText?: string }>;
   onPauseForUser?: (runId: string) => void;
 }) {
   const [showPlan, setShowPlan] = useState(false);
@@ -42,7 +44,25 @@ export function CollabStatusBanner({
   const [followupDraft, setFollowupDraft] = useState("");
   const [followupBusy, setFollowupBusy] = useState(false);
   const [followupError, setFollowupError] = useState<string | null>(null);
+  const steerInputRef = useRef<HTMLTextAreaElement>(null);
+  const steerThreadRef = useRef<HTMLDivElement>(null);
   const runIdKey = run?.runId ?? null;
+  const steerMsgCount = run?.steerMessages?.length ?? 0;
+
+  useEffect(() => {
+    if (!onSteer) return;
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<{ runId?: string }>).detail;
+      if (!detail?.runId || detail.runId === runIdKey) steerInputRef.current?.focus();
+    };
+    window.addEventListener("nezha:focus-collab-hub", handler);
+    return () => window.removeEventListener("nezha:focus-collab-hub", handler);
+  }, [onSteer, runIdKey]);
+
+  useEffect(() => {
+    const el = steerThreadRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [steerMsgCount, runIdKey]);
 
   useEffect(() => {
     setFollowupDraft("");
@@ -104,15 +124,31 @@ export function CollabStatusBanner({
     }
   };
 
+  const sendSteer = async () => {
+    const text = followupDraft.trim();
+    if (!text || followupBusy || !onSteer) return;
+    setFollowupBusy(true);
+    setFollowupError(null);
+    try {
+      const res = await onSteer(run.runId, text);
+      if (res.ok) setFollowupDraft("");
+      else setFollowupError(res.error ?? "发送失败，请稍后再试");
+    } catch (err) {
+      setFollowupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFollowupBusy(false);
+    }
+  };
+
   const onFollowupKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     // Enter 直接发送，Shift+Enter 换行；中文输入法组合态与长按 repeat 绝不发送
     if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
     e.preventDefault();
-    void sendFollowup();
+    void (onSteer ? sendSteer() : sendFollowup());
   };
 
   return (
-    <div className="cl-banner" data-testid="collab-status-banner" data-stage={run.stage}>
+    <div className={onSteer ? "cl-banner cl-banner-hub" : "cl-banner"} data-testid="collab-status-banner" data-stage={run.stage}>
       <div className="cl-banner-head">
         <div className="cl-banner-title">
           <span className="au-pill" data-tone={run.stage === "done" ? "ok" : run.stage === "failed" ? "danger" : active || paused ? "accent" : "warn"}>
@@ -161,7 +197,9 @@ export function CollabStatusBanner({
             ))}
           </div>
           <div className="au-muted cl-hint">
-            点任务芯片打开对应 Claude 终端看实时输出；自动跑时想插话点下方「暂停编排接管」，停下后直接在追加框发话。
+            {onSteer
+              ? "直接在下方对协同总入口说即可调整子 Agent（运行中、多 Worker 并行都能说）；点芯片可进对应终端看实时输出。"
+              : "点任务芯片打开对应 Claude 终端看实时输出；自动跑时想插话点下方「暂停编排接管」，停下后直接在追加框发话。"}
           </div>
         </>
       )}
@@ -292,8 +330,65 @@ export function CollabStatusBanner({
           )}
         </div>
       )}
-      {showParallelFollowupHint && (
+      {showParallelFollowupHint && !onSteer && (
         <div className="au-muted cl-hint">并行多子任务：点上方某个子任务芯片进其终端窗口直接补充要求，避免一条指令同时改多个 worktree。</div>
+      )}
+
+      {onSteer && (
+        <>
+          <div className="cl-steer-thread" ref={steerThreadRef} data-testid="collab-steer-thread">
+            {(run.steerMessages ?? []).length === 0 ? (
+              <div className="au-muted cl-steer-empty" data-testid="collab-steer-empty">
+                直接对总入口说，比如「先做图文，发布那块先停停」或「进度怎么样了」——总控会听懂并去调整对应子 Agent，改完照常审查。
+              </div>
+            ) : (
+              (run.steerMessages ?? []).slice(-30).map((m) => (
+                <div key={m.id} className="cl-steer-msg" data-role={m.role} data-testid={`collab-steer-msg-${m.role}`}>
+                  <div className="cl-steer-role">{m.role === "user" ? "你" : "协同总控"}</div>
+                  <div className="cl-steer-text">{m.text}</div>
+                </div>
+              ))
+            )}
+          </div>
+          {run.stage !== "cancelled" && (
+            <div className="cl-steer-box">
+              <div className="cl-followup-box" data-testid="collab-steer-box">
+                <textarea
+                  ref={steerInputRef}
+                  className="cl-followup-input"
+                  rows={2}
+                  placeholder={
+                    active
+                      ? "对协同总入口说：调整哪个子 Agent、改什么方向…（Enter 发送，运行中也可随时说）"
+                      : "对协同总入口说：下一步怎么调整、接着做什么…（Enter 发送）"
+                  }
+                  value={followupDraft}
+                  onChange={(e) => setFollowupDraft(e.target.value)}
+                  onKeyDown={onFollowupKeyDown}
+                  disabled={followupBusy}
+                  data-testid="collab-steer-input"
+                />
+                <div className="cl-followup-foot">
+                  <span className="au-muted cl-hint">总控翻译成各子任务指令并安全下发，完成后照常交叉审查</span>
+                  <button
+                    type="button"
+                    className="au-btn au-btn-primary"
+                    onClick={() => void sendSteer()}
+                    disabled={followupBusy || !followupDraft.trim()}
+                    data-testid="collab-steer-send"
+                  >
+                    <Send size={11} /> {followupBusy ? "总控分析中…" : "发给协同总控"}
+                  </button>
+                </div>
+                {followupError && (
+                  <div className="cl-followup-error" role="alert" data-testid="collab-steer-error">
+                    {followupError}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </>
       )}
     </div>
   );

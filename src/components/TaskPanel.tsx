@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Pencil, Plus, Search, Terminal } from "lucide-react";
-import type { LocalClaudeSession, Project, Task, TaskDisplayWindow } from "../types";
+import type { CollabRunRecord, LocalClaudeSession, Project, Task, TaskDisplayWindow } from "../types";
 import { ProjectAvatar } from "./ProjectAvatar";
 import { TaskList } from "./task-panel/TaskList";
 import { useI18n } from "../i18n";
@@ -33,6 +33,8 @@ export function TaskPanel({
   renamingTaskId,
   onRenamingTaskIdChange,
   taskDisplayWindow,
+  collabRuns,
+  onOpenCollabHub,
   onTaskDisplayWindowChange,
 }: {
   project: Project;
@@ -67,6 +69,8 @@ export function TaskPanel({
   onRenamingTaskIdChange: (id: string | null) => void;
   taskDisplayWindow: TaskDisplayWindow;
   onTaskDisplayWindowChange: (window: TaskDisplayWindow) => void;
+  collabRuns?: CollabRunRecord[];
+  onOpenCollabHub?: (runId: string) => void;
 }) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -202,6 +206,8 @@ export function TaskPanel({
         renamingTaskId={renamingTaskId}
         onRenamingTaskIdChange={onRenamingTaskIdChange}
         onTaskDisplayWindowChange={onTaskDisplayWindowChange}
+        collabRuns={collabRuns}
+        onOpenCollabHub={onOpenCollabHub}
       />
     </div>
   );

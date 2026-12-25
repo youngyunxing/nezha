@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type UIEvent } from "react";
-import type { LocalClaudeSession, Task, TaskDisplayWindow } from "../../types";
+import type { CollabRunRecord, LocalClaudeSession, Task, TaskDisplayWindow } from "../../types";
 import { TaskListItem } from "./TaskListItem";
 import { TaskContextMenu, type TaskContextMenuState } from "./TaskContextMenu";
 import { ContextMenu } from "../ContextMenu";
@@ -21,6 +21,8 @@ import { taskSessionId, taskSessionPath } from "../../types";
 import { sortTasks, taskRank, TASK_RANK_ACTIVE } from "./taskSort";
 import { LocalSessionRow } from "./LocalSessionRow";
 import { useI18n } from "../../i18n";
+import { collabStageLabel } from "../../utils/collabLogic";
+import { ChevronDown, ChevronRight, GitBranch } from "lucide-react";
 import s from "../../styles";
 
 const GROUP_ROW_HEIGHT = 27;
@@ -29,6 +31,8 @@ const OVERSCAN_ROWS = 8;
 
 type VirtualRow =
   | { type: "group"; key: string; label: string; height: number }
+  | { type: "collab"; key: string; run: CollabRunRecord; label: string; sub: string; height: number }
+  | { type: "collabGroup"; key: string; label: string; runId: string; expanded: boolean; height: number }
   | { type: "task"; key: string; task: Task; height: number }
   | { type: "local"; key: string; session: LocalClaudeSession; height: number }
   | { type: "deleted"; key: string; task: Task; height: number };
@@ -71,6 +75,8 @@ export function TaskList({
   renamingTaskId,
   onRenamingTaskIdChange,
   onTaskDisplayWindowChange,
+  collabRuns = [],
+  onOpenCollabHub,
 }: {
   tasks: Task[];
   taskDisplayWindow: TaskDisplayWindow;
@@ -96,6 +102,8 @@ export function TaskList({
   onRenamingTaskIdChange: (id: string | null) => void;
   /** 底部「显示全部」用：把展示范围切到「所有任务」 */
   onTaskDisplayWindowChange: (window: TaskDisplayWindow) => void;
+  collabRuns?: CollabRunRecord[];
+  onOpenCollabHub?: (runId: string) => void;
 }) {
   const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -103,6 +111,8 @@ export function TaskList({
   const [scrollTop, setScrollTop] = useState(0);
   // 右键菜单挂在哪条任务上（改名态在项目层，见 renamingTaskId）
   const [ctxMenu, setCtxMenu] = useState<TaskContextMenuState | null>(null);
+  // 左侧协同子任务分组默认收起（用户拍板：1 条协同主项 + 默认折叠子任务组，需要看终端再展开）
+  const [expandedCollabGroups, setExpandedCollabGroups] = useState<Record<string, boolean>>({});
   // 本地会话行的右键菜单（它不是 Nezha 任务，菜单也不同：目前只有「恢复会话」）
   const [localCtxMenu, setLocalCtxMenu] = useState<
     { x: number; y: number; session: LocalClaudeSession } | null
@@ -222,9 +232,30 @@ export function TaskList({
     );
   }, [localSessions, query, matchedPaths]);
 
-  // 排序规则抽在 taskSort.ts（纯函数，可单测）：等你/待恢复 > 正常 > 结束态；
-  // 普通活跃任务按最近状态变更倒序，其余档保留手排规则 —— 详见该文件头部注释。
-  const sorted = useMemo(() => sortTasks(filtered), [filtered]);
+  const runMemberIds = (run: CollabRunRecord) =>
+    Array.from(new Set([run.executorTaskId, ...run.workerTaskIds].filter((x): x is string => Boolean(x))));
+
+  const collabMemberIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const r of collabRuns) {
+      for (const id of runMemberIds(r)) ids.add(id);
+    }
+    for (const t of visibleTasks) if (t.collabRunId) ids.add(t.id);
+    return ids;
+  }, [collabRuns, visibleTasks]);
+
+  const projectCollabRuns = useMemo(() => {
+    return collabRuns
+      .filter((r) => r.stage !== "cancelled" && visibleTasks.some((t) => runMemberIds(r).includes(t.id) || t.collabRunId === r.runId))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 5);
+  }, [collabRuns, visibleTasks]);
+
+  // 非搜索状态下协同子任务不进普通任务分组，统一收在上方协同主项下；搜索时保持全局可搜到
+  const sorted = useMemo(() => {
+    const q = query.trim();
+    return sortTasks(q ? filtered : filtered.filter((t) => !collabMemberIds.has(t.id)));
+  }, [filtered, collabMemberIds, query]);
 
   const { todayTs, cutoffTs } = useMemo(() => {
     const d = new Date();
@@ -281,6 +312,35 @@ export function TaskList({
     }
 
     const nextRows: VirtualRow[] = [];
+    // 协同总项置顶：每次协同只占 1 条主项 + 1 行默认收起的子任务分组
+    for (const run of projectCollabRuns) {
+      const members = visibleTasks
+        .filter((t) => runMemberIds(run).includes(t.id) || t.collabRunId === run.runId)
+        .sort((a, b) => a.createdAt - b.createdAt);
+      if (members.length === 0) continue;
+      nextRows.push({
+        type: "collab",
+        key: `collab:${run.runId}`,
+        run,
+        label: run.objective.trim().slice(0, 20) || "协同任务",
+        sub: `${collabStageLabel(run)} · ${members.length} 个子 Agent`,
+        height: 52,
+      });
+      const expanded = Boolean(expandedCollabGroups[run.runId]);
+      nextRows.push({
+        type: "collabGroup",
+        key: `collabGroup:${run.runId}`,
+        label: `协同子任务 (${members.length})`,
+        runId: run.runId,
+        expanded,
+        height: GROUP_ROW_HEIGHT,
+      });
+      if (expanded) {
+        for (const task of members) {
+          nextRows.push({ type: "task", key: `collab-task:${task.id}`, task, height: TASK_ROW_HEIGHT });
+        }
+      }
+    }
     const appendGroup = (key: string, label: string, groupTasks: Task[]) => {
       if (groupTasks.length === 0) return;
       nextRows.push({ type: "group", key, label, height: GROUP_ROW_HEIGHT });
@@ -339,7 +399,7 @@ export function TaskList({
   
 
     return { rows: nextRows, windowHiddenCount };
-  }, [cutoffTs, filteredDeletedTasks, filteredLocalSessions, sorted, t, todayTs]);
+  }, [cutoffTs, expandedCollabGroups, filteredDeletedTasks, filteredLocalSessions, projectCollabRuns, sorted, t, todayTs, visibleTasks]);
 
   const offsets = useMemo(() => {
     const nextOffsets = [0];
@@ -577,7 +637,34 @@ export function TaskList({
                     }}
                     onPointerDown={(event) => handleRowPointerDown(event, rowIndex)}
                   >
-                {row.type === "group" ? (
+                {row.type === "collab" ? (
+                  <button
+                    type="button"
+                    className="tl-collab-hub-btn"
+                    data-testid={`collab-hub-row-${row.run.runId}`}
+                    title={`打开协同总入口对话：${row.run.objective}`}
+                    onClick={() => onOpenCollabHub?.(row.run.runId)}
+                  >
+                    <div className="tl-collab-hub-title">
+                      <GitBranch size={12} />
+                      <span>{row.label}</span>
+                    </div>
+                    <div className="tl-collab-hub-sub">{row.sub} · 点这里跟总控说</div>
+                  </button>
+                ) : row.type === "collabGroup" ? (
+                  <div className="tl-collab-group-wrap">
+                    <button
+                      type="button"
+                      className="tl-collab-group-btn"
+                      data-testid={`collab-group-toggle-${row.runId}`}
+                      aria-expanded={row.expanded}
+                      onClick={() => setExpandedCollabGroups((prev) => ({ ...prev, [row.runId]: !prev[row.runId] }))}
+                    >
+                      {row.expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                      <span>{row.label}</span>
+                    </button>
+                  </div>
+                ) : row.type === "group" ? (
                   <div style={s.groupLabel}>{row.label}</div>
                 ) : row.type === "deleted" ? (
                   <DeletedTaskRow

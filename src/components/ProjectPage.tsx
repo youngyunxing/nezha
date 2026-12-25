@@ -123,6 +123,8 @@ export function ProjectPage({
   onOpenUnifiedRecord,
   onUserNavigate,
   collabDock,
+  collabRuns,
+  onOpenCollabHub,
 }: {
   project: Project;
   visible?: boolean;
@@ -216,6 +218,8 @@ export function ProjectPage({
   onOpenUnifiedRecord?: (target: UnifiedSessionOpenTarget) => void;
   onUserNavigate?: () => void;
   collabDock?: ReactNode;
+  collabRuns?: import("../types").CollabRunRecord[];
+  onOpenCollabHub?: (runId: string) => void;
 }) {
   // 会话标签的配色键：按任务 / 本地会话记（见 mainTabs.ts）
   const sessionColorKey = selectedTaskId
@@ -452,6 +456,8 @@ export function ProjectPage({
         onRenamingTaskIdChange={setRenamingTaskId}
         taskDisplayWindow={taskDisplayWindow}
         onTaskDisplayWindowChange={onTaskDisplayWindowChange}
+        collabRuns={collabRuns}
+        onOpenCollabHub={onOpenCollabHub}
       />
       <div style={s.mainContent}>
         {(sessionTabLabel !== null || openFiles.length > 0 || openDiff) && (
