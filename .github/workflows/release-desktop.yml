@@ -6,6 +6,12 @@ on:
       # GitHub Actions 使用 glob 而非正则（原上游 "v[0-9]+" 里的 + 是字面量，匹配不到 v1.2.4）
       # 具体版本号合法性由 verify-version job 与 package.json / Cargo.toml / tauri.conf.json 强校验
       - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要构建发布的 tag（如 v1.3.0），必须与 package.json / Cargo.toml / tauri.conf.json 版本一致"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -21,11 +27,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       - name: Check tag matches package.json / Cargo.toml / tauri.conf.json
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME#v}"
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="${TAG#v}"
           PKG=$(jq -r .version package.json)
           TAURI=$(jq -r .version src-tauri/tauri.conf.json)
           CARGO=$(awk -F\" '/^version[[:space:]]*=/ {print $2; exit}' src-tauri/Cargo.toml)
@@ -55,6 +64,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -111,6 +122,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: release-artifacts/**/*
           token: ${{ secrets.GITHUB_TOKEN }}
