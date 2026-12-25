@@ -10,12 +10,12 @@
 
 ## About
 
-**Flow Router (飞流)** is a personal fork of [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha), distributed under GPL-3.0. It builds on native Claude Code terminal sessions with multi-project task management and adds one central idea: **every request enters through one dispatcher, which routes it to the right session, picks an appropriate model tier, mounts only relevant rules and capabilities, and turns mistakes into reusable memory.**
+**Flow Router (飞流)** is an open-source fork of [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha), distributed under GPL-3.0. It builds on native Claude Code terminal sessions with multi-project task management and adds one central idea: **every request enters through one dispatcher, which routes it to the right session, picks an appropriate model tier, mounts only relevant rules and capabilities, and turns mistakes into reusable memory.**
 
 - Only the display brand changes. The data directory stays `~/.nezha` and the bundle identifier stays `com.hanshutx.nezha`, so existing projects, tasks, rules, and logs remain intact.
-- macOS (Apple Silicon) only. Requires Claude Code installed and signed in.
+- Focused on macOS (developed and verified on Apple Silicon). Requires Claude Code CLI ≥ 2.1.110 (`node` on `PATH`).
 
-[**中文文档**](./README.md) · [统一验收与问题清单](./docs/统一验收与问题清单.md) · [Engineering guidelines (`AGENTS.md`)](./AGENTS.md) · [Task state machine](./docs/状态机.md)
+[**中文使用与配置指南（Detailed Setup Guide）**](./docs/使用与配置指南.md) · [**中文文档**](./README.md) · [Engineering guidelines (`AGENTS.md`)](./AGENTS.md) · [Task state machine](./docs/状态机.md) · [LICENSE](./LICENSE)
 
 ## Key Features
 
@@ -77,18 +77,33 @@
 ### 9. WeChat & Feishu Remote Entry (Both connect directly to the Unified Entry · Right Toolbar → 远程入口)
 - **Single convergence point `remote_hub` — no separate cc-connect Claude sessions**: both WeChat (native Rust iLink long-poll) and Feishu (native WebSocket with `unifiedHubMode=true`) feed `remote_hub.rs` → `dispatcher_decide` → the desktop singleton `DispatchExecutor` (same FIFO queues, resume, model routing and capability mounting). Completed replies (`Stop`) are sent back to the originating chat by taskId FIFO, with no `*model tokens ctx%` footers.
 - **Text, quoted text, voice-to-text and images on both channels**: images are downloaded (WeChat CDN AES-128-ECB decryption in pure Rust; Feishu message resource API), saved privately under `~/.nezha/remote-hub/attachments/` (0600) and passed to Claude Code's `Read` tool.
-- **Plain-text remote permission approval — zero card callback config needed**: replies are plain text (`msg_type: "text"`), so `card.action.trigger` is never required. When a task is in `input_required`, reply `允许` (Allow), `全部允许` (Allow all) or `拒绝` (Deny); bytes are written to the PTY only after re-verifying live `input_required` status.
+- **Smart permission gate & plain-text approval — zero card callback config needed**: routine actions are auto-allowed; only sensitive ones (e.g. `rm`) prompt you. Replies are plain text (`msg_type: "text"`), so `card.action.trigger` is never required. Reply `允许` (Allow), `全部允许` (Allow all) or `拒绝` (Deny); keystrokes are written to the PTY only while live `permission_prompt` status is verified (never on question menus).
 - **Fail-closed sender whitelists & strict queue pairing**: Feishu `allowedUserOpenIds` and WeChat `allowedUserIds` restrict access to your own accounts. Queued items only register reply expectations once actually delivered to the PTY (or resumed), preventing cross-paired replies.
-- **Process boundary & `cc-connect` coexistence**: native WeChat/Feishu adapters live inside the Flow Router process (running when window is hidden/closed; paused only while the app is fully quit with `⌘Q`, auto-reconnecting on relaunch). The local `cc-connect` daemon keeps running only for the other 6 Feishu bots and 10 cron jobs (its `claude-weixin` project is removed). The right-hand Remote panel shows live channel status with no toggles or credential forms.
+- **Process boundary & first-run setup UX**: native WeChat/Feishu adapters live inside the Flow Router process (online when minimized or window-closed to Dock; paused only while fully quit with `⌘Q`, auto-reconnecting on relaunch). The right-hand Remote panel shows read-only status with no toggles once configured, and shows first-time setup forms only until credentials are saved. Never share one WeChat token or Feishu `app_id` between this app and another bot host (e.g. `cc-connect`).
 
-## Installation
+## Installation & Quick Start
 
-1. Install and sign in to Claude Code.
-2. Download a signed DMG from Releases or build a signed bundle yourself (below). If macOS reports an unsigned build as *“NeZha is damaged and can’t be opened”*, run:
+Full setup details (model credentials, WeChat/Feishu onboarding, whitelist auto-lock, backup & uninstall) are in the [**Setup & Configuration Guide (中文)**](./docs/使用与配置指南.md). Short version:
+
+1. **Prerequisites**: macOS, Node 20+ & pnpm 9, Rust stable, and **Claude Code ≥ 2.1.110** working in your terminal (`claude`). Authentication uses whatever makes Claude Code itself work (Anthropic login, `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` in `~/.claude/settings.json`, or CC Switch). **Flow Router never stores your model API keys** — it only passes `--model` and `CLAUDE_CODE_SUBAGENT_MODEL` to Claude Code.
+2. **Build & run locally**:
    ```bash
-   xattr -rd com.apple.quarantine /Applications/NeZha.app
+   pnpm install
+   pnpm tauri dev                     # dev mode
+   # or build .app:
+   pnpm build && pnpm tauri build --bundles app
    ```
-3. Add project directories and use the manual task composer or `⌘K` for unified dispatch.
+   Bundles appear at `src-tauri/target/release/bundle/macos/Flow Router.app` (ad-hoc signed unless you supply your own signing config below). If macOS blocks an unsigned DMG/bundle, run `xattr -rd com.apple.quarantine <path>`.
+3. **Private config lives outside the repo**: all runtime settings and secrets are written under **`~/.nezha/`** (0700 dirs / 0600 files — model policy `models.json`, WeChat `channels/wechat/`, Feishu `channels/feishu/`, remote hub `remote-hub/`). Nothing is stored in the repository, and the app **does not read a project `.env`** for credentials. Reference templates (no real secrets) are in [`docs/examples/`](./docs/examples/). `.gitignore` already excludes `.env*`, `FORK-tools/`, `*.p12` and `*tauri.signing.json`.
+4. **Optional remote entry (right toolbar → 远程入口)**: the panel only shows first-time forms when a channel is **not yet configured** (otherwise read-only status, zero toggles):
+   - **WeChat**: native iLink long-poll (text, quoted text, voice-to-text, images with CDN AES decryption). Either click “从本机 cc-connect 导入” to copy token + cursor from `~/.cc-connect/config.toml` (read-only on cc-connect — you must then disable that `weixin` platform in cc-connect yourself to avoid two pollers competing), or paste an existing iLink token. With an empty allowlist, a 10-minute owner lock window opens: your first message to the bot automatically becomes the only allowed sender.
+   - **Feishu**: native WebSocket (`unifiedHubMode=true`) for your own self-built app bot (`im.message.receive_v1` via long connection, `im:message` + `im:resource` scopes). Plain-text replies only — **no `card.action.trigger` card callback needed**. Within 10 minutes of saving, send the bot one DM and your app-scoped `open_id` is automatically locked in as the sole whitelist entry. Never attach the same `app_id` to two long-connection clients (Feishu load-balances events across connections and messages get split).
+
+## Smart Permissions (On by Default)
+
+- Default permission mode is **智能放权** (`full_access` label): routine file reads/edits, builds, tests and normal git commands are auto-allowed by a `PreToolUse` hook with no prompts. Only sensitive actions (deleting files with `rm`, `sudo`, `git reset --hard` / `push -f`, `pkill` / `kill -9`, `curl | sh`, writes to `/etc` or `~/.ssh`, etc.) trigger a permission prompt.
+- Reply `允许` (allow), `全部允许` (allow all for session) or `拒绝` (deny) in WeChat/Feishu to approve sensitive prompts in plain text — only while the task is genuinely in `permission_prompt` state. Interactive AI questions (`AskUserQuestion`) are never auto-answered and never accept remote approval keystrokes.
+- Choose `每次询问` (`ask`) in the task permission selector to be asked for everything.
 
 ## Development & Signed Builds
 
@@ -103,7 +118,7 @@ RUSTFLAGS="-D warnings" cargo test --manifest-path src-tauri/Cargo.toml --all-ta
 
 ### Signed Build (Keep TCC Permissions Stable)
 
-Always pass `FORK-tools/tauri.signing.json` so macOS TCC grants (Full Disk Access, Screen Recording) do not reset on every ad-hoc cdhash change:
+Pass a **local, untracked** signing config so macOS TCC grants (Full Disk Access, Screen Recording) do not reset on every ad-hoc cdhash change. Copy `docs/examples/tauri.signing.example.json` to `FORK-tools/tauri.signing.json` (the whole `FORK-tools/` directory is git-ignored) and fill in **your own** identity from `security find-identity -v -p codesigning`:
 
 ```bash
 pnpm exec tsc
@@ -135,8 +150,8 @@ We keep the installed bundle at `/Applications/NeZha.app` (and bundle id `com.ha
 
 - Keep `tauri.conf.json` `bundle.icon` pointing to PNG files (`icons/icon.png` etc.) when building under `~/Downloads` (avoids a bundler `.icns` copy `EPERM` issue). Refresh icons via `pnpm tauri icon <1024.png> --output <temp-dir>` and copy the PNG sizes into `src-tauri/icons/`.
 - External third-party packages are **not** silently downloaded in the background by default: discovery, G0–G2 audit, install/rollback, and task mounting are implemented, with G3 confirmation cards as the default gate.
-- Feishu integration requires your own Feishu self-built app credentials and event subscriptions; automated tests cover wire compatibility and local WebSocket loopback behavior, not a live Feishu tenant without credentials.
+- WeChat requires an existing iLink bot token (in-app QR onboarding for a brand-new bot token is not built in yet; PRs welcome). Native adapters run inside the app process: closing the window keeps them online, quitting with `⌘Q` pauses them until relaunch, and backlog older than 60 seconds is skipped on reconnect to prevent replaying stale commands.
 
 ## License & Credits
 
-Forked from [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) and licensed under [GPL-3.0](./LICENSE). Built on [Tauri](https://github.com/tauri-apps/tauri), [React](https://github.com/facebook/react), [xterm.js](https://github.com/xtermjs/xterm.js), and [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme). Brand name “Flow Router (飞流)” and Concept A “Converge & Diverge” icon belong to this fork's redesign.
+Modified from [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) and distributed under [GPL-3.0](./LICENSE) (see also [`NOTICE`](./NOTICE) for copyright and modification attribution). Redistribution of modified versions must also be under GPL-3.0 with source code and upstream copyright notices preserved. Built on [Tauri](https://github.com/tauri-apps/tauri), [React](https://github.com/facebook/react), [xterm.js](https://github.com/xtermjs/xterm.js), and [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme). Brand name “Flow Router (飞流)” and Concept A “Converge & Diverge” icon belong to this fork's redesign.

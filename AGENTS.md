@@ -22,6 +22,12 @@
 - **不改**：数据目录 `~/.nezha`、bundle identifier `com.hanshutx.nezha`（保护 TCC 授权与钥匙串身份）、crate/库名 `nezha` 与 `nezha_lib`、内部标识 `_nezha_managed` 与 hook 事件名；安装路径仍使用 `/Applications/NeZha.app`（保护 Dock 固定项与 TCC 路径授权）。
 - **应用图标与品牌 Logo 配色（2026-12-25 用户拍板橙色鲜艳版）**：方向 A「汇流分岔」形状不变，背景改为活力橙渐变 **`#FF8E1A → #FF5500`**；内部分流配色为**上下两条弯曲支流与端点深靛蓝 `#1B2A5B`、中间直线路由/主轴/汇流圆点纯白 `#FFFFFF`**（避免黄/青色在橙底上糊掉）。母版 `docs/design/brand-concepts/concept-a.svg` 与 `public/fenliu-logo.svg`、`src/assets/fenliu-logo.svg` 三份 SVG 内容保持一致；`src-tauri/icons/` 下 PNG（32、128、256、512）与 `icon.icns`、`docs/images/logo.png` 均由该母版重新渲染生成，禁止回退旧蓝底。
 
+**开源与密钥护栏（公开仓库红线）**：
+- 所有运行时私有配置与凭证一律落用户主目录 **`~/.nezha/`**（0600/0700），绝不写进仓库目录；项目根 `.env` 不被应用用于读取模型/微信/飞书凭证，禁止文档误导用户往 `.env` 塞密钥。
+- 本地代码签名配置放已被 `.gitignore` 忽略的 `FORK-tools/tauri.signing.json`（`*tauri.signing.json`、`*.p12` 等已全局忽略）；公开模板一律放 `docs/examples/`（只含占位符）。任何真实 token / `app_secret` / `sk-` 密钥绝不提交，连 git 历史也不能引入。
+- 面向公众的运行与配置说明唯一权威文档是 **`docs/使用与配置指南.md`**（README 链接到它；`docs/统一验收与问题清单.md` 为个人本地验收流水不作开源用户文档入口）；许可证固定 **GPL-3.0**（上游 `hanshuaikang/nezha` 版权与修改归属见 `NOTICE` 与 `LICENSE`）。
+- 本 fork 仅支持 macOS：CI `checks.yml` 前端跑 Ubuntu、Rust 测试必须在 `macos-14` 跑（含 node 环境供 Hook 子进程测试）；`release-desktop.yml` 只构建 macOS DMG（tag `vX.Y.Z` 必须与四处版本号一致）。
+
 **技术栈：** React 19 + TypeScript + Vite（前端） · Tauri 2 + Rust（桌面壳） · xterm.js（终端） · Shiki（语法高亮）
 
 ---

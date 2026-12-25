@@ -1,0 +1,20 @@
+Flow Router (飞流)
+==================
+
+This project is a modified version of Nezha (哪吒):
+  Upstream: https://github.com/hanshuaikang/nezha
+  Copyright (C) 2026 Hanshuai Kang (韩数 / hanshuaikang) and upstream contributors.
+
+Modifications in this fork (Flow Router / 飞流), Copyright (C) 2026 the Flow Router contributors.
+All modifications are made and distributed under the same GNU General Public License v3.0.
+
+Summary of fork changes (non-exhaustive):
+  - Display brand changed to "Flow Router" / "飞流" and Concept A vivid-orange icon.
+  - Added unified dispatcher & unified session panel, multi-scope rule memory and category hooks,
+    model routing, bounded multi-model collaboration, living docs and insights.
+  - Added native WeChat iLink and Feishu WebSocket remote adapters converging into remote_hub,
+    plus smart permission gate (routine actions auto-allowed, sensitive actions require approval).
+  - Removed/adapted upstream non-target agent integrations; focused on macOS + Claude Code.
+
+See LICENSE for the full GNU General Public License v3.0 text. Nothing in this file
+restricts any rights granted to you under GPL-3.0.

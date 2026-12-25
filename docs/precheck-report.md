@@ -67,7 +67,7 @@
 
 ### G0.6 CC Switch 只读解析与 sqlite3（通过）
 
-- `/usr/bin/sqlite3` 存在（3.51.0），`sqlite3 -readonly /Users/apple/.cc-switch/cc-switch.db "SELECT id, name, meta FROM providers WHERE app_type='claude';"` 返回 exit 0，**9ms**，stderr 为空；Python `uri=True` `file:...?mode=ro` 同样可用。
+- `/usr/bin/sqlite3` 存在（3.51.0），`sqlite3 -readonly /Users/example/.cc-switch/cc-switch.db "SELECT id, name, meta FROM providers WHERE app_type='claude';"` 返回 exit 0，**9ms**，stderr 为空；Python `uri=True` `file:...?mode=ro` 同样可用。
 - **只取白名单**：SQL 只查 `id, name, meta`；内存中 `json.loads(meta)` 后**只读取 `stackModels`（与 `apiFormat`）字段**，绝不读取/打印 `settings_config`、token、`contract.key`。
 - `live-state.json` `apps.claude.mode == "proxy"`，`stack.keys` = `kimi`、`ollama`。
 - 代理 `/v1/models` 仍返回空数组，不用于枚举。
@@ -95,7 +95,7 @@
 
 ### G0.9 交互式唤醒带 prompt 与 bracketed paste 多行投递（通过；发现目录信任弹窗边界）
 
-- 在已信任目录（`/Users/apple/Downloads/GitCode/nezha`，仅做纯文本回复，`--tools "" --permission-mode plan`，测后删除本次 `<SID>.jsonl`）用 Python 标准库 `pty` 伪终端（winsize 40×140）实测：
+- 在已信任目录（`/Users/example/Downloads/GitCode/nezha`，仅做纯文本回复，`--tools "" --permission-mode plan`，测后删除本次 `<SID>.jsonl`）用 Python 标准库 `pty` 伪终端（winsize 40×140）实测：
 
 | 阶段 | 命令 / 动作 | 结果 |
 |---|---|---|

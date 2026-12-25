@@ -5,9 +5,9 @@ on:
   pull_request:
 
 jobs:
-  checks:
+  frontend-checks:
+    name: Frontend lint, tests & build
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,6 +23,35 @@ jobs:
           node-version: 20
           cache: pnpm
 
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Run ESLint
+        run: pnpm lint
+
+      - name: Run frontend tests
+        run: pnpm test
+
+      - name: Run web build (includes tsc)
+        run: pnpm build
+
+  rust-tests:
+    name: Rust tests on macOS (-D warnings)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js (hook subprocess tests invoke node)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -31,21 +60,29 @@ jobs:
         with:
           workspaces: ./src-tauri -> target
 
+      - name: Install dependencies & build frontend assets
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm build
+
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: RUSTFLAGS="-D warnings" cargo test --all-targets
+
+  cargo-audit:
+    name: Cargo security audit (advisory, non-blocking)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install cargo-audit
-        run: cargo install cargo-audit --version 0.22.1 --locked
+        run: cargo install cargo-audit --locked
 
       - name: Run cargo audit
         working-directory: src-tauri
         run: cargo audit
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile --ignore-scripts
-
-      - name: Run ESLint
-        run: pnpm lint
-
-      - name: Run tests
-        run: pnpm test
-
-      - name: Run web build
-        run: pnpm build

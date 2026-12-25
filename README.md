@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/logo.png" alt="分流 Logo" width="128" />
+  <img src="docs/images/logo.png" alt="Flow Router Logo" width="128" />
 </p>
 
 <h1 align="center">Flow Router（飞流）：一个入口进来，按事分流到会话，按难度分流到模型</h1>
@@ -10,12 +10,12 @@
 
 ## 关于这个项目
 
-「飞流」（英文 `Flow Router`，取“飞流汇聚、百川分流”之意）是 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)（哪吒）的个人增强 fork，沿用 GPL-3.0 开源。它在原生 Claude Code 终端之上提供多项目任务管理，并围绕一个理念扩展：**把需求从统一入口放进来，由系统决定交给哪个会话、用哪档模型、挂载哪些能力与规则，并把每次踩坑沉淀成下次可复用的记忆。**
+「飞流」（英文 `Flow Router`，取“飞流汇聚、百川分流”之意）是基于 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)（哪吒）扩展的开源 fork，继续以 **GPL-3.0** 分发。它在原生 Claude Code 终端之上提供多项目任务管理，并围绕一个理念扩展：**把需求从统一入口放进来，由系统决定交给哪个会话、用哪档模型、挂载哪些能力与规则，并把每次踩坑沉淀成下次可复用的记忆。**
 
 - 品牌名仅改变对外显示名；数据目录仍是 `~/.nezha`，bundle identifier 仍是 `com.hanshutx.nezha`，原有项目、任务、规则与日志完整兼容。
-- 仅支持 macOS（Apple Silicon）桌面端；运行前先安装好 Claude Code。
+- 专注 macOS 桌面端（在 Apple Silicon 上开发与验证）；运行前需安装好 Claude Code（≥2.1.110）。
 
-[统一验收与问题清单](./docs/统一验收与问题清单.md) · [**English README**](./README_EN.md) · [工程规范 `AGENTS.md`](./AGENTS.md) · [状态机定义](./docs/状态机.md) · [统一执行计划](./docs/execution-plan.md)
+[**使用与配置指南（新手必看）**](./docs/使用与配置指南.md) · [**English README**](./README_EN.md) · [工程规范 `AGENTS.md`](./AGENTS.md) · [状态机定义](./docs/状态机.md) · [许可证](./LICENSE)
 
 ## 核心能力
 
@@ -100,25 +100,34 @@
 - 有界硬约束：深度 ≤1、子任务 ≤4、修复轮上限 1（预算内自动修复）；时间 / 总 token / 估算成本三维预算任一耗尽即暂停（可追加预算继续、保留现场结束或取消）。
 - **全自动并行与合并（提交听你的）**：Planner 给出 ≥2 个相互独立子任务时系统自动并行到隔离 worktree（不再限难度 5、不用手动勾选）。协同跑完后自动把工作区改动**原子合回主项目工作区但不 commit、不动 HEAD**（冲突项保留原 worktree 并在进度横幅列明）；你在统一入口说一句「提交」，就自动 `git add` + 生成 commit message + `commit` 提交主工作区并清理已合入的 worktree（内容一致才清理，零代码丢失）。
 
-### 9. 微信与飞书远程入口（都直连统一入口 · 只对接一个地方 · 右侧工具栏「远程入口」查看状态）
-- **微信和飞书共用唯一汇合点 `remote_hub`**：不再经 cc-connect 在 `ClaudeWorkWeixin` 里另跑独立 Claude 会话（回复不再带 `*model tokens ctx%` 尾注）。两端消息都汇入后端 `remote_hub.rs` → `dispatcher_decide` 统一入口决策 → 前端单例 `DispatchExecutor` 路由/唤醒/排队执行，远端会话回复完成后自动按 taskId FIFO 发回原聊天。
-- **微信原生 iLink 直连（支持文字、引用、语音转文字与图片）**：`src-tauri/src/wechat/` 原生 Rust 长轮询 `getupdates` + `context_token` 原路回发，游标与去重 0600 私有落盘；图片走 CDN 下载 + 纯 Rust AES-128-ECB 解密后保存本地，交给会话 `Read` 多模态读取。配置在 `~/.nezha/channels/wechat/config.json`（0600），支持 `allowedUserIds` 白名单。
-- **飞书原生 WebSocket 直连（`unifiedHubMode=true`）**：复用 Step 14 官方长连接，直接纯文本收发（支持图片 `image_key` 下载后交给会话读取），**不弹按钮确认卡、完全不需要配置 `card.action.trigger` 卡片回调**（不会再出现「该应用尚未配置卡片回调」弹窗）。白名单 fail-closed（`allowedUserOpenIds` 锁定本人本应用 open_id）。
-- **远程权限纯文字审批（仅 `input_required` 硬门）**：任务等你确认时向最近活跃的远程聊天推提示；直接回「**允许**」「**全部允许**」或「**拒绝**」即可远程批权限（仅在任务实时 `input_required` 时写对应按键，否则「允许」等词按普通需求走统一入口，绝不误写终端）。
-- **同会话多消息严格排队配对**：目标忙时按 FIFO 排队，轮到真正下发到 PTY 才登记期望回复，前一条回复完自动发下一条并依次回传回复；空闲自动 `/exit` 休眠的会话自动 `--resume` 唤醒续发。
-- **运行边界与 cc-connect 分工**：原生微信/飞书适配器跑在 Flow Router App 进程内（关窗最小化不断线，`⌘Q` 完全退出期间暂停、重开自动恢复连接与游标）。本机 `cc-connect` 进程保留运行，但已移除 `claude-weixin` 项目，只服务其余 6 个飞书 bot 与 10 个 cron 定时任务（与飞流互不影响）。右侧「远程入口」面板实时展示微信/飞书连接状态、待回传数与待审批数（无开关、无凭证表单）。
+### 9. 微信与飞书远程入口（都直连统一入口 · 只对接一个地方 · 右侧工具栏「远程入口」配置与查看状态）
+- **两端共用同一个远程入口中枢**：不再经 cc-connect 另跑独立 Claude 会话（回复不再带 `*model tokens ctx%` 尾注）。微信和飞书的消息汇入同一个统一入口决策与执行器（共享同一套路由、唤醒、模型档位、记忆规则与能力挂载），远端会话回复完成后自动按序发回原聊天。
+- **微信原生 iLink 直连（支持文字、引用、语音转文字与图片）**：原生 Rust 长轮询，游标与去重 0600 私有落盘；图片自动下载解密并交给会话 `Read` 工具查看。支持一键从本机 cc-connect 导入或手填 token，以及 `allowedUserIds` 发送者白名单与 10 分钟首条消息自动锁定本人。
+- **飞书原生 WebSocket 直连**：直接纯文本收发（支持图片），**不弹按钮确认卡、完全不需要配置 `card.action.trigger` 卡片回调**。白名单 fail-closed（`allowedUserOpenIds` 锁定本人本应用 `open_id`），首次保存后 10 分钟内发一条飞书私信即可自动锁定本人。
+- **智能权限与纯文字远程审批**：默认普通权限自动放行；只有删文件等敏感权限推送文字提醒，直接回「**允许**」「**全部允许**」或「**拒绝**」即可远程批（只在权限确认状态写按键；提问选项请去桌面选择，绝不误按）。
+- **同会话多消息严格排队配对**：目标忙时按 FIFO 排队，轮到真正下发才登记回复期望；空闲自动 `/exit` 休眠的会话自动 `--resume` 唤醒续发。
+- **运行边界与首次配置体验**：原生适配器跑在 App 进程内（关窗最小化不断线，`⌘Q` 完全退出期间暂停、重开自动恢复）。右侧面板在**已配置时只显示状态（无开关无输入框），仅在未配置时显示首次接入表单**；请确保微信 token / 飞书 `app_id` 不与 cc-connect 等其他客户端重复占用收消息。
 
 ---
 
-## 安装与使用
+## 安装与使用（新手快速开始）
 
-1. 安装并登录 Claude Code。
-2. 从 Release 下载签名 DMG，或按下文自行签名构建。若使用未签名包遇到「“NeZha”已损坏，无法打开。你应该将它移到废纸篓。」提示，执行：
+详细配置说明（模型 Key、微信/飞书首次接入、白名单本人锁定、文件存放位置、备份卸载）请直接阅读 [**《使用与配置指南》**](./docs/使用与配置指南.md)。最简上手路径：
+
+1. **先装好 Claude Code（≥2.1.110）并确保终端里 `claude` 能正常对话**（官方订阅、`~/.claude/settings.json` 配 `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`、或 CC Switch 三选一均可）。飞流**本身不保存模型 API Key**。
+2. **获取 App**：从 GitHub Release 下载 DMG（CI 默认未做 Apple 公证，首次打开如提示「已损坏」，执行 `xattr -rd com.apple.quarantine /Applications/NeZha.app`），或本地运行：
    ```bash
-   xattr -rd com.apple.quarantine /Applications/NeZha.app
+   pnpm install
+   pnpm build && pnpm tauri build --bundles app
+   # 产物在 src-tauri/target/release/bundle/macos/Flow Router.app
    ```
-3. 打开应用添加本地项目目录，即可手动新建会话，或按 `⌘K` 使用统一入口；在「设置 → 模型路由」查看或调整两档模型映射（默认对接本机 CC Switch 聚合的 DeepSeek / Kimi）。
-4. 「Flow Router（飞流）」仅改显示名，老用户的 `~/.nezha` 项目与任务数据直接沿用；安装路径仍为 `/Applications/NeZha.app` 以保护你的 TCC 权限与 Dock 固定项（菜单栏、窗口标题、关于面板显示 `Flow Router`，Finder 文件名仍为 `NeZha.app` 属预期）。
+3. **配置是外置私有的**：所有运行时配置、任务和凭证都在 **`~/.nezha/`**（0600/0700，不在仓库目录里，天然不会被 git 提交）。飞流也不读根目录 `.env` 配模型或远程凭证。
+4. **远程微信/飞书（可选）**：右侧工具栏「远程入口」面板在**未配置时**会显示简洁的首次配置卡片：
+   - 微信：支持一键从本机 `cc-connect` 只读导入，或手填已有 iLink token；保存后 10 分钟内给机器人发首条消息自动锁定你为唯一授权用户。
+   - 飞书：填自建应用 `App ID` / `App Secret` 保存后 10 分钟内给机器人发一条飞书私信，自动锁定你的 `open_id` 白名单。纯文本收发，**无需配置卡片回调**。
+   - 注意：微信 token 或飞书 `app_id` 不要同时交给 cc-connect 和飞流两边收消息（会互抢/分流导致消息丢失）。
+5. **权限默认智能放权**：日常读文件、改代码、构建测试、`git` 常规操作自动执行不打扰你；只有删文件、`sudo`、强推 Git 等敏感权限才弹窗并可远程回「允许 / 全部允许 / 拒绝」审批。
+6. 安装路径保持 `/Applications/NeZha.app`、bundle id `com.hanshutx.nezha`、数据目录 `~/.nezha`，以保护老用户的 TCC 权限与既有数据（菜单栏/窗口标题显示 `Flow Router`）。
 
 ## 开发与构建
 
@@ -142,11 +151,21 @@ pnpm tauri dev        # 完整桌面开发模式
 
 - 版本号同步修改四处：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
 - 显示名（`productName`）为 `"Flow Router"`（中文名「飞流」）；bundle identifier（`com.hanshutx.nezha`）与数据目录 `~/.nezha` 不改。
-- 发版流程：推送版本分支 → 快进合并 `main` → 创建 annotated tag → 用签名 DMG 执行 `gh release create <tag>`。
+- 发版流程：版本号同步后推送 annotated tag `v<version>`（例如 `v1.2.4`）→ `.github/workflows/release-desktop.yml` 自动校验版本一致性并构建 macOS ARM64 / Intel DMG 发布到 GitHub Release（CI 默认 ad-hoc/未公证，若需 Developer ID 公证请在 GitHub Secrets 自行配置，**切勿把证书文件提交进仓库**）。
+- 持续集成：`checks.yml` 在每次 push / PR 跑前端 ESLint + Vitest + `tsc` 构建、macOS 上的 `cargo test --all-targets`（`-D warnings`）与非阻断的 `cargo audit`。
 
-### 签名打包（必须带签名配置）
+### 签名打包（本机证书不入库）
 
-必须带 `FORK-tools/tauri.signing.json` 构建。直接运行裸 `pnpm tauri build` 会产出 ad-hoc 签名包，cdhash 每次变化，导致完全磁盘访问、屏幕录制等 TCC 授权失效。
+本地私有签名配置放 `FORK-tools/tauri.signing.json`（`FORK-tools/` 已被 `.gitignore` 忽略，绝不会提交）。**第一次使用请从模板复制并填入你自己的证书身份**：
+
+```bash
+security find-identity -v -p codesigning   # 查看你的 Apple Development 证书全名
+mkdir -p FORK-tools
+cp docs/examples/tauri.signing.example.json FORK-tools/tauri.signing.json
+# 编辑 FORK-tools/tauri.signing.json 把 signingIdentity 改成你自己的 "Apple Development: Your Name (TEAM_ID)"
+```
+
+直接运行裸 `pnpm tauri build` 会产出 ad-hoc 签名包（本地试用可以），cdhash 每次变化会导致完全磁盘访问、屏幕录制等 TCC 授权反复失效；长期本机使用建议带签名配置构建。
 
 `dist/assets` 文件多，标准 `beforeBuildCommand` 清空目录可能触发批量删除保护。将前端产物构建到临时目录，并合并配置（加 `--bundles app` 只打 `.app` 更快、也避免 DMG 挂载残留）：
 
@@ -188,8 +207,8 @@ codesign -d -r- "$app" 2>&1
 
 - 外部能力的**后台静默「缺口识别 → 无人值守下载安装」**未默认串成自动流水线：外部发现、G0–G2 审计、安装/回滚与任务按需挂载均已实现，默认由你在评估卡确认安装（L1 自动安装策略函数已具备，MCP 一律需确认）。
 - AI 自动生成 **MCP**（区别于已实现的 Skill 生成）属于 P2 非目标，未开放。
-- 飞书原生直连需企业自建应用开启机器人、`im:message` 事件订阅（长连接接收消息）与图片读取权限；纯文本收发与文字审批无需卡片回调订阅。微信原生直连复用本机已绑定的 iLink bot token。
-- 权限审批支持本人在桌面确认或远程发「允许/全部允许/拒绝」文字显式指令，绝不自动代批；多代理不做自由聊天式无界编排。
+- 微信原生直连需已有 iLink bot token（支持面板一键从 cc-connect 导入或手填，App 内扫码申请新 bot 暂未内置）；飞书原生直连需自建应用开通机器人、`im.message.receive_v1` 长连接事件与消息/资源权限（纯文本收发与文字审批无需卡片回调订阅）。
+- 默认「智能放权」模式下普通权限自动执行、仅敏感权限需本人审批；权限审批支持桌面确认或本人微信/飞书回「允许/全部允许/拒绝」文字显式指令，绝不自动代批；多代理不做自由聊天式无界编排。
 - 历史小项：公共右键菜单组件抽取（#234）、带校验的主题导入（#175）、项目栏自定义动画可配置。
 
 ## 许可证与鸣谢
