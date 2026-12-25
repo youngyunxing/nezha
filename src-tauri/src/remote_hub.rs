@@ -18,7 +18,8 @@ use crate::autonomy::store::{ensure_private_dir, ensure_private_file, read_json_
 use crate::dispatcher::types::DispatchRequest;
 
 const MAX_PENDING_REPLIES: usize = 200;
-const PENDING_REPLY_TIMEOUT_MS: i64 = 15 * 60 * 1000;
+const PENDING_REPLY_SLOW_MS: i64 = 15 * 60 * 1000;
+const PENDING_REPLY_HARD_TIMEOUT_MS: i64 = 2 * 60 * 60 * 1000;
 const CLARIFY_TTL_MS: i64 = 10 * 60 * 1000;
 const PERM_PEER_RECENT_MS: i64 = 30 * 60 * 1000;
 const PERM_NOTIFY_DEDUP_MS: i64 = 10 * 60 * 1000;
@@ -43,6 +44,8 @@ pub struct PendingReply {
     pub project_id: String,
     pub user_text: String,
     pub created_at: i64,
+    #[serde(default)]
+    pub slow_notified: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -65,8 +68,8 @@ pub struct RemoteHubState {
     pub pending_replies: Vec<PendingReply>,
     #[serde(default)]
     pub perm_notified: BTreeMap<String, i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_clarify: Option<PendingClarify>,
+    #[serde(default)]
+    pub pending_clarifies: Vec<PendingClarify>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -142,6 +145,74 @@ pub(crate) fn pop_fifo_pending_for_task(pending: &mut Vec<PendingReply>, task_id
         .map(|(i, _)| i)
         .min_by_key(|i| (pending[*i].created_at, pending[*i].id.clone()))?;
     Some(pending.remove(idx))
+}
+
+/// 纯函数：仅在 prompt 真正下发到 PTY / resume 启动成功（`status == "sent"`）且带 taskId 时登记期望回复。
+/// `queued` 只是前端队列排队中，此时登记会把前一条正在跑的轮次回复错发给后排需求。
+pub(crate) fn apply_report_to_state(st: &mut RemoteHubState, report: &RemoteExecutionReport, now: i64) -> Option<PendingReply> {
+    if report.status != "sent" {
+        return None;
+    }
+    let task_id = report.target_task_id.as_deref().map(str::trim).filter(|s| !s.is_empty())?.to_string();
+    let item = PendingReply {
+        id: format!("rp_{}", uuid::Uuid::new_v4().simple()),
+        channel: report.channel.clone(),
+        chat_key: report.chat_key.clone(),
+        task_id,
+        project_id: report.project_id.clone().unwrap_or_default(),
+        user_text: report.user_text.clone(),
+        created_at: now,
+        slow_notified: false,
+    };
+    st.pending_replies.push(item.clone());
+    Some(item)
+}
+
+/// 纯函数：按 `(channel, chat_key)` 取走本聊天的待澄清项并清理过期项，绝不误清其他聊天。
+pub(crate) fn take_peer_clarify(st: &mut RemoteHubState, channel: &str, chat_key: &str, now: i64) -> Option<PendingClarify> {
+    let found = st
+        .pending_clarifies
+        .iter()
+        .find(|pc| pc.channel == channel && pc.chat_key == chat_key && now.saturating_sub(pc.created_at) < CLARIFY_TTL_MS)
+        .cloned();
+    st.pending_clarifies.retain(|pc| pc.channel != channel || pc.chat_key != chat_key);
+    found
+}
+
+pub(crate) fn upsert_peer_clarify(st: &mut RemoteHubState, pc: PendingClarify) {
+    st.pending_clarifies.retain(|x| x.channel != pc.channel || x.chat_key != pc.chat_key);
+    st.pending_clarifies.push(pc);
+}
+
+/// 纯函数：超时治理。仍在活跃处理中的任务满 15 分钟只推一次进度提示不丢期望（最多 2h 硬上限）；
+/// 已离开活跃态满 15 分钟的孤儿期望才清理并通知超时。返回 `(expired, slow_newly_notified)`。
+pub(crate) fn apply_timeout_rules(
+    st: &mut RemoteHubState,
+    now: i64,
+    is_task_active: &dyn Fn(&str) -> bool,
+) -> (Vec<PendingReply>, Vec<PendingReply>) {
+    let mut expired = Vec::new();
+    let mut slow = Vec::new();
+    st.pending_replies.retain_mut(|p| {
+        let age = now.saturating_sub(p.created_at);
+        if age > PENDING_REPLY_HARD_TIMEOUT_MS {
+            expired.push(p.clone());
+            return false;
+        }
+        if age > PENDING_REPLY_SLOW_MS {
+            if is_task_active(&p.task_id) {
+                if !p.slow_notified {
+                    p.slow_notified = true;
+                    slow.push(p.clone());
+                }
+                return true;
+            }
+            expired.push(p.clone());
+            return false;
+        }
+        true
+    });
+    (expired, slow)
 }
 
 fn state_lock() -> &'static Mutex<()> {
@@ -341,17 +412,7 @@ pub(crate) async fn handle_incoming(
     // 3) 低置信澄清后的回复合并
     let mut route_prompt = text_trim.to_string();
     let mut project_hint: Option<String> = None;
-    let pending_c = mutate_state(|st| {
-        let keep = st.pending_clarify.as_ref().and_then(|pc| {
-            if pc.channel == channel && pc.chat_key == chat_key && now.saturating_sub(pc.created_at) < CLARIFY_TTL_MS {
-                st.pending_clarify.clone()
-            } else {
-                None
-            }
-        });
-        st.pending_clarify = None;
-        keep
-    }).ok().flatten();
+    let pending_c = mutate_state(|st| take_peer_clarify(st, channel, chat_key, now)).ok().flatten();
     if let Some(pc) = pending_c {
         let t = text_trim;
         if matches!(t, "新建" | "新建会话" | "新会话" | "开新会话") {
@@ -383,7 +444,7 @@ pub(crate) async fn handle_incoming(
     if !d.auto_execute {
         // 远程端不弹桌面模态卡：用纯文本让用户澄清/确认
         let _ = mutate_state(|st| {
-            st.pending_clarify = Some(PendingClarify {
+            upsert_peer_clarify(st, PendingClarify {
                 channel: channel.to_string(),
                 chat_key: chat_key.to_string(),
                 prompt: user_text.trim().to_string(),
@@ -451,28 +512,23 @@ pub(crate) async fn handle_feishu_inbound(app: &AppHandle, m: &crate::feishu::mo
 #[tauri::command]
 pub async fn remote_hub_execution_result(app: AppHandle, report: RemoteExecutionReport) -> Result<(), String> {
     let now = chrono::Local::now().timestamp_millis();
-    if (report.status == "sent" || report.status == "queued") && report.target_task_id.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
-        let task_id = report.target_task_id.clone().unwrap_or_default();
-        let project_id = report.project_id.clone().unwrap_or_default();
-        let item = PendingReply {
-            id: format!("rp_{}", uuid::Uuid::new_v4().simple()),
-            channel: report.channel.clone(),
-            chat_key: report.chat_key.clone(),
-            task_id: task_id.clone(),
-            project_id,
-            user_text: report.user_text.clone(),
-            created_at: now,
-        };
-        mutate_state(|st| st.pending_replies.push(item))?;
-        let _ = app.emit("unified-session:changed", ());
-        let label = resolve_task_label(&task_id, report.project_id.as_deref());
-        let ack = if report.status == "queued" {
-            format!("已转给「{label}」排队中（第 {} 位，前面的回复完自动执行），轮到处理好后自动发回复给你。", report.queue_position.unwrap_or(1))
-        } else {
-            format!("已转给「{label}」，正在处理，回复好了自动发给你。")
-        };
-        let _ = send_remote_text(&report.channel, &report.chat_key, &ack).await;
-        return Ok(());
+    let registered = mutate_state(|st| apply_report_to_state(st, &report, now))?;
+    if report.status == "sent" {
+        if let Some(item) = registered {
+            let _ = app.emit("unified-session:changed", ());
+            let label = resolve_task_label(&item.task_id, Some(&item.project_id));
+            let ack = format!("已转给「{label}」，正在处理，回复好了自动发给你。");
+            let _ = send_remote_text(&item.channel, &item.chat_key, &ack).await;
+            return Ok(());
+        }
+    }
+    if report.status == "queued" {
+        if let Some(tid) = report.target_task_id.as_deref().filter(|s| !s.is_empty()) {
+            let label = resolve_task_label(tid, report.project_id.as_deref());
+            let ack = format!("已转给「{label}」排队中（第 {} 位，前面的回复完自动执行），开始处理后会把回复自动发给你。", report.queue_position.unwrap_or(1));
+            let _ = send_remote_text(&report.channel, &report.chat_key, &ack).await;
+            return Ok(());
+        }
     }
 
     let mut msg = report.message.unwrap_or_else(|| "这条消息暂时无法自动下发，请在桌面查看目标会话。".to_string());
@@ -487,15 +543,20 @@ pub async fn remote_hub_execution_result(app: AppHandle, report: RemoteExecution
 }
 
 /// 目标会话一轮结束（Stop 输出安静）后由 event_watcher 调用：FIFO 取出最早一条期望并把回复发回原渠道。
-pub(crate) fn on_task_turn_completed(task_id: &str) {
+pub(crate) fn on_task_turn_completed(task_id: &str, transcript_path_hint: &str) {
     let popped = mutate_state(|st| pop_fifo_pending_for_task(&mut st.pending_replies, task_id)).ok().flatten();
     let Some(item) = popped else { return };
     let task_id_owned = task_id.to_string();
+    let hint = transcript_path_hint.to_string();
     tauri::async_runtime::spawn(async move {
         let text = tokio::task::spawn_blocking(move || -> Option<String> {
-            let path = crate::storage::load_projects().ok()?.into_iter().find_map(|p| {
-                crate::storage::load_project_tasks(p.id).ok().and_then(|ts| ts.into_iter().find(|t| t.id == task_id_owned).and_then(|t| t.claude_session_path))
-            })?;
+            let path = if !hint.is_empty() && std::path::Path::new(&hint).is_file() {
+                Some(hint)
+            } else {
+                crate::storage::load_projects().ok()?.into_iter().find_map(|p| {
+                    crate::storage::load_project_tasks(p.id).ok().and_then(|ts| ts.into_iter().find(|t| t.id == task_id_owned).and_then(|t| t.claude_session_path))
+                })
+            }?;
             let facts = crate::session::extract_task_facts(&path).ok()?;
             Some(facts.final_assistant_text)
         })
@@ -505,7 +566,7 @@ pub(crate) fn on_task_turn_completed(task_id: &str) {
         .unwrap_or_default();
         let body = if text.trim().is_empty() { "（这一轮已经结束，详细输出请打开桌面会话查看）".to_string() } else { text };
         if send_remote_text(&item.channel, &item.chat_key, &body).await.is_err() {
-            // 发送失败时放回队首尾部重试一次（下一次 Stop 仍会带出；也避免静默丢失）
+            // 发送失败时插回（保留原 created_at，FIFO 仍排最前）以便重试，避免静默丢失
             let _ = mutate_state(|st| {
                 st.pending_replies.insert(0, item);
             });
@@ -584,22 +645,35 @@ pub(crate) fn on_task_failed(_app: &AppHandle, task_id: &str, reason: &str) {
     });
 }
 
-fn timeout_cleanup_once() -> Vec<(String, String, String)> {
-    let now = chrono::Local::now().timestamp_millis();
-    mutate_state(|st| {
-        let mut expired: Vec<PendingReply> = Vec::new();
-        st.pending_replies.retain(|p| {
-            if now.saturating_sub(p.created_at) > PENDING_REPLY_TIMEOUT_MS {
-                expired.push(p.clone());
-                false
-            } else {
-                true
+fn collect_active_task_ids() -> HashSet<String> {
+    let live = crate::event_watcher::last_status().lock().clone();
+    let mut out: HashSet<String> = live
+        .iter()
+        .filter(|(_, s)| matches!(s.as_str(), "running" | "pending" | "input_required"))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if let Ok(projects) = crate::storage::load_projects() {
+        for p in projects {
+            if let Ok(tasks) = crate::storage::load_project_tasks(p.id) {
+                for t in tasks {
+                    if !live.contains_key(&t.id) && matches!(t.status.as_str(), "running" | "pending" | "input_required") {
+                        out.insert(t.id);
+                    }
+                }
             }
-        });
-        if st.pending_clarify.as_ref().map(|c| now.saturating_sub(c.created_at) > CLARIFY_TTL_MS).unwrap_or(false) {
-            st.pending_clarify = None;
         }
-        expired.into_iter().map(|p| (p.channel, p.chat_key, p.task_id)).collect::<Vec<_>>()
+    }
+    out
+}
+
+fn timeout_cleanup_once() -> (Vec<(String, String, String)>, Vec<(String, String, String)>) {
+    let now = chrono::Local::now().timestamp_millis();
+    let active_ids = collect_active_task_ids();
+    mutate_state(|st| {
+        let (expired, slow) = apply_timeout_rules(st, now, &|tid| active_ids.contains(tid));
+        st.pending_clarifies.retain(|c| now.saturating_sub(c.created_at) <= CLARIFY_TTL_MS);
+        let map_one = |p: PendingReply| (p.channel, p.chat_key, p.task_id);
+        (expired.into_iter().map(map_one).collect(), slow.into_iter().map(map_one).collect())
     })
     .unwrap_or_default()
 }
@@ -613,9 +687,14 @@ pub(crate) fn init_remote_hub() {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            for (channel, chat_key, task_id) in timeout_cleanup_once() {
+            let (expired, slow) = timeout_cleanup_once();
+            for (channel, chat_key, task_id) in expired {
                 let label = resolve_task_label(&task_id, None);
-                let _ = send_remote_text(&channel, &chat_key, &format!("「{label}」处理超过 15 分钟未收到完成回复，已停止自动等待。可在桌面查看进度，或稍后重发。")).await;
+                let _ = send_remote_text(&channel, &chat_key, &format!("「{label}」处理异常超时未收到完成回复，已停止自动等待。可在桌面查看进度，或稍后重发。")).await;
+            }
+            for (channel, chat_key, task_id) in slow {
+                let label = resolve_task_label(&task_id, None);
+                let _ = send_remote_text(&channel, &chat_key, &format!("「{label}」已处理超过 15 分钟仍在运行中，我会继续等它完成后把回复发给你（无需重发）。")).await;
             }
         }
     });
@@ -648,7 +727,21 @@ mod tests {
     use super::*;
 
     fn pr(id: &str, task: &str, ts: i64) -> PendingReply {
-        PendingReply { id: id.into(), channel: "wechat".into(), chat_key: "u".into(), task_id: task.into(), project_id: "p1".into(), user_text: id.into(), created_at: ts }
+        PendingReply { id: id.into(), channel: "wechat".into(), chat_key: "u".into(), task_id: task.into(), project_id: "p1".into(), user_text: id.into(), created_at: ts, slow_notified: false }
+    }
+
+    fn report(status: &str, task_id: Option<&str>) -> RemoteExecutionReport {
+        RemoteExecutionReport {
+            channel: "wechat".into(),
+            chat_key: "u1".into(),
+            user_text: "需求".into(),
+            status: status.into(),
+            target_task_id: task_id.map(str::to_string),
+            project_id: Some("p1".into()),
+            queue_position: None,
+            kind: None,
+            message: None,
+        }
     }
 
     #[test]
@@ -685,5 +778,53 @@ mod tests {
         assert!(build_image_note("wechat", &[]).is_empty());
         let note = build_image_note("wechat", &["/tmp/a.png".to_string()]);
         assert!(note.contains("微信") && note.contains("/tmp/a.png") && note.contains("Read"));
+    }
+
+    #[test]
+    fn queued_report_never_registers_pending_reply_only_sent_does() {
+        let mut st = RemoteHubState::default();
+        assert!(apply_report_to_state(&mut st, &report("queued", Some("t1")), 100).is_none());
+        assert!(st.pending_replies.is_empty(), "queued 阶段绝不登记 pending_replies");
+        assert!(apply_report_to_state(&mut st, &report("immediate", None), 150).is_none());
+        assert!(st.pending_replies.is_empty());
+        let sent = apply_report_to_state(&mut st, &report("sent", Some("t1")), 200);
+        assert!(sent.is_some());
+        assert_eq!(st.pending_replies.len(), 1);
+        // 无 targetTaskId 的 sent 不登记
+        assert!(apply_report_to_state(&mut st, &report("sent", None), 300).is_none());
+        assert_eq!(st.pending_replies.len(), 1);
+    }
+
+    #[test]
+    fn pending_clarify_is_isolated_per_channel_and_chat() {
+        let mut st = RemoteHubState::default();
+        upsert_peer_clarify(&mut st, PendingClarify { channel: "wechat".into(), chat_key: "u1".into(), prompt: "微信需求A".into(), project_id: None, created_at: 1000 });
+        upsert_peer_clarify(&mut st, PendingClarify { channel: "feishu".into(), chat_key: "oc_1".into(), prompt: "飞书需求B".into(), project_id: None, created_at: 1000 });
+        // 飞书聊天取走自己的澄清不影响微信
+        assert_eq!(take_peer_clarify(&mut st, "feishu", "oc_1", 2000).unwrap().prompt, "飞书需求B");
+        assert_eq!(take_peer_clarify(&mut st, "wechat", "u1", 2100).unwrap().prompt, "微信需求A");
+        assert!(st.pending_clarifies.is_empty());
+        // 其他聊天新消息不会顺带清掉别人的 pending
+        upsert_peer_clarify(&mut st, PendingClarify { channel: "wechat".into(), chat_key: "u1".into(), prompt: "A".into(), project_id: None, created_at: 1000 });
+        assert!(take_peer_clarify(&mut st, "wechat", "u2", 2000).is_none());
+        assert_eq!(st.pending_clarifies.len(), 1);
+    }
+
+    #[test]
+    fn long_running_task_keeps_pending_reply_and_notifies_once() {
+        let mut st = RemoteHubState::default();
+        st.pending_replies.push(pr("p1", "running-task", 0));
+        st.pending_replies.push(pr("p2", "stuck-task", 0));
+        st.pending_replies.push(pr("p3", "ancient-task", -PENDING_REPLY_HARD_TIMEOUT_MS - 1));
+        let is_active = |tid: &str| tid != "stuck-task";
+        let (expired, slow) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 10, &is_active);
+        assert_eq!(expired.len(), 2); // stuck 满15min + ancient 超2h
+        assert_eq!(slow.len(), 1);
+        assert_eq!(slow[0].task_id, "running-task");
+        assert!(st.pending_replies.iter().any(|p| p.task_id == "running-task"));
+        // 下一轮仍然活跃但 slow_notified 已置位 → 不重复推送也不丢
+        let (expired2, slow2) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 20_000, &is_active);
+        assert!(expired2.is_empty() && slow2.is_empty());
+        assert_eq!(st.pending_replies.len(), 1);
     }
 }

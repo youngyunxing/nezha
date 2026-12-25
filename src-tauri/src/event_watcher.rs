@@ -373,7 +373,7 @@ fn handle_stop_after_output_quiet(app: &AppHandle, ev: &HookEvent) {
         let tp_for_us = ev.transcript_path.clone();
         thread::spawn(move || {
             crate::unified_session::record_stopped_turn(&app_for_us, &tid_for_us, &sid_for_us, &tp_for_us);
-            crate::remote_hub::on_task_turn_completed(&tid_for_us);
+            crate::remote_hub::on_task_turn_completed(&tid_for_us, &tp_for_us);
         });
     });
 }

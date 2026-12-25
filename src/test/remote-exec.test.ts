@@ -92,4 +92,50 @@ describe("远程统一入口经 DispatchExecutor 执行（不跳桌面屏、结�
     expect(remoteReports[0]).toMatchObject({ status: "sent", targetTaskId: "new-1", projectId: "p1" });
     expect(deps.navigateToTask).not.toHaveBeenCalled();
   });
+
+  test("排队项只在真正排空写入 PTY 后才回报 sent（带原 remote 上下文），入队阶段只报 queued", async () => {
+    const tasks = [task("t1", "running")];
+    const { deps, remoteReports, sentInputs } = makeDeps(tasks);
+    const ex = new DispatchExecutor(deps, { sleep: async () => {}, schedule: () => 1, cancelScheduled: () => {} });
+    await ex.executeRemotePrecomputedDecision(decisionFor("continue_active", "t1"), "远程发来的需求", remote);
+    expect(remoteReports).toHaveLength(1);
+    expect(remoteReports[0]).toMatchObject({ status: "queued" });
+    expect(sentInputs).toHaveLength(0);
+
+    // 前一轮回复结束进入 idle → 触发排空
+    tasks[0] = task("t1", "idle");
+    ex.onTasksChanged(tasks);
+    await vi.waitFor(() => {
+      expect(remoteReports).toHaveLength(2);
+    });
+    expect(remoteReports[1]).toMatchObject({ status: "sent", targetTaskId: "t1", channel: "wechat", chatKey: "wx_user_1" });
+    expect(sentInputs.join("")).toContain("远程发来的需求");
+    expect(ex.getSnapshot().queue).toHaveLength(0);
+  });
+
+  test("排队目标会话失败/取消：移除队列并即时回报 kind=cancelled 给原远程聊天", async () => {
+    const tasks = [task("t1", "running")];
+    const { deps, remoteReports } = makeDeps(tasks);
+    const ex = new DispatchExecutor(deps);
+    await ex.executeRemotePrecomputedDecision(decisionFor("continue_active", "t1"), "远程发来的需求", remote);
+    tasks[0] = task("t1", "failed");
+    ex.onTasksChanged(tasks);
+    expect(remoteReports).toHaveLength(2);
+    expect(remoteReports[1]).toMatchObject({ status: "immediate", kind: "cancelled", targetTaskId: "t1", chatKey: "wx_user_1" });
+    expect(ex.getSnapshot().queue).toHaveLength(0);
+  });
+
+  test("分叉失败与目标项目缺失均即时回报 immediate 失败原因，不静默吞消息", async () => {
+    const { deps, remoteReports } = makeDeps([task("t1", "idle")]);
+    (deps.forkTask as ReturnType<typeof vi.fn>).mockResolvedValue(null);
+    const ex = new DispatchExecutor(deps, { sleep: async () => {}, schedule: () => 1, cancelScheduled: () => {} });
+    await ex.executeRemotePrecomputedDecision(decisionFor("fork", "t1"), "远程发来的需求", remote);
+    expect(remoteReports).toHaveLength(1);
+    expect(remoteReports[0]).toMatchObject({ status: "immediate", kind: "failed", targetTaskId: "t1" });
+
+    const dNoPid = { ...decisionFor("create_new"), projectId: undefined };
+    await ex.executeRemotePrecomputedDecision(dNoPid, "远程发来的需求", { ...remote, requestId: "req-remote-2" });
+    expect(remoteReports).toHaveLength(2);
+    expect(remoteReports[1]).toMatchObject({ status: "immediate", kind: "project_unresolved" });
+  });
 });

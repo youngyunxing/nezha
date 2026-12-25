@@ -35,6 +35,9 @@ pub struct WeChatConfig {
     pub token: String,
     #[serde(default)]
     pub enabled: bool,
+    /// 非空时仅放行这些微信 `from_user_id`（fail-closed 防陌生人远程执行）；空数组兼容旧行为不额外过滤
+    #[serde(default)]
+    pub allowed_user_ids: Vec<String>,
 }
 
 fn default_base_url() -> String {
@@ -46,7 +49,7 @@ fn default_cdn_base_url() -> String {
 
 impl Default for WeChatConfig {
     fn default() -> Self {
-        Self { base_url: default_base_url(), cdn_base_url: default_cdn_base_url(), token: String::new(), enabled: false }
+        Self { base_url: default_base_url(), cdn_base_url: default_cdn_base_url(), token: String::new(), enabled: false, allowed_user_ids: Vec::new() }
     }
 }
 
@@ -303,20 +306,12 @@ fn extract_text_from_items(items: &[MessageItem]) -> String {
     String::new()
 }
 
-pub(crate) fn parse_aes_key_bytes(aeskey_hex: &str, media_aes_key_b64: &str) -> Option<[u8; 16]> {
-    let hx = aeskey_hex.trim();
-    if hx.len() == 32 {
-        if let Ok(bytes) = (0..32).step_by(2).map(|i| u8::from_str_radix(&hx[i..i + 2], 16)).collect::<Result<Vec<u8>, _>>() {
-            if bytes.len() == 16 {
-                return bytes.try_into().ok();
-            }
-        }
-    }
-    let b64 = media_aes_key_b64.trim();
-    if b64.is_empty() {
+fn decode_aes_from_base64(b64: &str) -> Option<[u8; 16]> {
+    let t = b64.trim();
+    if t.is_empty() {
         return None;
     }
-    let decoded = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let decoded = base64::engine::general_purpose::STANDARD.decode(t).ok()?;
     if decoded.len() == 16 {
         return decoded.try_into().ok();
     }
@@ -328,6 +323,19 @@ pub(crate) fn parse_aes_key_bytes(aeskey_hex: &str, media_aes_key_b64: &str) -> 
         }
     }
     None
+}
+
+pub(crate) fn parse_aes_key_bytes(aeskey_hex: &str, media_aes_key_b64: &str) -> Option<[u8; 16]> {
+    let hx = aeskey_hex.trim();
+    if hx.len() == 32 {
+        if let Ok(bytes) = (0..32).step_by(2).map(|i| u8::from_str_radix(&hx[i..i + 2], 16)).collect::<Result<Vec<u8>, _>>() {
+            if bytes.len() == 16 {
+                return bytes.try_into().ok();
+            }
+        }
+    }
+    // 兼容 aeskey 字段直接放 base64（16 字节或 32 字符 hex）的情况，再回落 media.aes_key
+    decode_aes_from_base64(hx).or_else(|| decode_aes_from_base64(media_aes_key_b64))
 }
 
 pub(crate) fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
@@ -425,6 +433,9 @@ async fn handle_inbound_message(app: &AppHandle, cfg: &WeChatConfig, m: WeixinMe
     if from.is_empty() {
         return;
     }
+    if !cfg.allowed_user_ids.is_empty() && !cfg.allowed_user_ids.iter().any(|u| u == &from) {
+        return; // 发送者白名单 fail-closed：非白名单微信用户消息直接忽略（也不回错误防骚扰探测）
+    }
     if m.create_time_ms > 0 && m.create_time_ms < startup_ms - 60_000 {
         return; // 离线积压旧消息不自动补执行
     }
@@ -493,6 +504,7 @@ pub(crate) fn start_wechat_loop(app: AppHandle, cfg: WeChatConfig) {
         let mut sync_buf = load_persisted_state().sync_buf;
         let mut timeout_ms = DEFAULT_LONG_POLL_TIMEOUT_MS;
         let mut in_memory_dedup: HashSet<String> = load_persisted_state().dedup_keys.into_iter().collect();
+        let mut fail_streak: u32 = 0;
 
         loop {
             let body = json!({
@@ -503,14 +515,20 @@ pub(crate) fn start_wechat_loop(app: AppHandle, cfg: WeChatConfig) {
             let resp = match res {
                 Ok(v) => v,
                 Err(e) => {
+                    fail_streak = fail_streak.saturating_add(1);
                     let msg = e.to_string();
-                    if msg.contains("timed out") || msg.contains("timeout") || msg.contains("网络错误") {
-                        timeout_ms = (timeout_ms).clamp(10_000, 60_000);
+                    // 长轮询偶发网络/读取超时属常态：前 3 次保持在线态短歇重试，连续 4 次以上才标 error
+                    if fail_streak < 4 || msg.contains("timed out") || msg.contains("timeout") || msg.contains("网络错误") {
                         update_status(|s| {
-                            s.connected = true;
-                            s.state = "connected".into();
-                            s.detail = "长轮询在线（等待消息超时重试）".into();
+                            if fail_streak < 4 {
+                                s.connected = true;
+                                s.state = "connected".into();
+                                s.detail = "长轮询在线（等待消息/网络重试中）".into();
+                            } else {
+                                s.last_error = Some(truncate_chars(&msg, 160).0);
+                            }
                         });
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                         continue;
                     }
                     update_status(|s| {
@@ -534,13 +552,17 @@ pub(crate) fn start_wechat_loop(app: AppHandle, cfg: WeChatConfig) {
                 continue;
             }
             if ret != 0 {
+                fail_streak = fail_streak.saturating_add(1);
                 let errm = resp.get("errmsg").and_then(Value::as_str).unwrap_or("").to_string();
                 update_status(|s| {
-                    s.last_error = Some(truncate_chars(&format!("ret={ret} {errm}"), 160).0);
+                    if fail_streak >= 4 {
+                        s.last_error = Some(truncate_chars(&format!("ret={ret} {errm}"), 160).0);
+                    }
                 });
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 continue;
             }
+            fail_streak = 0;
 
             if let Some(lpt) = resp.get("longpolling_timeout_ms").and_then(Value::as_u64) {
                 timeout_ms = lpt.clamp(5_000, 60_000);
@@ -667,6 +689,8 @@ mod tests {
         let raw16: Vec<u8> = (0u8..16).collect();
         let b64_of_raw = base64::engine::general_purpose::STANDARD.encode(&raw16);
         assert_eq!(parse_aes_key_bytes("", &b64_of_raw).unwrap(), k1);
+        assert_eq!(parse_aes_key_bytes(&b64_of_raw, "").unwrap(), k1);
+        assert_eq!(parse_aes_key_bytes(&b64_of_hex_ascii, "").unwrap(), k1);
 
         let chunks = split_text_chunks("一二三四五六", 4);
         assert_eq!(chunks, vec!["一二三四".to_string(), "五六".to_string()]);
