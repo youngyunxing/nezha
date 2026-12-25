@@ -35,7 +35,7 @@ pub(crate) fn route_schema() -> Value {
             "difficulty": { "type": "integer", "minimum": 1, "maximum": 5 },
             "risk": { "type": "string", "enum": ["low", "medium", "high"] }
         },
-        "required": ["action", "confidence", "reason"]
+        "required": ["action", "confidence", "reason", "difficulty", "taskName"]
     })
 }
 
@@ -56,8 +56,10 @@ pub(crate) fn build_router_prompt(
          - create_new：没有合适的已有会话，新建任务（projectId 必须来自下方项目列表）；\n\
          - clarify：有 2 个及以上可能目标分不清，或缺少关键信息，需要用户确认。\n\
          注意：不要编造 taskId / projectId，不要输出任何模型名称字段；confidence 填 0~1 的小数表示你对目标判断的把握；\
-         reason 用一句简短中文解释理由。\n\n",
+         reason 用一句简短中文解释理由；difficulty 必填 1~5 整数（1 极简命令/问答，2 小改，3 常规功能或排查，4 复杂跨模块/方案设计，5 架构级重构；评估需求实现难度，选已有会话时也要给）；\
+         taskName 必填字符串（仅 create_new 给 8~20 字概括短标题，其余动作统一填空字符串 \"\"）。\n\n",
     );
+    // 静态指令在前、动态候选居中、用户输入放末尾：保持前缀稳定以命中服务端 KV cache 降延迟。
     prompt.push_str("【项目列表（id → 名称）】\n");
     for (id, name) in projects.iter().take(20) {
         prompt.push_str(&format!("- {id}：{}\n", sanitize_snippet(name, 40)));
@@ -71,30 +73,30 @@ pub(crate) fn build_router_prompt(
             ));
         }
     }
-    prompt.push_str("\n【候选已有会话（按相关度排序）】\n");
+    prompt.push_str("\n【候选已有会话（按相关度排序，最多列前 8 个）】\n");
     if candidates.is_empty() {
         prompt.push_str("（无相关已有会话候选）\n");
     }
-    let mut budget_left = 9000usize;
-    for (idx, sc) in candidates.iter().take(20).enumerate() {
+    // 只把 top 8 最相关候选送给 LLM（实测 20 条×3 意图会造成约 10KB 中文输入，直接拉高 prefill 延迟）；
+    // 策略层 GateParams.candidates 仍保留完整召回集，parse/gate 防编造校验不受影响。
+    let mut budget_left = 4500usize;
+    for (idx, sc) in candidates.iter().take(8).enumerate() {
         let c = &sc.card;
         let intents = c
             .recent_user_intents
             .iter()
-            .take(3)
-            .map(|s| sanitize_snippet(s, 60))
+            .take(2)
+            .map(|s| sanitize_snippet(s, 40))
             .collect::<Vec<_>>()
             .join(" / ");
         let line = format!(
-            "{}. taskId={} | projectId={} | 标题={} | 状态={} processAlive={} | 召回={}({:.0}) | 最近意图={}\n",
+            "{}. taskId={} | projectId={} | 标题={} | 状态={} processAlive={} | 最近意图={}\n",
             idx + 1,
             c.task_id,
             c.project_id,
-            sanitize_snippet(&c.title, 50),
+            sanitize_snippet(&c.title, 36),
             c.status,
             c.process_alive,
-            sanitize_snippet(&sc.reason, 20),
-            sc.score,
             intents
         );
         if budget_left < line.len() {
@@ -105,6 +107,20 @@ pub(crate) fn build_router_prompt(
     }
     prompt.push_str(&format!("\n【用户本次需求】\n{input_short}\n"));
     prompt
+}
+
+/// 兼容 LLM 偶发把整数难度写成 `2.0` 或 `"2"` 的情况（越界与非整数一律 None 交给本地启发式兜底）。
+fn parse_difficulty_value(v: &Value) -> Option<u32> {
+    let raw: Option<u64> = if let Some(n) = v.as_u64() {
+        Some(n)
+    } else if let Some(f) = v.as_f64().filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= 1.0 && *f <= 5.0) {
+        Some(f as u64)
+    } else if let Some(s) = v.as_str() {
+        s.trim().parse::<u64>().ok()
+    } else {
+        None
+    };
+    raw.filter(|d| (1..=5).contains(d)).map(|d| d as u32)
 }
 
 fn extract_tagged_json(text: &str) -> Option<Value> {
@@ -177,11 +193,7 @@ pub(crate) fn parse_llm_route_json(
         .and_then(Value::as_str)
         .map(|s| sanitize_snippet(s, 120))
         .filter(|s| !s.is_empty());
-    let difficulty = val
-        .get("difficulty")
-        .and_then(Value::as_u64)
-        .filter(|d| (1..=5).contains(d))
-        .map(|d| d as u32);
+    let difficulty = val.get("difficulty").and_then(parse_difficulty_value);
     let risk = val
         .get("risk")
         .and_then(Value::as_str)
@@ -240,6 +252,66 @@ mod tests {
         assert!(prompt.contains("状态=idle") && prompt.contains("processAlive=true"));
         assert!(prompt.contains("p1：nezha"));
         assert!(prompt.chars().count() < 14000, "prompt bounded under budget, got {}", prompt.chars().count());
+    }
+
+    #[test]
+    fn router_schema_requires_difficulty_and_task_name_and_prompt_caps_at_8_candidates() {
+        let schema = route_schema();
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for k in ["action", "confidence", "reason", "difficulty", "taskName"] {
+            assert!(required.contains(&k), "schema required missing {k}");
+        }
+        // 生成 20 个长意图候选：prompt 只出现前 8 个且整体更紧凑
+        let many: Vec<ScoredCard> = (0..20)
+            .map(|i| {
+                let mut c = card(&format!("task-{i}"), "p1", &format!("标题{i}").repeat(10));
+                c.recent_user_intents = vec!["意图甲".repeat(30), "意图乙".repeat(30), "意图丙".repeat(30)];
+                ScoredCard { card: c, score: 20.0 - i as f64, reason: "召回".into() }
+            })
+            .collect();
+        let projects = vec![("p1".to_string(), "JQuanStrategy".to_string())];
+        let p = build_router_prompt("接着改二级超跌提醒", &many, &projects, Some("p1"));
+        assert!(p.contains("taskId=task-0") && p.contains("taskId=task-7"));
+        assert!(!p.contains("taskId=task-8"), "prompt 不应塞入第 9 个候选");
+        assert!(!p.contains("意图丙"), "每条候选最多带 2 条意图");
+        assert!(p.contains("difficulty 必填 1~5") && p.contains("taskName 必填字符串"));
+        assert!(p.chars().count() < 4500, "压缩后 prompt 字符数应远小于旧版万字符，实际 {}", p.chars().count());
+    }
+
+    #[test]
+    fn parse_difficulty_accepts_float_string_and_rejects_out_of_range() {
+        let projects: HashSet<String> = ["p1".to_string()].into_iter().collect();
+        for (raw, expect) in [
+            (json!(4), Some(4)),
+            (json!(3.0), Some(3)),
+            (json!(" 2 "), Some(2)),
+            (json!(0), None),
+            (json!(7), None),
+            (json!(2.5), None),
+            (json!("abc"), None),
+        ] {
+            let out = parse_llm_route_json(
+                Some(&json!({"action":"create_new","confidence":0.9,"reason":"r","difficulty":raw,"taskName":"短标题"})),
+                "",
+                &scored(),
+                &projects,
+            )
+            .unwrap();
+            assert_eq!(out.difficulty, expect, "difficulty input {raw}");
+        }
+        let empty_name = parse_llm_route_json(
+            Some(&json!({"action":"continue_active","confidence":0.9,"reason":"r","difficulty":2,"taskName":"  "})),
+            "",
+            &scored(),
+            &projects,
+        )
+        .unwrap();
+        assert_eq!(empty_name.task_name, None, "空 taskName 归一为 None");
     }
 
     #[test]

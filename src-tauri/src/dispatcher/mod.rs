@@ -422,33 +422,12 @@ pub async fn dispatcher_decide(
         && decision.model_id.is_none()
         && decision.model_tier.is_none()
     {
-        let llm_failed = decision.block_reason.as_deref() == Some("router_error");
-        let diff_input: Option<u32> = if llm_failed {
-            None // 路由异常默认回 standard 不上 deep
-        } else if decision.difficulty.is_some() {
-            decision.difficulty
-        } else if !from_llm_router {
-            // /new 短路或无候选直接新建未调 Router → 0ms 本地保守启发式
-            Some(crate::model_provider::heuristic_difficulty(
-                decision.clean_prompt.as_deref().unwrap_or(&prompt_trim),
-            ))
-        } else {
-            None
-        };
-        // 非路由异常但 difficulty 缺失（如 LLM 未给难度）时传 prompt 走本地启发式难度，不再一律掉回 standard
-        let fallback_prompt = if llm_failed {
-            None
-        } else {
-            decision.clean_prompt.as_deref().or(Some(prompt_trim.as_str()))
-        };
-        let choice = crate::model_provider::resolve_difficulty_choice(diff_input, fallback_prompt, &data.models_file.policy);
-        decision.model_tier = Some(choice.tier.clone());
-        decision.model_id = choice.model_id.clone();
-        if diff_input.is_some() {
-            decision.difficulty = choice.difficulty;
-        }
-        decision.reason =
-            crate::dispatcher::index::sanitize_snippet(&format!("{}；{}", decision.reason, choice.reason), 200);
+        let diff_for_telemetry = apply_auto_tier_to_new_decision(
+            &mut decision,
+            &prompt_trim,
+            from_llm_router,
+            &data.models_file.policy,
+        );
         crate::telemetry::emit(
             "model.routed",
             None,
@@ -459,7 +438,7 @@ pub async fn dispatcher_decide(
                 "reason": "difficulty_auto",
                 "modelId": decision.model_id,
                 "modelTier": decision.model_tier,
-                "difficulty": choice.difficulty,
+                "difficulty": diff_for_telemetry,
             }),
         );
     }
@@ -482,6 +461,46 @@ pub async fn dispatcher_decide(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 纯逻辑：为未显式指定模型的 `create_new` 决策按难度选档并回写模型字段。
+/// 非 `router_error` 时即使 LLM 漏给 `difficulty`（走了本地启发式难度兜底），也把算出的 `choice.difficulty`
+/// 写回 `decision.difficulty`，保证 `routing.decision` 遥测与审计看到的是实际生效难度，而不是误导性的 `None`。
+/// 返回用于 `model.routed` 遥测的 `difficulty` 值。
+fn apply_auto_tier_to_new_decision(
+    decision: &mut RouteDecision,
+    prompt_trim: &str,
+    from_llm_router: bool,
+    policy: &crate::model_provider::ModelPolicy,
+) -> Option<u32> {
+    let llm_failed = decision.block_reason.as_deref() == Some("router_error");
+    let diff_input: Option<u32> = if llm_failed {
+        None // 路由异常默认回 standard 不上 deep
+    } else if decision.difficulty.is_some() {
+        decision.difficulty
+    } else if !from_llm_router {
+        // /new 短路或无候选直接新建未调 Router → 0ms 本地保守启发式
+        Some(crate::model_provider::heuristic_difficulty(
+            decision.clean_prompt.as_deref().unwrap_or(prompt_trim),
+        ))
+    } else {
+        None
+    };
+    // 非路由异常但 difficulty 缺失（如 LLM 未给难度）时传 prompt 走本地启发式难度，不再一律掉回 standard
+    let fallback_prompt = if llm_failed {
+        None
+    } else {
+        decision.clean_prompt.as_deref().or(Some(prompt_trim))
+    };
+    let choice = crate::model_provider::resolve_difficulty_choice(diff_input, fallback_prompt, policy);
+    decision.model_tier = Some(choice.tier.clone());
+    decision.model_id = choice.model_id.clone();
+    if !llm_failed {
+        decision.difficulty = choice.difficulty;
+    }
+    decision.reason =
+        crate::dispatcher::index::sanitize_snippet(&format!("{}；{}", decision.reason, choice.reason), 200);
+    choice.difficulty
+}
+
 async fn run_llm_router(
     request_id: &str,
     user_input: &str,
@@ -681,6 +700,48 @@ mod tests {
     use super::explicit::ExplicitParse;
     use super::types::ACT_CLARIFY;
     use super::*;
+
+    #[test]
+    fn auto_tier_backfills_heuristic_difficulty_and_keeps_router_error_standard() {
+        let mut policy = crate::model_provider::ModelPolicy::default();
+        policy.tiers.fast = "m-fast".into();
+        policy.tiers.standard = "m-std".into();
+        policy.tiers.deep = "m-deep".into();
+        policy.thresholds.fast_up_to_difficulty = 3;
+        policy.thresholds.deep_at_difficulty = 4;
+
+        let mut d = RouteDecision {
+            request_id: "r-diff".into(),
+            action: crate::dispatcher::types::ACT_NEW.into(),
+            task_id: None,
+            project_id: Some("p1".into()),
+            confidence: 0.55,
+            reason: "LLM 新建但未给难度".into(),
+            candidates: vec![],
+            task_name: None,
+            model_tier: None,
+            model_id: None,
+            difficulty: None,
+            risk: None,
+            auto_execute: true,
+            block_reason: None,
+            clean_prompt: Some("帮我写一个复杂的多模块量化回测与报告生成系统，包含并发调度和完整容错测试".into()),
+        };
+        let reported = apply_auto_tier_to_new_decision(&mut d, "fallback prompt", true, &policy);
+        assert!(d.difficulty.is_some(), "启发式难度必须回写到 decision.difficulty");
+        assert_eq!(d.difficulty, reported, "遥测与 decision 难度一致");
+        assert!(d.reason.contains("难度"), "reason 附难度选档说明");
+
+        // router_error 保守回 standard 且 difficulty 保持 None（不猜难度乱上 deep）
+        let mut err_d = RouteDecision { block_reason: Some("router_error".into()), ..d.clone() };
+        err_d.model_id = None;
+        err_d.model_tier = None;
+        err_d.difficulty = None;
+        apply_auto_tier_to_new_decision(&mut err_d, "任何 prompt", true, &policy);
+        assert_eq!(err_d.model_tier.as_deref(), Some("standard"));
+        assert_eq!(err_d.model_id.as_deref(), Some("m-std"));
+        assert_eq!(err_d.difficulty, None);
+    }
 
     #[test]
     fn project_trust_check_handles_canonical_paths() {
