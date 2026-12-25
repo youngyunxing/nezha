@@ -1022,10 +1022,10 @@ mod hook_script_tests {
         let fixture = Fixture::new("smart-perm-pure");
         let cases = json!([
             ["Read", {"file_path": "/tmp/a.ts"}, "allow"],
-            ["Edit", {"file_path": "/Users/apple/proj/src/a.ts"}, "allow"],
+            ["Edit", {"file_path": "/Users/example/proj/src/a.ts"}, "allow"],
             ["Write", {"file_path": "docs/readme.md"}, "allow"],
             ["Task", {"prompt": "查代码"}, "allow"],
-            ["Write", {"file_path": "/Users/apple/.ssh/authorized_keys"}, "ask"],
+            ["Write", {"file_path": "/Users/example/.ssh/authorized_keys"}, "ask"],
             ["Write", {"file_path": "~/.claude/settings.json"}, "ask"],
             ["Edit", {"file_path": "/etc/hosts"}, "ask"],
             ["AskUserQuestion", {"questions": []}, "none"],

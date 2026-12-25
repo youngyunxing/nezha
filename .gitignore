@@ -53,3 +53,10 @@ FORK-tools/
 # WorkBuddy agent workspace data & local miora artifacts
 .workbuddy/
 *.miora
+
+# Private code-signing configs & certificate material (never commit real identities/keys).
+# 配置模板统一放 docs/examples/；本机私有签名配置可放 FORK-tools/tauri.signing.json（FORK-tools 已整体忽略）。
+*.p12
+*.p7b
+*.mobileprovision
+*tauri.signing.json

@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "macOS": {
+      "signingIdentity": "Apple Development: Your Name (YOUR_TEAM_ID)"
+    }
+  }
+}

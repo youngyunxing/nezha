@@ -1,0 +1,7 @@
+{
+  "baseUrl": "https://ilinkai.weixin.qq.com",
+  "cdnBaseUrl": "https://novac2c.cdn.weixin.qq.com/c2c",
+  "token": "<填你的 iLink bot token；或直接在右侧「远程入口」面板粘贴保存>",
+  "enabled": true,
+  "allowedUserIds": []
+}

@@ -633,8 +633,8 @@ mod tests {
 
     #[test]
     fn project_trust_check_handles_canonical_paths() {
-        let trusted: HashSet<String> = ["/Users/apple/Downloads/GitCode/nezha".to_string()].into_iter().collect();
-        assert!(is_project_trusted("/Users/apple/Downloads/GitCode/nezha", &trusted));
+        let trusted: HashSet<String> = ["/Users/example/Downloads/GitCode/nezha".to_string()].into_iter().collect();
+        assert!(is_project_trusted("/Users/example/Downloads/GitCode/nezha", &trusted));
         assert!(!is_project_trusted("/tmp/definitely-untrusted-nonexistent-xyz", &trusted));
     }
 
