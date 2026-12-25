@@ -107,7 +107,8 @@ export function UnifiedSessionPanel({
   const loadRecords = useCallback(async () => {
     try {
       const list = await invoke<UnifiedSessionRecord[]>("unified_session_list_records", { limit: 100 });
-      if (aliveRef.current) setRecords(Array.isArray(list) ? list : []);
+      // 双保险：只显示通过统一会话/统一入口产生的记录，直接终端聊的 terminal 记录不展示
+      if (aliveRef.current) setRecords(Array.isArray(list) ? list.filter((r) => r.source !== "terminal") : []);
     } catch {
       // 读取失败保留旧列表
     }

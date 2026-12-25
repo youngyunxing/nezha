@@ -3,7 +3,7 @@
 //! - 前端统一入口派发经 `unified_session_record_activity` 写入排队/等待回复记录（按 `requestId` 幂等）；
 //! - 会话一轮结束（`Stop` 输出安静后 emit `awaiting_review`）由 `record_stopped_turn` 用 `extract_task_facts`
 //!   提取本轮原始用户输入（引用原话）与最终回复，回填给该任务最早匹配待回复记录（FIFO 一一对应）；
-//!   非统一入口（用户直接在终端输入）的轮次也自动生成一条「引用原话 + 回复」记录；
+//!   **只记录统一入口产生的对话**：用户直接在左侧/终端输入的轮次不新建记录；旧 `source="terminal"` 记录读取过滤、写盘清理；
 //! - 每次变更 emit `unified-session:changed` 通知前端刷新。
 
 use std::path::{Path, PathBuf};
@@ -65,7 +65,6 @@ pub struct UnifiedActivityInput {
 pub(crate) struct TurnReplyInput {
     task_id: String,
     project_id: Option<String>,
-    task_title: String,
     session_id: Option<String>,
     session_path: Option<String>,
     orig_user: String,
@@ -257,7 +256,7 @@ pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &Unifie
 }
 
 /// 纯函数：某会话一轮结束回填回复。FIFO 严格配对：优先找 prompt 匹配的最早未完成记录，其次最早的 `waiting_reply`；
-/// 无对应统一入口记录时（用户直接在终端输入）新建 `source="terminal"` 记录。
+/// 无匹配统一入口待回复记录时返回 false、不新建记录（用户直接在左侧/终端聊的轮次不进统一会话时间线）。
 pub(crate) fn record_turn_reply_in(list: &mut Vec<UnifiedSessionRecord>, t: &TurnReplyInput, now: i64) -> bool {
     let orig = clean_user_text(&t.orig_user);
     if orig.is_empty() {
@@ -318,30 +317,25 @@ pub(crate) fn record_turn_reply_in(list: &mut Vec<UnifiedSessionRecord>, t: &Tur
         return true;
     }
 
-    list.push(UnifiedSessionRecord {
-        id: format!("us_{}", &hash16_hex(&format!("t:{}:{now}:{}", t.task_id, orig.len()))[..12]),
-        request_id: None,
-        task_id: Some(t.task_id.clone()),
-        project_id: t.project_id.clone(),
-        task_title: t.task_title.clone(),
-        user_text: orig,
-        reply_text: Some(reply_final),
-        session_id: t.session_id.clone(),
-        session_path: t.session_path.clone(),
-        status: "completed".into(),
-        source: "terminal".into(),
-        created_at: now,
-        updated_at: now,
-        finished_at: Some(now),
-    });
-    true
+    false
+}
+
+/// 纯函数：剔除历史遗留的 `source == "terminal"` 记录（统一会话只保留统一入口来源），返回是否剔除了条目。
+pub(crate) fn prune_terminal_records(list: &mut Vec<UnifiedSessionRecord>) -> bool {
+    let before = list.len();
+    list.retain(|r| r.source != "terminal");
+    list.len() != before
 }
 
 fn mutate_records<F: FnOnce(&mut Vec<UnifiedSessionRecord>) -> bool>(f: F) -> Result<bool, String> {
     let _guard = store_lock().lock();
     let path = records_file_path()?;
     let mut list: Vec<UnifiedSessionRecord> = read_json_from(&path, Vec::new());
-    let changed = f(&mut list);
+    let mut changed = f(&mut list);
+    // 写盘顺手清理旧 terminal 记录；即便本轮返回 false 只要清掉了旧记录也算有变更触发前端刷新
+    if prune_terminal_records(&mut list) {
+        changed = true;
+    }
     if changed {
         prune_and_save(&path, &mut list)?;
     }
@@ -358,6 +352,7 @@ pub async fn unified_session_list_records(limit: Option<usize>) -> Result<Vec<Un
         let _guard = store_lock().lock();
         let path = records_file_path()?;
         let mut list: Vec<UnifiedSessionRecord> = read_json_from(&path, Vec::new());
+        prune_terminal_records(&mut list);
         sort_newest_first(&mut list);
         let cap = limit.unwrap_or(100).min(MAX_RECORDS);
         list.truncate(cap);
@@ -384,9 +379,8 @@ pub(crate) fn record_stopped_turn(app: &AppHandle, task_id: &str, session_id_hin
     if task_id.trim().is_empty() {
         return;
     }
-    // 解析任务归属、标题与 JSONL 路径
+    // 解析任务归属与 JSONL 路径
     let mut project_id: Option<String> = None;
-    let mut task_title = fallback_title(None);
     let mut task_session_id: Option<String> = None;
     let mut task_session_path: Option<String> = None;
 
@@ -395,7 +389,6 @@ pub(crate) fn record_stopped_turn(app: &AppHandle, task_id: &str, session_id_hin
             if let Ok(tasks) = crate::storage::load_project_tasks(p.id.clone()) {
                 if let Some(t) = tasks.into_iter().find(|t| t.id == task_id) {
                     project_id = Some(p.id.clone());
-                    task_title = t.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| truncate_chars(&t.prompt, 24).0);
                     task_session_id = t.claude_session_id.clone();
                     task_session_path = t.claude_session_path.clone();
                     break;
@@ -420,11 +413,9 @@ pub(crate) fn record_stopped_turn(app: &AppHandle, task_id: &str, session_id_hin
     }
 
     let sid = if session_id_hint.trim().is_empty() { task_session_id } else { Some(session_id_hint.to_string()) };
-    let title_fallback = fallback_title(project_id.as_deref());
     let input = TurnReplyInput {
         task_id: task_id.to_string(),
         project_id: project_id.clone(),
-        task_title: if task_title.is_empty() { title_fallback } else { task_title },
         session_id: sid.filter(|s| !s.trim().is_empty()),
         session_path: Some(path),
         orig_user,
@@ -466,7 +457,7 @@ mod tests {
 
         // 第 1 轮 Stop 回复回来：只能回填 r1，r2/r3 保持排队不动！
         let t1 = TurnReplyInput {
-            task_id: "t1".into(), project_id: Some("p1".into()), task_title: "测试会话".into(),
+            task_id: "t1".into(), project_id: Some("p1".into()),
             session_id: Some("sid-1".into()), session_path: Some("/tmp/s1.jsonl".into()),
             orig_user: "第一件事：改标题".into(), reply_text: "标题已改好。".into(),
         };
@@ -496,7 +487,6 @@ mod tests {
         TurnReplyInput {
             task_id: t.task_id.clone(),
             project_id: t.project_id.clone(),
-            task_title: t.task_title.clone(),
             session_id: t.session_id.clone(),
             session_path: t.session_path.clone(),
             orig_user: t.orig_user.clone(),
@@ -505,21 +495,39 @@ mod tests {
     }
 
     #[test]
-    fn direct_terminal_turn_creates_record_with_quoted_original_and_dedups_repeat_stop() {
+    fn direct_terminal_turn_creates_no_record_and_legacy_terminal_records_pruned() {
         let mut list: Vec<UnifiedSessionRecord> = Vec::new();
         let t = TurnReplyInput {
-            task_id: "t9".into(), project_id: Some("p2".into()), task_title: "终端直聊".into(),
+            task_id: "t9".into(), project_id: Some("p2".into()),
             session_id: Some("sid-9".into()), session_path: Some("/tmp/s9.jsonl".into()),
             orig_user: "[from: ou_123]\n直接帮我把这个 bug 修了".into(),
             reply_text: "已经修好并通过编译。".into(),
         };
-        assert!(record_turn_reply_in(&mut list, &t, 5_000));
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].source, "terminal");
-        assert_eq!(list[0].status, "completed");
-        // 同一轮重复 Stop 在窗口期内被去重
+        assert!(!record_turn_reply_in(&mut list, &t, 5_000));
+        assert!(list.is_empty(), "直接在左侧/终端聊的轮次绝不新建记录");
+        // 重复 Stop 也不新建
         assert!(!record_turn_reply_in(&mut list, &t, 6_000));
+        assert!(list.is_empty());
+
+        // 历史已落盘的 terminal 记录被清理，unified 记录完整保留且回填不受影响
+        let mut legacy = UnifiedSessionRecord {
+            id: "us_old_t".into(), request_id: None, task_id: Some("t9".into()), project_id: Some("p2".into()),
+            task_title: "旧终端".into(), user_text: "以前直接在终端聊的".into(), reply_text: Some("旧回复".into()),
+            session_id: None, session_path: None, status: "completed".into(), source: "terminal".into(),
+            created_at: 100, updated_at: 200, finished_at: Some(200),
+        };
+        list.push(legacy.clone());
+        legacy.id = "us_old_u".into();
+        legacy.source = "unified".into();
+        legacy.status = "waiting_reply".into();
+        legacy.reply_text = None;
+        legacy.finished_at = None;
+        list.push(legacy);
+        assert!(prune_terminal_records(&mut list));
         assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "us_old_u");
+        assert!(record_turn_reply_in(&mut list, &t, 10_000), "统一入口发出的记录仍正常 FIFO 回填回复");
+        assert_eq!(list[0].status, "completed");
     }
 
     #[test]

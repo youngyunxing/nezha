@@ -334,4 +334,17 @@ describe("右侧统一会话面板 UnifiedSessionPanel", () => {
     await waitFor(() => expect(invokeMock.mock.calls.filter(([c]) => c === "dispatcher_decide")).toHaveLength(1));
     await waitFor(() => expect(screen.getByTestId("current-view").textContent).toBe("t1"), { timeout: 2500 });
   });
+
+  test("⑧ 统一会话只展示通过统一会话产生的记录，自己在左侧终端聊产生的 terminal 记录不重复显示", async () => {
+    invokeState.records = [
+      mkRecord({ id: "us_u1", userText: "这是统一会话里发的需求", replyText: "统一会话的回复内容", source: "unified", createdAt: 1000 }),
+      mkRecord({ id: "us_t1", userText: "我自己在左侧终端敲的话", replyText: "终端里的回复内容", source: "terminal", createdAt: 2000 }),
+    ];
+    render(<Harness tasks={[makeTask("t0"), makeTask("t1")]} />);
+
+    await screen.findByText("这是统一会话里发的需求");
+    expect(screen.getByText("统一会话的回复内容")).toBeTruthy();
+    expect(screen.queryByText("我自己在左侧终端敲的话")).toBeNull();
+    expect(screen.queryByText("终端里的回复内容")).toBeNull();
+  });
 });
