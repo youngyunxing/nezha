@@ -21,6 +21,9 @@ use crate::agent_assist::{run_headless_assist, HeadlessAssistOpts};
 use crate::autonomy::store::{truncate_chars, validate_id_component};
 use crate::model_provider::{model_cli_arg, resolve_profile_for_role};
 
+/// Planner/Reviewer 无流式 JSON 调用的单次响应防挂死超时（秒）。不是协同总时长限制：只防模型 API 死等无限挂起，超时即暂停可重试/跳过。
+pub(crate) const HEADLESS_PLAN_REVIEW_TIMEOUT_SECS: u64 = 300;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CollabPlanItem {
@@ -826,7 +829,7 @@ pub async fn collab_run_planner(
         project_path: root_canon.to_string_lossy().into_owned(),
         prompt: build_planner_prompt_with_context(&obj, cap_sub, &context_brief),
         model: model_arg,
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(HEADLESS_PLAN_REVIEW_TIMEOUT_SECS),
         json_schema: Some(planner_schema()),
         output_json: true,
         max_budget_usd: Some(1.5),
@@ -985,7 +988,7 @@ pub async fn collab_run_reviewer(
         project_path: std::env::temp_dir().to_string_lossy().into_owned(),
         prompt,
         model: model_arg,
-        timeout: Duration::from_secs(120),
+        timeout: Duration::from_secs(HEADLESS_PLAN_REVIEW_TIMEOUT_SECS),
         json_schema: Some(review_schema()),
         output_json: true,
         max_budget_usd: Some(1.5),
@@ -1010,6 +1013,66 @@ pub async fn collab_get_session_usage(session_path: String, project_path: String
         let canon = crate::session::validate_session_path(&session_path, &project_path)?;
         let m = crate::analytics::parse_session_metrics_cached(&canon);
         Ok(SessionUsage { total_tokens: m.total_tokens, context_tokens: m.context_tokens, duration_secs: m.duration_secs })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// 执行器/Worker 实质进展信号：会话 JSONL 文件字节数与修改时间（每次工具调用/结果/消息落盘都会变化）。
+/// 不用 PTY 原始字节增量：Claude TUI 的 spinner 动画在模型 API 挂死时仍会高频重绘，属于假活跃。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskProgressSignal {
+    pub task_id: String,
+    pub session_bytes: u64,
+    pub session_mtime_ms: i64,
+    pub has_session_file: bool,
+}
+
+pub(crate) fn progress_signal_for_session(task_id: &str, path: Option<&Path>) -> TaskProgressSignal {
+    let meta = path.and_then(|p| fs::metadata(p).ok()).filter(|m| m.is_file());
+    let Some(m) = meta else {
+        return TaskProgressSignal { task_id: task_id.to_string(), session_bytes: 0, session_mtime_ms: 0, has_session_file: false };
+    };
+    let mtime_ms = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    TaskProgressSignal {
+        task_id: task_id.to_string(),
+        session_bytes: m.len(),
+        session_mtime_ms: mtime_ms,
+        has_session_file: true,
+    }
+}
+
+/// 看门狗只读采样：后端按 `task_ids` 查 `tasks.json` 定位 `claude_session_path`（不信任前端传任意路径），最多 8 个任务。
+#[tauri::command]
+pub async fn collab_task_progress_signals(task_ids: Vec<String>) -> Result<Vec<TaskProgressSignal>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let projects = crate::storage::load_projects().unwrap_or_default();
+        for tid in task_ids.into_iter().take(8) {
+            let tid = tid.trim().to_string();
+            if tid.is_empty() {
+                continue;
+            }
+            let mut path: Option<PathBuf> = None;
+            'find_task: for p in &projects {
+                if let Ok(tasks) = crate::storage::load_project_tasks(p.id.clone()) {
+                    for t in tasks {
+                        if t.id == tid {
+                            path = t.claude_session_path.map(PathBuf::from);
+                            break 'find_task;
+                        }
+                    }
+                }
+            }
+            out.push(progress_signal_for_session(&tid, path.as_deref()));
+        }
+        Ok(out)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1085,6 +1148,25 @@ pub async fn collab_list_runs(limit: Option<u32>) -> Result<Vec<CollabRunRecord>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn progress_signal_reads_session_jsonl_size_and_mtime_safely() {
+        let tmp = std::env::temp_dir().join(format!("nezha-prog-sig-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let f = tmp.join("s.jsonl");
+        let missing = super::progress_signal_for_session("t1", Some(&f));
+        assert!(!missing.has_session_file && missing.session_bytes == 0);
+
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(&f, b"{}\n").unwrap();
+        let s1 = super::progress_signal_for_session("t1", Some(&f));
+        assert!(s1.has_session_file && s1.session_bytes == 3 && s1.session_mtime_ms > 0);
+
+        std::fs::write(&f, b"{}\n{\"a\":1}\n").unwrap();
+        let s2 = super::progress_signal_for_session("t1", Some(&f));
+        assert!(s2.session_bytes > s1.session_bytes, "JSONL 追加后字节数增长");
+        std::fs::remove_dir_all(&tmp).ok();
+        assert_eq!(super::HEADLESS_PLAN_REVIEW_TIMEOUT_SECS, 300, "单次防挂死超时放宽为 300s，避免 120s 误杀正常规划");
+    }
+
     use super::*;
     use crate::autonomy::store::test_support::temp_dir;
 

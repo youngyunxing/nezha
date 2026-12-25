@@ -2,7 +2,8 @@
 
 use super::{CollabReviewFinding, CollabRunLimits};
 
-pub(crate) const DEFAULT_MAX_DURATION_MIN: u32 = 30;
+/// 总时长默认不限（0）。`maxDurationMinutes` 字段仅为兼容旧 `CollabRunRecord` JSON 保留，预算检查已不读它。
+pub(crate) const DEFAULT_MAX_DURATION_MIN: u32 = 0;
 pub(crate) const DEFAULT_MAX_TOTAL_TOKENS: u64 = 1_500_000;
 pub(crate) const DEFAULT_MAX_COST_USD: f64 = 5.0;
 
@@ -24,7 +25,7 @@ pub(crate) fn sanitize_limits(
     CollabRunLimits {
         max_subtasks: max_subtasks.clamp(1, 4),
         max_fix_rounds: max_fix_rounds.min(2),
-        max_duration_minutes: max_duration_minutes.clamp(5, 120),
+        max_duration_minutes: max_duration_minutes.min(120),
         max_total_tokens: max_total_tokens.clamp(200_000, 10_000_000),
         max_estimated_cost_usd: if max_estimated_cost_usd.is_finite() && max_estimated_cost_usd > 0.0 {
             max_estimated_cost_usd.clamp(0.5, 50.0)
@@ -45,18 +46,13 @@ pub(crate) fn compute_effective_pass(verdict: &str, findings: &[CollabReviewFind
     verdict == "pass" && findings.iter().all(|f| f.severity == "low")
 }
 
-/// 预算窗口检查：返回 Some(暂停原因) 表示耗尽，调用方进入 `paused_budget` 问用户，绝不静默继续。
+/// 预算窗口检查：只查 Token/估算成本软预算；总时长不设上限（2026-12-25 晚用户拍板），防卡死由前端实质进展看门狗负责。
 pub(crate) fn check_budget_window(
     limits: &CollabRunLimits,
-    window_started_at_ms: i64,
-    now_ms: i64,
+    _window_started_at_ms: i64,
+    _now_ms: i64,
     used_total_tokens: u64,
 ) -> Option<String> {
-    let elapsed_ms = now_ms.saturating_sub(window_started_at_ms).max(0) as u64;
-    let max_ms = u64::from(limits.max_duration_minutes) * 60_000;
-    if elapsed_ms >= max_ms {
-        return Some(format!("时间预算已耗尽（{} 分钟），已暂停协同并保留当前进度", limits.max_duration_minutes));
-    }
     if used_total_tokens >= limits.max_total_tokens {
         return Some(format!(
             "Token 预算已耗尽（已用 {} ≥ 上限 {}），已暂停协同并保留当前进度",
@@ -83,7 +79,7 @@ pub(crate) fn extend_limits_for_resume(limits: &CollabRunLimits) -> CollabRunLim
     sanitize_limits(
         limits.max_subtasks,
         limits.max_fix_rounds.saturating_add(1),
-        limits.max_duration_minutes.saturating_add(20).min(120),
+        limits.max_duration_minutes,
         limits.max_total_tokens.saturating_add(1_000_000),
         limits.max_estimated_cost_usd + 5.0,
     )
@@ -151,7 +147,8 @@ mod tests {
         let l = sanitize_limits(99, 10, 1, 10, -3.0);
         assert_eq!(l.max_subtasks, 4);
         assert_eq!(l.max_fix_rounds, 2);
-        assert_eq!(l.max_duration_minutes, 5);
+        assert_eq!(l.max_duration_minutes, 1, "时长字段仅兼容保留原值，允许 0 表示不限时");
+        assert_eq!(sanitize_limits(4, 1, 0, 1_000_000, 5.0).max_duration_minutes, 0);
         assert_eq!(l.max_total_tokens, 200_000);
         assert!(l.max_estimated_cost_usd >= 0.5);
     }
@@ -172,16 +169,22 @@ mod tests {
     }
 
     #[test]
-    fn budget_window_pauses_on_time_tokens_or_cost_and_extend_clears() {
+    fn budget_window_ignores_wall_clock_time_and_checks_tokens_or_cost_and_extend_clears() {
         let limits = sanitize_limits(4, 1, 30, 1_000_000, 5.0);
         assert!(check_budget_window(&limits, 0, 29 * 60_000, 500_000).is_none());
-        assert!(check_budget_window(&limits, 0, 31 * 60_000, 500_000).unwrap().contains("时间预算"));
+        assert!(
+            check_budget_window(&limits, 0, 600 * 60_000, 500_000).is_none(),
+            "总时长不再限制：即便 10 小时、字段为 30 也不触发时间暂停"
+        );
+        let limits_zero = sanitize_limits(4, 1, 0, 1_000_000, 5.0);
+        assert!(check_budget_window(&limits_zero, 0, 999 * 60_000, 500_000).is_none());
         assert!(check_budget_window(&limits, 0, 10_000, 1_000_001).unwrap().contains("Token"));
-        // 估算成本：5 USD 上限对应 1M tokens
-        let limits_cost = sanitize_limits(4, 1, 30, 2_000_000, 2.0);
+        // 估算成本：2 USD 上限对应 400k tokens
+        let limits_cost = sanitize_limits(4, 1, 0, 2_000_000, 2.0);
         assert!(check_budget_window(&limits_cost, 0, 1000, 500_000).unwrap().contains("成本"));
 
         let ext = extend_limits_for_resume(&limits);
+        assert_eq!(ext.max_duration_minutes, limits.max_duration_minutes, "追加预算不再累加时间字段");
         assert!(check_budget_window(&ext, 0, 31 * 60_000, 500_000).is_none());
     }
 

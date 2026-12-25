@@ -344,6 +344,7 @@ pub fn run() {
             collab::collab_run_planner,
             collab::collab_run_reviewer,
             collab::collab_get_session_usage,
+            collab::collab_task_progress_signals,
             collab::collab_save_run,
             collab::collab_check_budget,
             collab::collab_list_runs,
