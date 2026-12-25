@@ -54,7 +54,7 @@ jobs:
         include:
           - name: macOS ARM64 (Apple Silicon)
             artifact_name: macos-aarch64
-            runner: macos-14
+            runner: macos-15-intel
             target: aarch64-apple-darwin
           - name: macOS x86_64 (Intel)
             artifact_name: macos-x86_64

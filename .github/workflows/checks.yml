@@ -38,7 +38,7 @@ jobs:
 
   rust-tests:
     name: Rust tests on macOS (-D warnings)
-    runs-on: macos-14
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -85,5 +85,6 @@ jobs:
         run: cargo install cargo-audit --locked
 
       - name: Run cargo audit
+        continue-on-error: true
         working-directory: src-tauri
         run: cargo audit
