@@ -266,6 +266,82 @@ fn hub_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+// ── 任务 → 远程来源聊天映射（供会话内 `flow-tool` 按 NEZHA_TASK_ID 原路发图/文件回触发聊天） ──
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskOriginEntry {
+    pub channel: String,
+    pub chat_key: String,
+    pub updated_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+struct TaskOriginFile {
+    #[serde(default = "one_v")]
+    version: u32,
+    #[serde(default)]
+    items: BTreeMap<String, TaskOriginEntry>,
+}
+
+fn one_v() -> u32 {
+    1
+}
+
+fn task_origin_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
+fn upsert_task_origin_in(items: &mut BTreeMap<String, TaskOriginEntry>, task_id: &str, entry: TaskOriginEntry) {
+    items.insert(task_id.to_string(), entry);
+    while items.len() > 500 {
+        // 移除最旧的一条
+        let oldest_key = items
+            .iter()
+            .min_by_key(|(_, v)| v.updated_at)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest_key {
+            items.remove(&k);
+        } else {
+            break;
+        }
+    }
+}
+
+fn record_task_origin(task_id: &str, channel: &str, chat_key: &str) {
+    if task_id.trim().is_empty() || channel.trim().is_empty() || chat_key.trim().is_empty() {
+        return;
+    }
+    let _guard = task_origin_lock().lock();
+    let Ok(dir) = hub_dir() else { return };
+    let path = dir.join("task-origins.json");
+    let mut f: TaskOriginFile = read_json_from(&path, TaskOriginFile { version: 1, items: BTreeMap::new() });
+    upsert_task_origin_in(
+        &mut f.items,
+        task_id,
+        TaskOriginEntry {
+            channel: channel.to_string(),
+            chat_key: chat_key.to_string(),
+            updated_at: chrono::Local::now().timestamp_millis(),
+        },
+    );
+    if write_json_atomic(&path, &f).is_ok() {
+        let _ = ensure_private_file(&path);
+    }
+}
+
+/// 供 `flow-tool` 查询：按环境变量 `NEZHA_TASK_ID` 找到该会话最近关联的远程来源 `(channel, chatKey)`。
+pub(crate) fn lookup_task_origin_for_env(task_id: &str) -> Option<(String, String)> {
+    if task_id.trim().is_empty() {
+        return None;
+    }
+    let _guard = task_origin_lock().lock();
+    let dir = hub_dir().ok()?;
+    let f: TaskOriginFile = read_json_from(&dir.join("task-origins.json"), TaskOriginFile { version: 1, items: BTreeMap::new() });
+    f.items.get(task_id).map(|e| (e.channel.clone(), e.chat_key.clone()))
+}
+
 fn mutate_state<T, F: FnOnce(&mut RemoteHubState) -> T>(f: F) -> Result<T, String> {
     let _guard = state_lock().lock();
     let dir = hub_dir()?;
@@ -590,6 +666,7 @@ pub async fn remote_hub_execution_result(app: AppHandle, report: RemoteExecution
     let registered = mutate_state(|st| apply_report_to_state(st, &report, now))?;
     if report.status == "sent" {
         if let Some(item) = registered {
+            record_task_origin(&item.task_id, &item.channel, &item.chat_key);
             let _ = app.emit("unified-session:changed", ());
             let label = resolve_task_label(&item.task_id, Some(&item.project_id));
             let ack = format!("已转给「{label}」，正在处理，回复好了自动发给你。");
@@ -942,5 +1019,20 @@ mod tests {
         assert_eq!(back.owner_bind_windows.get("wechat"), Some(&(5000 + OWNER_BIND_TTL_MS)));
         clear_bind_window_in(&mut st, "wechat");
         assert!(st.owner_bind_windows.is_empty());
+    }
+
+    #[test]
+    fn task_origin_map_caps_at_500_and_keeps_newest() {
+        let mut items = BTreeMap::new();
+        for i in 0..520_i64 {
+            upsert_task_origin_in(
+                &mut items,
+                &format!("t{i}"),
+                TaskOriginEntry { channel: "wechat".into(), chat_key: "u".into(), updated_at: i },
+            );
+        }
+        assert_eq!(items.len(), 500);
+        assert!(!items.contains_key("t0"), "oldest evicted");
+        assert!(items.contains_key("t519"), "newest kept");
     }
 }

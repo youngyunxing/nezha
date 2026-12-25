@@ -60,3 +60,6 @@ FORK-tools/
 *.p7b
 *.mobileprovision
 *tauri.signing.json
+
+# Compiled sidecar binary staged for tauri externalBin (built from src/bin/flow_tool.rs, never commit binary)
+src-tauri/binaries/

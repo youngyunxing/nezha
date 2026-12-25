@@ -29,6 +29,7 @@ mod unified_session;
 mod remote_hub;
 mod wechat;
 mod worktree_sync;
+pub mod flow_tool;
 
 use session::ClaudeSessionInfo;
 
@@ -176,6 +177,10 @@ pub fn run() {
             crate::session_idle::init_idle_reaper(app.handle().clone());
             crate::remote_hub::init_remote_hub();
             crate::wechat::init_wechat(app.handle().clone());
+            // 纯同步文件操作：释放 flow-tool CLI、飞流 logo 固定副本与两个内置 Skills（失败绝不阻塞或 panic 启动）
+            std::thread::spawn(|| {
+                crate::flow_tool::install_runtime_assets();
+            });
             Ok(())
         })
         .manage(TaskManager {
@@ -412,6 +417,8 @@ mod brand_guardrail_tests {
         // crate 名与 lib 名不改
         let cargo_toml = include_str!("../Cargo.toml");
         assert!(cargo_toml.contains("name = \"nezha\""));
+        assert!(cargo_toml.contains("default-run = \"nezha\""), "package default-run must stay nezha so sidecar never becomes app main binary");
+        assert!(cargo_toml.contains("[[bin]]\nname = \"nezha\"\npath = \"src/main.rs\""), "explicit main [[bin]] nezha required for tauri-cli");
         assert!(cargo_toml.contains("name = \"nezha_lib\""));
 
         // ~/.nezha 数据目录路径前缀硬编码未改

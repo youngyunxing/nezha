@@ -10,8 +10,17 @@ documentation = "https://github.com/hanshuaikang/nezha"
 readme = "../README.md"
 keywords = ["tauri", "desktop", "ai", "agent", "productivity"]
 categories = ["gui", "development-tools"]
+default-run = "nezha"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[[bin]]
+name = "nezha"
+path = "src/main.rs"
+
+[[bin]]
+name = "flow-tool"
+path = "src/bin/flow_tool.rs"
 
 [lib]
 # The `_lib` suffix may seem redundant but it is necessary
