@@ -59,6 +59,9 @@ pub struct PendingClarify {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     pub created_at: i64,
+    /// 澄清/硬门暂存期间保留已下载的图片本地路径，用户补充或回「新建」时自动随新指令一起带给 Claude
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_paths: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -156,6 +159,29 @@ pub(crate) fn build_image_note(channel: &str, image_paths: &[String]) -> String 
         "\n\n[用户从{src}发来的图片已保存为本地文件，请用 Read 工具查看图片内容后再回答：{}]",
         image_paths.join(", ")
     )
+}
+
+pub(crate) const ROUTE_IMAGE_HINT_PREFIX: &str = "\n[附本地图片：";
+
+/// 纯函数：合并新旧图片路径（保持顺序去重，最多 8 张），澄清合并时不丢先发的图。
+pub(crate) fn merge_image_paths(existing: &[String], new_paths: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for p in existing.iter().chain(new_paths.iter()) {
+        let t = p.trim();
+        if !t.is_empty() && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out.truncate(8);
+    out
+}
+
+/// 纯函数：从路由 clean_prompt 中去掉仅给路由看的 `[附本地图片：...]` 提示行，避免与正式执行图片说明重复。
+pub(crate) fn strip_route_image_hint(clean: &str) -> String {
+    match clean.find(ROUTE_IMAGE_HINT_PREFIX) {
+        Some(idx) => clean[..idx].trim_end().to_string(),
+        None => clean.to_string(),
+    }
 }
 
 /// 纯函数：按 taskId FIFO 取出最早一条期望回复（绝不把先完成的会话回复错配给后排需求）。
@@ -741,25 +767,34 @@ pub(crate) async fn handle_incoming(
         }
     }
 
-    // 3) 低置信澄清后的回复合并
+    // 3) 低置信澄清后的回复合并（连同之前暂存的图片一起合并，绝不丢图）
     let mut route_prompt = text_trim.to_string();
     let mut project_hint: Option<String> = None;
+    let mut all_image_paths = merge_image_paths(&[], &image_paths);
     let pending_c = mutate_state(|st| take_peer_clarify(st, channel, chat_key, now)).ok().flatten();
     if let Some(pc) = pending_c {
+        all_image_paths = merge_image_paths(&pc.image_paths, &all_image_paths);
         let t = text_trim;
         if matches!(t, "新建" | "新建会话" | "新会话" | "开新会话") {
             route_prompt = format!("/new {}", pc.prompt);
-            project_hint = pc.project_id;
+        } else if t.is_empty() {
+            route_prompt = pc.prompt.clone();
         } else {
             route_prompt = format!("{}\n用户补充说明：{}", pc.prompt, t);
-            project_hint = pc.project_id;
         }
+        project_hint = pc.project_id;
     }
 
-    if route_prompt.trim().is_empty() && image_paths.is_empty() {
+    if route_prompt.trim().is_empty() && all_image_paths.is_empty() {
         return;
     }
-    let route_input = if route_prompt.trim().is_empty() { "请查看并分析我发给你的图片".to_string() } else { route_prompt.clone() };
+    let route_base = if route_prompt.trim().is_empty() { "请查看并分析我发给你的图片".to_string() } else { route_prompt.clone() };
+    // 路由输入附带本地图片路径：LLM 路由能据此判断图片主题归属哪个项目/会话（关键词快路径会忽略中括号内细节但仍走正常候选）
+    let route_input = if all_image_paths.is_empty() {
+        route_base
+    } else {
+        format!("{}{}[{}]", route_base, ROUTE_IMAGE_HINT_PREFIX, all_image_paths.join(", "))
+    };
 
     // 4) 进入统一入口决策 dispatcher_decide
     let req_id = uuid::Uuid::new_v4().to_string();
@@ -768,26 +803,47 @@ pub(crate) async fn handle_incoming(
     let mut d = match decided {
         Ok(d) => d,
         Err(e) => {
-            let _ = send_remote_text(channel, chat_key, &format!("统一入口路由失败：{}\n请稍后重发，或在句子里加「@项目名」指定项目。", truncate_chars(&e, 160).0)).await;
+            // 路由异常也暂存图片与需求，允许用户直接重发/回「新建」而不丢图
+            let _ = mutate_state(|st| {
+                upsert_peer_clarify(st, PendingClarify {
+                    channel: channel.to_string(),
+                    chat_key: chat_key.to_string(),
+                    prompt: user_text.trim().to_string(),
+                    project_id: None,
+                    created_at: now,
+                    image_paths: all_image_paths.clone(),
+                });
+            });
+            let _ = send_remote_text(channel, chat_key, &format!("统一入口路由失败：{}\n请稍后重发，或在句子里加「@项目名」指定项目（你附的图片已暂存，重发文字即可）。", truncate_chars(&e, 160).0)).await;
             return;
         }
     };
 
+    // 附加图片路径提示到执行 prompt：放在 !auto_execute 分支之前算好，任何下发/排队都带完整图片说明
+    if !all_image_paths.is_empty() {
+        let raw_base = d.clean_prompt.clone().unwrap_or_else(|| route_input_for_clean(user_text, &all_image_paths));
+        let stripped = strip_route_image_hint(&raw_base);
+        let base = if stripped.trim().is_empty() { route_input_for_clean(user_text, &all_image_paths) } else { stripped };
+        d.clean_prompt = Some(format!("{base}{}", build_image_note(channel, &all_image_paths)));
+    }
+
     if !d.auto_execute {
-        // 自「默认新建」规则后，走到这里只剩安全/状态硬门（低置信路由已自动新建，不再让用户回「新建」）。
+        // 自「默认新建」规则后，走到这里只剩安全/状态硬门；暂存合并后的需求与图片路径供后续补充/「新建」继续用
+        let saved_prompt = if route_prompt.trim().is_empty() { user_text.trim().to_string() } else { route_prompt.clone() };
         let _ = mutate_state(|st| {
             upsert_peer_clarify(st, PendingClarify {
                 channel: channel.to_string(),
                 chat_key: chat_key.to_string(),
-                prompt: user_text.trim().to_string(),
+                prompt: saved_prompt,
                 project_id: d.project_id.clone(),
                 created_at: now,
+                image_paths: all_image_paths.clone(),
             });
         });
-        let msg = match d.block_reason.as_deref() {
+        let mut msg = match d.block_reason.as_deref() {
             Some("target_input_required") => {
                 let label = d.task_id.as_deref().map(|tid| resolve_task_label(tid, d.project_id.as_deref())).unwrap_or_else(|| "目标会话".to_string());
-                format!("会话「{label}」正在等你确认权限或回答问题，为避免误按没有自动写入。\n• 若是权限确认：直接回「允许」「全部允许」或「拒绝」处理；\n• 想另开新会话并行干：回「新建」或发「/new 需求」。")
+                format!("会话「{label}」正在等你确认权限或回答问题，为避免误按没有自动写入。\n• 若屏幕上确有权限确认框：回「允许」「拒绝」可远程处理；\n• 想另开新会话并行干：回「新建」或发「/new 需求」。")
             }
             Some("process_alive") => "目标会话进程仍在运行但连接已断开（为避免重复起进程暂未发送）。请先在飞流桌面点「重连」，或回「新建」另开会话执行。".to_string(),
             Some("untrusted_dir") => "目标项目目录还没通过 Claude Code 的信任确认（首次进入会弹信任确认框），请先在飞流桌面打开该项目确认信任后重发，或换一个已信任的项目。".to_string(),
@@ -795,14 +851,11 @@ pub(crate) async fn handle_incoming(
             Some("project_unresolved") => "目前还没有可用的项目目录，请先在飞流桌面添加一个项目目录后再发。".to_string(),
             _ => format!("这条消息暂未自动下发（{}）。你可以补充具体项目名后重发，或回「新建」直接开新会话执行。", d.reason),
         };
+        if !all_image_paths.is_empty() {
+            msg.push_str("\n（你附的图片已保存并暂存，处理完后回「新建」或补充一句即可带着原图继续，无需重发图片。）");
+        }
         let _ = send_remote_text(channel, chat_key, &msg).await;
         return;
-    }
-
-    // 附加图片路径提示到执行 prompt（不进路由 prompt，避免污染关键词）
-    if !image_paths.is_empty() {
-        let base = d.clean_prompt.clone().unwrap_or_else(|| route_input_for_clean(user_text, &image_paths));
-        d.clean_prompt = Some(format!("{base}{}", build_image_note(channel, &image_paths)));
     }
 
     let remote_meta = json!({
@@ -1367,6 +1420,10 @@ mod tests {
         assert!(build_image_note("wechat", &[]).is_empty());
         let note = build_image_note("wechat", &["/tmp/a.png".to_string()]);
         assert!(note.contains("微信") && note.contains("/tmp/a.png") && note.contains("Read"));
+        let merged = merge_image_paths(&["/tmp/old.png".into()], &["/tmp/new.png".into(), "/tmp/old.png".into()]);
+        assert_eq!(merged, vec!["/tmp/old.png".to_string(), "/tmp/new.png".to_string()], "合并旧澄清与新图片去重保序");
+        let route_in = format!("分析这张图{}{}", ROUTE_IMAGE_HINT_PREFIX, "/tmp/old.png]");
+        assert_eq!(strip_route_image_hint(&route_in), "分析这张图", "路由提示行从执行 clean_prompt 中剥除防重复");
     }
 
     #[test]
@@ -1387,14 +1444,16 @@ mod tests {
     #[test]
     fn pending_clarify_is_isolated_per_channel_and_chat() {
         let mut st = RemoteHubState::default();
-        upsert_peer_clarify(&mut st, PendingClarify { channel: "wechat".into(), chat_key: "u1".into(), prompt: "微信需求A".into(), project_id: None, created_at: 1000 });
-        upsert_peer_clarify(&mut st, PendingClarify { channel: "feishu".into(), chat_key: "oc_1".into(), prompt: "飞书需求B".into(), project_id: None, created_at: 1000 });
+        upsert_peer_clarify(&mut st, PendingClarify { channel: "wechat".into(), chat_key: "u1".into(), prompt: "微信需求A".into(), project_id: None, created_at: 1000, image_paths: vec!["/tmp/a.png".into()] });
+        upsert_peer_clarify(&mut st, PendingClarify { channel: "feishu".into(), chat_key: "oc_1".into(), prompt: "飞书需求B".into(), project_id: None, created_at: 1000, image_paths: Vec::new() });
         // 飞书聊天取走自己的澄清不影响微信
         assert_eq!(take_peer_clarify(&mut st, "feishu", "oc_1", 2000).unwrap().prompt, "飞书需求B");
-        assert_eq!(take_peer_clarify(&mut st, "wechat", "u1", 2100).unwrap().prompt, "微信需求A");
+        let taken = take_peer_clarify(&mut st, "wechat", "u1", 2100).unwrap();
+        assert_eq!(taken.prompt, "微信需求A");
+        assert_eq!(taken.image_paths, vec!["/tmp/a.png".to_string()], "澄清项持久化带回图片路径");
         assert!(st.pending_clarifies.is_empty());
         // 其他聊天新消息不会顺带清掉别人的 pending
-        upsert_peer_clarify(&mut st, PendingClarify { channel: "wechat".into(), chat_key: "u1".into(), prompt: "A".into(), project_id: None, created_at: 1000 });
+        upsert_peer_clarify(&mut st, PendingClarify { channel: "wechat".into(), chat_key: "u1".into(), prompt: "A".into(), project_id: None, created_at: 1000, image_paths: Vec::new() });
         assert!(take_peer_clarify(&mut st, "wechat", "u2", 2000).is_none());
         assert_eq!(st.pending_clarifies.len(), 1);
     }
