@@ -20,7 +20,7 @@
 **品牌护栏（红线，不可因改名破坏）**：
 - 主显示名 = `productName: "Flow Router"` / 窗口标题 `"Flow Router"` / `CFBundleDisplayName` 与 `CFBundleName` `"Flow Router"` / UI 左上角品牌标「Flow Router」（副标「飞流」）；
 - **不改**：数据目录 `~/.nezha`、bundle identifier `com.hanshutx.nezha`（保护 TCC 授权与钥匙串身份）、crate/库名 `nezha` 与 `nezha_lib`、内部标识 `_nezha_managed` 与 hook 事件名；安装路径仍使用 `/Applications/NeZha.app`（保护 Dock 固定项与 TCC 路径授权）。
-- **应用图标与品牌 Logo 配色（2026-12-25 用户拍板橙色鲜艳底 + 内部全白统一）**：方向 A「汇流分岔」形状不变，背景为活力橙渐变 **`#FF8E1A → #FF5500`**；**内部汇流主干、汇流圆点与三条分支流线及端点全部统一纯白 `#FFFFFF`**（单色统一、不再混深蓝或其它颜色，用户明确拍板「里面的分支都用白色的，颜色统一」）。母版 `docs/design/brand-concepts/concept-a.svg` 与 `public/fenliu-logo.svg`、`src/assets/fenliu-logo.svg` 三份 SVG 内容保持一致；`src-tauri/icons/` 下 PNG（32、128、256、512）与 `icon.icns`、`docs/images/logo.png` 均由该母版重新渲染生成，禁止回退旧蓝底。
+- **应用图标与品牌 Logo 配色（2026-12-25 用户拍板纯色橙底 + 内部全白统一）**：方向 A「汇流分岔」形状不变，**背景为纯色鲜亮橙 `#FF6A00`（不用渐变，避免 8-bit 渐变色带 banding 产生横向条纹，用户反馈渐变有很多行很奇怪后改纯色）**；**内部汇流主干、汇流圆点与三条分支流线及端点全部统一纯白 `#FFFFFF`**。SVG 母版内**禁止放 `<linearGradient>`**（前端与 Rust 品牌测试均断言纯色且无 `<linearGradient>`）。母版 `docs/design/brand-concepts/concept-a.svg` 与 `public/fenliu-logo.svg`、`src/assets/fenliu-logo.svg` 三份 SVG 内容保持一致；`src-tauri/icons/` 下 PNG（32、128、256、512）与 `icon.icns`、`docs/images/logo.png` 均由该母版重新渲染生成，禁止回退旧蓝底。
 
 **开源与密钥护栏（公开仓库红线）**：
 - 所有运行时私有配置与凭证一律落用户主目录 **`~/.nezha/`**（0600/0700），绝不写进仓库目录；项目根 `.env` 不被应用用于读取模型/微信/飞书凭证，禁止文档误导用户往 `.env` 塞密钥。

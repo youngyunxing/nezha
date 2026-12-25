@@ -34,9 +34,10 @@ describe("品牌「Flow Router（飞流）」与方向 A 换标护栏", () => {
     expect(i18nSrc).toContain(`"brand.name": "${APP_BRAND_NAME}"`);
     expect(i18nSrc).toContain(`"brand.nameEn": "${APP_BRAND_EN}"`);
 
-    expect(pubSvg).toContain("#FF8E1A");
-    expect(pubSvg).toContain("#FF5500");
+    expect(pubSvg).toContain("#FF6A00");
     expect(pubSvg).toContain("#FFFFFF");
+    expect(pubSvg).not.toContain("<linearGradient");
+    expect(pubSvg).not.toContain("#FF8E1A");
     expect(pubSvg).not.toContain("#1B2A5B");
     expect(pubSvg).not.toContain("#2D67F2");
     expect(pubSvg.trim()).toBe(srcSvg.trim());
