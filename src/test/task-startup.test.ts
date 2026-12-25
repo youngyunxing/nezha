@@ -5,6 +5,8 @@ import {
   prioritizeStartupAutoResumeTasks,
   runWithConcurrency,
   selectStartupAutoResumeTasks,
+  preserveActiveTasksOnStartup,
+  selectStartupActiveRestoreTasks,
 } from "../taskStartup";
 
 /**
@@ -164,5 +166,43 @@ describe("启动恢复并发", () => {
 
     expect(maxActive).toBe(2);
     expect(completed.sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
+  });
+});
+
+describe("重启不改变会话状态（2026-12-25 新规）", () => {
+  it("preserveActiveTasksOnStartup 不把 idle/running/awaiting_review 改写成 interrupted", () => {
+    const list = [
+      task("a", { status: "idle", updatedAt: 100 }),
+      task("b", { status: "running", updatedAt: 200 }),
+      task("c", { status: "awaiting_review", updatedAt: 300 }),
+      task("d", { status: "done", updatedAt: 400 }),
+    ];
+    const { tasks } = preserveActiveTasksOnStartup(list, new Set());
+    expect(tasks.map((t) => t.status)).toEqual(["idle", "running", "awaiting_review", "done"]);
+    expect(tasks.map((t) => t.updatedAt)).toEqual([100, 200, 300, 400]);
+  });
+
+  it("selectStartupActiveRestoreTasks 恢复活跃状态到原状态、跳过非活跃与有活子进程、running 带续跑提示", () => {
+    const proj = { id: "p1", name: "P", path: "/tmp/p", lastOpenedAt: 1 };
+    const list = [
+      task("idle-1", { projectId: "p1", status: "idle" }),
+      task("rev-1", { projectId: "p1", status: "awaiting_review" }),
+      task("run-1", { projectId: "p1", status: "running" }),
+      task("ir-1", { projectId: "p1", status: "input_required" }),
+      task("done-1", { projectId: "p1", status: "done" }),
+      task("fail-1", { projectId: "p1", status: "failed" }),
+      task("live-1", { projectId: "p1", status: "idle" }),
+    ].map((t) => ({ ...t, claudeSessionId: `sid-${t.id}`, claudeSessionPath: `/tmp/${t.id}.jsonl` }));
+
+    const items = selectStartupActiveRestoreTasks(list, [proj], new Set(["live-1"]));
+    const ids = items.map((i) => i.task.id);
+    expect(ids).toEqual(["idle-1", "rev-1", "run-1", "ir-1"]);
+    expect(items.find((i) => i.task.id === "idle-1")?.targetStatus).toBe("idle");
+    expect(items.find((i) => i.task.id === "idle-1")?.continuePrompt).toBeNull();
+    expect(items.find((i) => i.task.id === "rev-1")?.targetStatus).toBe("awaiting_review");
+    expect(items.find((i) => i.task.id === "rev-1")?.continuePrompt).toBeNull();
+    expect(items.find((i) => i.task.id === "run-1")?.targetStatus).toBe("running");
+    expect(items.find((i) => i.task.id === "run-1")?.continuePrompt).toBeTruthy();
+    expect(items.find((i) => i.task.id === "ir-1")?.targetStatus).toBe("idle");
   });
 });

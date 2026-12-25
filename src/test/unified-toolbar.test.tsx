@@ -32,7 +32,10 @@ describe("右侧工具栏「统一会话」入口位置与默认面板", () => {
     expect(clicked).toEqual(["unified"]);
 
     render(<HookHarness />);
-    expect(screen.getByTestId("cur-panel").textContent).toBe("files");
+    // 重启或首次打开默认显示统一入口（unified），而不是文件浏览器
+    expect(screen.getByTestId("cur-panel").textContent).toBe("unified");
+    fireEvent.click(screen.getByRole("button", { name: "关闭切换" }));
+    expect(screen.getByTestId("cur-panel").textContent).toBe("none");
     fireEvent.click(screen.getByRole("button", { name: "打开统一会话" }));
     expect(screen.getByTestId("cur-panel").textContent).toBe("unified");
   });

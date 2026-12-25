@@ -76,9 +76,23 @@ fn has_task_session(app: &AppHandle, task_id: &str) -> bool {
 }
 
 /// 任务结束后，等待会话注册完成，最长等待 500ms。
+static APP_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 标记桌面应用正在正常退出（区别于任务自身崩溃/完成退出），用于保留退出前任务状态不被改写。
+pub(crate) fn mark_app_exiting() {
+    APP_EXITING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn is_app_exiting() -> bool {
+    APP_EXITING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn wait_for_session(app: &AppHandle, task_id: &str) {
     let deadline = Instant::now() + SESSION_WAIT_MAX;
     while Instant::now() < deadline {
+        if is_app_exiting() {
+            return;
+        }
         if has_task_session(app, task_id) {
             return;
         }
@@ -192,6 +206,12 @@ fn finalize_task_exit(
     }
 
     crate::capability::bindings::cleanup_task_mount_production(task_id);
+
+    if is_app_exiting() {
+        // 正常退出桌面 App（非任务崩溃/完成）：不改写磁盘任务 status、不发 task-status / task.finished，
+        // 保留退出前原状态，重启后由前端静默 --resume 按原状态接回（用户口径：重启不改变会话状态）。
+        return;
+    }
 
     if is_cancelled {
         let _ = fs::remove_dir_all(task_attachments_dir(project_path, task_id));

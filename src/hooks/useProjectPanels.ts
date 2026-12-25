@@ -27,8 +27,8 @@ export function useProjectPanels(options?: {
   sessionColorKey?: string | null;
 }) {
   const sessionColorKey = options?.sessionColorKey ?? null;
-  // 默认展开文件浏览器；点同一图标可收起，点其他图标切到对应面板。
-  const [rightPanel, setRightPanel] = useState<RightPanel>("files");
+  // 默认展开右侧「统一会话」入口面板（重启或首次打开都默认显示统一入口）；点同一图标可收起，点其他图标切到对应面板。
+  const [rightPanel, setRightPanel] = useState<RightPanel>("unified");
   const [openFilesState, setOpenFilesState] = useState<{
     tabs: OpenFileTab[];
     activePath: string | null;
@@ -48,7 +48,7 @@ export function useProjectPanels(options?: {
   // 标签颜色：只存用户手挑过的，自动配色按 key 现算（见 mainTabs.ts）
   const [colorOverrides, setColorOverrides] =
     useState<Record<string, ProjectAvatarColor>>(loadTabColorOverrides);
-  const [rightPanelWidth, setRightPanelWidth] = useState(280);
+  const [rightPanelWidth, setRightPanelWidth] = useState(400);
   const rightPanelWidthRef = useRef(rightPanelWidth);
   rightPanelWidthRef.current = rightPanelWidth;
 

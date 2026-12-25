@@ -682,6 +682,7 @@ export function ProjectPage({
                   projects={allProjects.length > 0 ? allProjects : [project]}
                   onOpenTarget={(t) => onOpenUnifiedRecord?.(t)}
                   onClosePanel={() => handleTogglePanel("unified")}
+                  active={visible}
                 />
               </ErrorBoundary>
             </div>

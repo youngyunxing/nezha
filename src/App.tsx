@@ -85,9 +85,10 @@ import { ProjectDrawer } from "./components/ProjectDrawer";
 import { isVisibleTask, softDeleteTasks } from "./taskDeletion";
 import {
   normalizeInterruptedTasksOnStartup,
+  preserveActiveTasksOnStartup,
   prioritizeStartupAutoResumeTasks,
   runWithConcurrency,
-  selectStartupAutoResumeTasks,
+  selectStartupActiveRestoreTasks,
 } from "./taskStartup";
 import { applyTaskStatusChange } from "./taskStatus";
 import {
@@ -760,61 +761,34 @@ function App() {
       });
       const activeTaskIds = new Set(await invoke<string[]>("get_active_task_ids"));
       const rawTasks = chunks.flat();
-      const { tasks: loadedTasks, changedProjectIds } = normalizeInterruptedTasksOnStartup(
-        rawTasks,
-        activeTaskIds,
-      );
+      // 重启不改变会话状态（2026-12-25 用户口径）：退出时后端 APP_EXITING 已保留磁盘原 status；
+      // 启动时不再改写为 interrupted，对退出前活跃的任务静默 --resume 接回进程并落回原状态。
+      const { tasks: loadedTasks, changedProjectIds } = preserveActiveTasksOnStartup(rawTasks, activeTaskIds);
+      const startupRestore = selectStartupActiveRestoreTasks(loadedTasks, loadedProjects, activeTaskIds);
 
-      // 异常中断自动恢复：状态是「异常中断」（interrupted）的任务在启动时直接 --resume
-      // 接回去，不用用户逐个点「恢复」。它涵盖两种来源：
-      // - 上次还跑着、被崩溃 / 强退 / 断电带走的（上面那次归一化刚标上 interrupted）；
-      // - 更早就已经是「异常中断」、一直没去管的。
-      //
-      // 三条刻意的克制：
-      // - 有活子进程的不在这里抢，交给「重连」路径（否则会起第二个 claude）；
-      //   纯终端没有会话可 resume，但同样自动重开一个 shell（屏幕由落盘记录回放）；
-      // - 必须有 transcript 路径：只有 id 没有路径的多半是刚建好就被带走的，会话文件还没
-      //   生成，--resume 必然失败，跳过留给用户手动处理；
-      // - 不想被自动恢复就取消它（cancelled 不在恢复范围内）。
-      // 另外不动 updatedAt：任务列表按它排序，改成 now 会让恢复回来的任务全跳到最前面，
-      // 而这里要的是与中断前一致的顺序。
-      // 判据（含「已删除的一律不续」）集中在 selectStartupAutoResumeTasks 里，有测试钉着。
-      const autoResume = selectStartupAutoResumeTasks(loadedTasks, loadedProjects, activeTaskIds);
-
-      const resumedIds = new Set(autoResume.map((item) => item.task.id));
-      startupResumedTaskIdsRef.current = new Set(resumedIds);
+      const restoredIds = new Set(startupRestore.map((item) => item.task.id));
+      startupResumedTaskIdsRef.current = new Set(restoredIds);
       const nextTasks = loadedTasks.map((task) =>
-        resumedIds.has(task.id)
+        restoredIds.has(task.id)
           ? {
               ...task,
               status: "pending" as TaskStatus,
               processAlive: undefined,
-              attentionRequestedAt: undefined,
             }
           : task,
       );
-      // 先把要恢复的终端屏幕备进输出缓冲区，再让任务转 pending —— 面板一变成 pending
-      // 就会挂载并读一次缓冲区，预塞晚于挂载就永远画不出来（重启后纯终端记录丢失就是这么来的）。
-      for (const item of autoResume) {
+      for (const item of startupRestore) {
         tm.resetTaskTerminal(item.task.id);
         await seedScreenBeforeRestore(item.task);
       }
 
       setTasks(nextTasks);
-
       const touchedProjectIds = new Set(changedProjectIds);
-      autoResume.forEach((item) => touchedProjectIds.add(item.task.projectId));
+      startupRestore.forEach((item) => touchedProjectIds.add(item.task.projectId));
       touchedProjectIds.forEach((projectId) => {
         persistProjectTasksQuietly(projectId, nextTasks);
       });
 
-      // 没有首页了：启动要直接落到某个项目，优先级从高到低——
-      //   ① 上次正在看的那个项目。用户口径：「我在看 A 项目的 task，恢复时也在这个界面」。
-      //      落到这个项目之后，具体看哪条会话由 project-views 里的记录决定（deriveProjectView），
-      //      所以连着项目和会话一起回来了。
-      //   ② 有活跃会话的第一个项目 —— 老行为，兜住「没存档 / 存档里的项目被删了」。
-      //   ③ 最近打开过的项目。
-      // 只设内存状态，不碰 lastOpenedAt，否则每次启动都会重写一遍 projects.json。
       const lastViewedProjectId = localStorage.getItem(ACTIVE_PROJECT_KEY);
       const startProject =
         projectsForState.find((project) => project.id === lastViewedProjectId) ??
@@ -831,28 +805,53 @@ function App() {
       if (startProject && startView) {
         setActiveProject(startProject);
         mountProject(startProject.id);
-        // 落成显式状态：既是本次运行的 sticky 视图，也会被写进持久化。
         updateProjectView(startProject.id, startView);
       }
 
-      // 全部任务仍会恢复，但当前屏幕要看的会话必须最先回来；后台任务继续单路排队，
-      // 不让几十个 CLI 同时读会话和重画首屏。
       const resumeQueue = prioritizeStartupAutoResumeTasks(
-        autoResume,
+        startupRestore.map((item) => ({ task: item.task, project: item.project, sessionId: item.sessionId })),
         startView?.selectedTaskId,
         startProject?.id,
       );
+      const restoreById = new Map(startupRestore.map((item) => [item.task.id, item]));
+      const restoredStatuses = new Map<string, { status: TaskStatus; attentionRequestedAt?: number }>();
       await runWithConcurrency(resumeQueue, 1, async ({ task, project, sessionId }) => {
-        const pendingTask = {
-          ...task,
-          status: "pending" as TaskStatus,
-          attentionRequestedAt: undefined,
-        };
+        const meta = restoreById.get(task.id);
+        if (!meta) return;
+        const pendingTask = { ...task, status: "pending" as TaskStatus, attentionRequestedAt: undefined };
         const started = sessionId
-          ? await invokeResumeTask(pendingTask, project, sessionId)
+          ? await invokeResumeTask(pendingTask, project, sessionId, meta.continuePrompt ?? undefined)
           : await invokeRunTask(pendingTask, task.worktreePath ?? project.path, []);
         if (started) await tm.waitForTerminalQuiet(task.id);
+        if (!meta.continuePrompt) {
+          restoredStatuses.set(task.id, {
+            status: started ? meta.targetStatus : "idle",
+            attentionRequestedAt: meta.targetStatus === "awaiting_review" ? task.attentionRequestedAt : undefined,
+          });
+        } else if (!started) {
+          restoredStatuses.set(task.id, { status: "idle" });
+        }
       });
+
+      if (restoredStatuses.size > 0) {
+        setTasks((prev) => {
+          const next = prev.map((t) => {
+            const rs = restoredStatuses.get(t.id);
+            if (!rs) return t;
+            const orig = restoreById.get(t.id)?.task;
+            return {
+              ...t,
+              status: rs.status,
+              attentionRequestedAt: rs.attentionRequestedAt,
+              updatedAt: orig?.updatedAt ?? t.updatedAt,
+            };
+          });
+          touchedProjectIds.forEach((projectId) => {
+            persistProjectTasksQuietly(projectId, next);
+          });
+          return next;
+        });
+      }
     }
 
     init().catch(console.error);

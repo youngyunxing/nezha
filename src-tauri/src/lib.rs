@@ -372,6 +372,7 @@ pub fn run() {
             // 父进程退出不会带走它们——不清理就会留下孤儿 claude 继续占用
             // CPU 和 API 额度。
             if let tauri::RunEvent::Exit = event {
+                crate::pty::mark_app_exiting();
                 crate::feishu::shutdown();
                 app_handle.state::<TaskManager>().kill_all_children();
                 crate::telemetry::flush_and_shutdown(std::time::Duration::from_secs(2));

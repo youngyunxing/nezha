@@ -52,12 +52,14 @@ export function UnifiedSessionPanel({
   projects,
   onOpenTarget,
   onClosePanel,
+  active = true,
 }: {
   dispatcher: DispatcherApi;
   tasks: Task[];
   projects: Project[];
   onOpenTarget: (target: UnifiedSessionOpenTarget) => void;
   onClosePanel?: () => void;
+  active?: boolean;
 }) {
   const {
     draft,
@@ -78,9 +80,13 @@ export function UnifiedSessionPanel({
   const [records, setRecords] = useState<UnifiedSessionRecord[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
+  const initialFocusEnabledRef = useRef(active);
+
   useEffect(() => {
     aliveRef.current = true;
-    taRef.current?.focus();
+    if (initialFocusEnabledRef.current) {
+      taRef.current?.focus();
+    }
     return () => {
       aliveRef.current = false;
     };

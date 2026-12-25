@@ -127,3 +127,69 @@ export async function runWithConcurrency<T>(
   });
   await Promise.all(lanes);
 }
+
+/**
+ * 2026-12-25 用户拍板「重启不改变会话状态，原来活跃的重启后还是活跃的，不要关掉」：
+ * 启动时不再把活动态改写成 interrupted；原状态原样保留（有活子进程只更新 processAlive 标记）。
+ */
+export function preserveActiveTasksOnStartup(
+  tasks: Task[],
+  activeTaskIds: ReadonlySet<string>,
+): { tasks: Task[]; changedProjectIds: Set<string> } {
+  const changedProjectIds = new Set<string>();
+  const next = tasks.map((task) => {
+    const live = activeTaskIds.has(task.id);
+    if (live && task.processAlive !== true) {
+      changedProjectIds.add(task.projectId);
+      return { ...task, processAlive: true };
+    }
+    return task;
+  });
+  return { tasks: next, changedProjectIds };
+}
+
+export interface StartupActiveRestoreCandidate {
+  task: Task;
+  project: Project;
+  sessionId: string | null;
+  /** 恢复完成后落回的目标状态（与退出前一致；input_required 例外落 idle 防队列死锁） */
+  targetStatus: TaskStatus;
+  /** 仅原状态 running/pending 时带一段续跑提示把被打断的轮次继续跑完；其余为 null（不发新输入、0 额外模型轮次） */
+  continuePrompt: string | null;
+}
+
+/** 选出重启前处于活跃状态、且当前无活子进程、需要静默 --resume 接回的任务。 */
+export function selectStartupActiveRestoreTasks(
+  tasks: readonly Task[],
+  projects: readonly Project[],
+  activeTaskIds: ReadonlySet<string>,
+): StartupActiveRestoreCandidate[] {
+  const out: StartupActiveRestoreCandidate[] = [];
+  for (const task of tasks) {
+    if (!isVisibleTask(task)) continue;
+    if (activeTaskIds.has(task.id)) continue;
+    if (!isActiveTaskStatus(task.status)) continue;
+    const project = projects.find((p) => p.id === task.projectId);
+    if (!project) continue;
+
+    if (task.agent === "shell") {
+      out.push({ task, project, sessionId: null, targetStatus: "idle", continuePrompt: null });
+      continue;
+    }
+    const sessionId = taskSessionId(task);
+    const sessionPath = taskSessionPath(task);
+    if (!sessionId || !sessionPath) continue;
+
+    const wasWorking = task.status === "running" || task.status === "pending";
+    const targetStatus: TaskStatus = wasWorking
+      ? "running"
+      : task.status === "awaiting_review"
+        ? "awaiting_review"
+        : "idle";
+    const continuePrompt = wasWorking
+      ? "（桌面应用刚重启导致上一轮执行被打断，请基于当前工作区已有进度继续完成剩余部分，不要重复已经完成的修改。）"
+      : null;
+    out.push({ task, project, sessionId, targetStatus, continuePrompt });
+  }
+  return out;
+}
