@@ -342,6 +342,7 @@ pub fn run() {
             capability::generate::capability_generate_skill,
             collab::collab_get_config,
             collab::collab_run_planner,
+            collab::collab_steer_decide,
             collab::collab_run_reviewer,
             collab::collab_get_session_usage,
             collab::collab_task_progress_signals,

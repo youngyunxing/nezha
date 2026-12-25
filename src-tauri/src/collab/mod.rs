@@ -866,6 +866,238 @@ pub async fn collab_run_planner(
     parse_plan_output(out.structured.as_ref(), &out.text, cap_sub, model_label)
 }
 
+// ── 协同总入口「总控裁决」：把用户自然语言意图翻译成对目标子 Agent 的分派指令（只做分析，不碰 PTY） ──
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabSteerWorkerBrief {
+    pub task_id: String,
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub latest_reply_excerpt: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabSteerInput {
+    pub objective: String,
+    pub instruction: String,
+    #[serde(default)]
+    pub plan_summary: String,
+    pub project_root: String,
+    #[serde(default)]
+    pub workers: Vec<CollabSteerWorkerBrief>,
+    #[serde(default)]
+    pub allowed_task_ids: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabSteerAction {
+    pub target_task_id: String,
+    pub instruction: String,
+    pub urgency: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabSteerDecision {
+    pub reply_to_user: String,
+    pub actions: Vec<CollabSteerAction>,
+}
+
+fn clean_block(s: &str, max: usize) -> String {
+    let filtered: String = s
+        .chars()
+        .filter(|c| (!c.is_control() || *c == '\n' || *c == '\t') && !matches!(c, '\u{200b}' | '\u{202a}'..='\u{202e}'))
+        .collect();
+    let redacted = crate::telemetry::redact::redact_text(&filtered);
+    truncate_chars(redacted.trim(), max).0
+}
+
+fn steer_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "replyToUser": { "type": "string" },
+            "actions": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "targetTaskId": { "type": "string" },
+                        "instruction": { "type": "string" },
+                        "urgency": { "type": "string", "enum": ["checkpoint", "now"] }
+                    },
+                    "required": ["targetTaskId", "instruction", "urgency"]
+                }
+            }
+        },
+        "required": ["replyToUser", "actions"]
+    })
+}
+
+/// 纯函数：解析并净化总控裁决输出。
+/// - 只保留 `allowed_task_ids` 白名单内的 targetTaskId（`"all"`/`"*"` 展开为全部白名单任务），幻觉 id 直接丢弃；
+/// - 同一目标任务去重合并指令（急话 `now` 优先级最高）；urgency 非 `"now"` 一律收敛为 `"checkpoint"`（温和安全默认）。
+pub(crate) fn parse_and_sanitize_steer(
+    structured: Option<&Value>,
+    text: &str,
+    allowed_task_ids: &[String],
+) -> Result<CollabSteerDecision, String> {
+    let v = parse_loose_object(structured, text).ok_or_else(|| "总控裁决未输出合法 JSON 对象".to_string())?;
+    let allowed: Vec<String> = allowed_task_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_allowed = |tid: &str| allowed.iter().any(|a| a == tid);
+
+    let reply_to_user = v
+        .get("replyToUser")
+        .and_then(Value::as_str)
+        .map(|s| clean_block(s, 1600))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "我已收到你的要求。".to_string());
+
+    let mut actions: Vec<CollabSteerAction> = Vec::new();
+    if let Some(arr) = v.get("actions").and_then(Value::as_array) {
+        for item in arr.iter().take(12) {
+            let Some(obj) = item.as_object() else { continue };
+            let raw_tid = obj.get("targetTaskId").and_then(Value::as_str).unwrap_or("").trim();
+            let ins = obj
+                .get("instruction")
+                .and_then(Value::as_str)
+                .map(|s| clean_block(s, 4000))
+                .unwrap_or_default();
+            if ins.is_empty() || raw_tid.is_empty() {
+                continue;
+            }
+            let urg_raw = obj.get("urgency").and_then(Value::as_str).unwrap_or("checkpoint").trim().to_lowercase();
+            let urgency = if urg_raw == "now" { "now" } else { "checkpoint" }.to_string();
+
+            let targets: Vec<String> = if raw_tid == "all" || raw_tid == "*" {
+                allowed.clone()
+            } else if is_allowed(raw_tid) {
+                vec![raw_tid.to_string()]
+            } else {
+                vec![]
+            };
+            for tid in targets {
+                if let Some(existing) = actions.iter_mut().find(|a| a.target_task_id == tid) {
+                    if !existing.instruction.contains(&ins) {
+                        existing.instruction = truncate_chars(&format!("{}\n{}", existing.instruction, ins), 4000).0;
+                    }
+                    if urgency == "now" {
+                        existing.urgency = "now".to_string();
+                    }
+                } else {
+                    actions.push(CollabSteerAction { target_task_id: tid, instruction: ins.clone(), urgency: urgency.clone() });
+                }
+            }
+        }
+    }
+    actions.truncate(8);
+    Ok(CollabSteerDecision { reply_to_user, actions })
+}
+
+fn build_steer_prompt(input: &CollabSteerInput) -> String {
+    let allowed_str = if input.allowed_task_ids.is_empty() {
+        "（当前还没有已启动的子 Agent taskId 可选，actions 请返回空数组）".to_string()
+    } else {
+        input.allowed_task_ids.join(", ")
+    };
+    let mut w_lines = String::new();
+    for w in input.workers.iter().take(8) {
+        let name = clean_line(&w.name, 80);
+        let st = clean_line(&w.status, 30);
+        let excerpt = clean_block(&w.latest_reply_excerpt, 500);
+        w_lines.push_str(&format!(
+            "- taskId={} | 名称={} | 状态={} | 最近回复摘要={}\n",
+            clean_line(&w.task_id, 60),
+            if name.is_empty() { "未命名" } else { &name },
+            st,
+            if excerpt.is_empty() { "暂无摘要".to_string() } else { excerpt }
+        ));
+    }
+    if w_lines.is_empty() {
+        w_lines.push_str("（子 Agent 尚未启动）\n");
+    }
+    let objective = clean_block(&input.objective, 1500);
+    let plan = clean_block(&input.plan_summary, 1500);
+    let instruction = clean_block(&input.instruction, 4000);
+    format!(
+        "你是「协同总控」的意图裁决器。用户正在跟协同总入口对话，你负责把用户的话翻译成给子 Agent（Worker/Executor，各自在独立 git worktree 写代码）的精准分派。\n\
+         规则：\n\
+         1. 输出 JSON：replyToUser（给用户看的中文说明）、actions（数组，每项含 targetTaskId、instruction、urgency）。\n\
+         2. targetTaskId 只能严格使用给定白名单中的 id，或字面量 \"all\"（表示所有子 Agent），绝不编造 id。\n\
+         3. urgency 默认一律用 \"checkpoint\"（温和纠偏：编排器会等目标子任务当前这一轮说完再写入，不打断代码）。只有用户明确要求「立刻停 / 马上改 / 打断 / 现在就停 / 别跑了」时才填 \"now\"。\n\
+         4. 如果用户只是问进度、问状态、问计划等咨询问题（不需要给子 Agent 下达新工作指令）：actions 返回空数组 []，并在 replyToUser 里根据下方各子 Agent 最近回复摘要如实回答（摘要里没有的信息不要编造）。\n\
+         5. 如果需要调整子 Agent 行为、改变优先级或暂停某方向后续工作（例如「发布那块先别跑」→ 给对应子任务的 instruction 写清「完成最小必要收尾后停下待命，不再推进发布联调，等下一步通知」），在 actions 里给出具体可执行的指令（把用户意图说明白、带必要背景，不要只丢一句指代不清的原话）。replyToUser 里用简短清楚的几点告诉用户你的调整安排。\n\n\
+         【协同原始目标】\n{objective}\n\n\
+         【当前计划摘要】\n{plan}\n\n\
+         【可选子 Agent 白名单 taskId】\n{allowed_str}\n\n\
+         【各子 Agent 实时状态与最近回复摘要】\n{w_lines}\n\
+         【用户刚对总入口说的话】\n{instruction}\n"
+    )
+}
+
+#[tauri::command]
+pub async fn collab_steer_decide(run_id: String, input: CollabSteerInput) -> Result<CollabSteerDecision, String> {
+    validate_id_component(&run_id)?;
+    if !store::valid_run_id(&run_id) {
+        return Err("runId 格式不合法".to_string());
+    }
+    if input.instruction.trim().is_empty() || input.instruction.chars().count() > 4000 {
+        return Err("总入口指令为空或过长（≤4000 字）".to_string());
+    }
+    let root_canon = Path::new(&input.project_root)
+        .canonicalize()
+        .map_err(|e| format!("项目目录无效：{e}"))?;
+
+    let (model_arg, model_base_id) = tokio::task::spawn_blocking(|| {
+        let f = crate::model_provider::load_models_internal();
+        if let Some(p) = resolve_profile_for_role(&f.policy, "planner", &f.profiles, None) {
+            let cli = model_cli_arg(&p);
+            let base = p.id.clone();
+            (cli, Some(base))
+        } else {
+            (crate::model_provider::cli_arg_for_model_id(&f.policy.tiers.deep, &f.profiles), Some("deep".to_string()))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    crate::telemetry::emit(
+        "model.routed",
+        None,
+        None,
+        None,
+        "collab",
+        json!({ "reason": "job", "role": "planner", "modelId": model_base_id, "modelTier": "deep", "jobKind": "collab_steer" }),
+    );
+
+    let prompt = build_steer_prompt(&input);
+    let out = run_headless_assist(HeadlessAssistOpts {
+        agent: "claude".to_string(),
+        project_path: root_canon.to_string_lossy().into_owned(),
+        prompt,
+        model: model_arg,
+        timeout: Duration::from_secs(180),
+        json_schema: Some(steer_schema()),
+        output_json: true,
+        max_budget_usd: Some(1.0),
+    })
+    .await?;
+
+    if out.is_error {
+        return Err(format!("总控分析调用返回错误：{}", truncate_chars(&out.text, 160).0));
+    }
+    parse_and_sanitize_steer(out.structured.as_ref(), &out.text, &input.allowed_task_ids)
+}
+
 #[tauri::command]
 pub async fn collab_run_reviewer(
     run_id: String,
@@ -1488,5 +1720,56 @@ mod tests {
 
     fn compute_effective_pass_public_check(review: &CollabReview) -> bool {
         policy::compute_effective_pass(&review.verdict, &review.findings)
+    }
+}
+
+#[cfg(test)]
+mod steer_tests {
+    use super::*;
+
+    #[test]
+    fn steer_parser_filters_hallucinated_ids_expands_all_and_defaults_checkpoint() {
+        let allowed = vec!["t1".to_string(), "t2".to_string()];
+        let raw = json!({
+            "replyToUser": "收到，已安排图文优先，发布先收尾待命。",
+            "actions": [
+                { "targetTaskId": "hallucinated-id", "instruction": "不应写入", "urgency": "now" },
+                { "targetTaskId": "t1", "instruction": "优先打磨图文卡片排版", "urgency": "checkpoint" },
+                { "targetTaskId": "t1", "instruction": "注意移动端宽度适配", "urgency": "now" },
+                { "targetTaskId": "t2", "instruction": "完成最小收尾后停下待命", "urgency": "unexpected-value" }
+            ]
+        });
+        let d = parse_and_sanitize_steer(Some(&raw), "", &allowed).unwrap();
+        assert_eq!(d.actions.len(), 2, "幻觉 taskId 被剔除且同目标合并为 1 条");
+        assert_eq!(d.actions[0].target_task_id, "t1");
+        assert!(d.actions[0].instruction.contains("优先打磨") && d.actions[0].instruction.contains("移动端宽度"));
+        assert_eq!(d.actions[0].urgency, "now", "任一 now 合并后保持急话");
+        assert_eq!(d.actions[1].urgency, "checkpoint", "未知 urgency 收敛为温和 checkpoint");
+
+        // "all" 展开到全部白名单
+        let raw_all = json!({
+            "replyToUser": "全部同步",
+            "actions": [{ "targetTaskId": "all", "instruction": "统一检查类型错误", "urgency": "checkpoint" }]
+        });
+        let d_all = parse_and_sanitize_steer(Some(&raw_all), "", &allowed).unwrap();
+        assert_eq!(d_all.actions.len(), 2);
+        assert_eq!(d_all.actions[0].target_task_id, "t1");
+        assert_eq!(d_all.actions[1].target_task_id, "t2");
+    }
+
+    #[test]
+    fn steer_parser_supports_pure_qa_empty_actions_and_strips_control_chars() {
+        let raw = json!({
+            "replyToUser": "目前截图采集在跑第 2 张，\u{0000}排版已写好一半。",
+            "actions": []
+        });
+        let d = parse_and_sanitize_steer(Some(&raw), &serde_json::to_string(&raw).unwrap(), &["t1".into()]).unwrap();
+        assert!(d.actions.is_empty());
+        assert!(!d.reply_to_user.contains('\u{0}'));
+        assert!(d.reply_to_user.contains("截图采集"));
+        // 空回复给兜底文案
+        let empty = json!({ "replyToUser": "  ", "actions": [] });
+        let d2 = parse_and_sanitize_steer(Some(&empty), "", &[]).unwrap();
+        assert!(!d2.reply_to_user.is_empty());
     }
 }
