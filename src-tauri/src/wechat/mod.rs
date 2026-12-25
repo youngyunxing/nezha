@@ -4,6 +4,7 @@
 //! token 只发官方 `*.weixin.qq.com` 域名且禁重定向，0600 私有落盘，绝不写日志或前端 DTO。
 
 pub(crate) mod crypto;
+pub(crate) mod media;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;

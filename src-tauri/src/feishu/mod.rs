@@ -7,6 +7,7 @@
 
 pub(crate) mod cards;
 pub(crate) mod config;
+pub(crate) mod media;
 pub(crate) mod model;
 pub(crate) mod pb;
 pub(crate) mod ws;
@@ -1597,6 +1598,30 @@ pub(crate) async fn send_feishu_text_for_hub(chat_id: &str, text: &str) -> Resul
         }
     };
     ws::send_text_message(&cfg, chat_id, text).await
+}
+
+/// 供 `flow-tool` CLI / 工具调用：把本地图片或文件上传到飞书并作为原生图片/文件消息发出（非卡片，不需要卡片回调）。
+/// `receive_id_type` 仅允许 `"chat_id"` 或 `"open_id"`（发给本人 `open_id` 会自动落到与该机器人的单聊）。
+pub(crate) async fn send_feishu_media_for_tool(
+    receive_id_type: &str,
+    receive_id: &str,
+    file_path: &str,
+    caption: Option<&str>,
+) -> Result<String, String> {
+    let mut cfg = config::feishu_dir_prod().map(|d| config::load_config_in(&d)).unwrap_or_default();
+    if cfg.app_id.trim().is_empty() {
+        cfg = rt().lock().config_cache.clone();
+    }
+    if cfg.app_id.trim().is_empty() || cfg.app_secret.trim().is_empty() {
+        return Err("飞书 App ID / App Secret 未配置（请在 设置 → 远程入口 配置飞书）".into());
+    }
+    media::send_media_to(&cfg, receive_id_type, receive_id, file_path, caption).await
+}
+
+/// 本人默认飞书 open_id（白名单锁定用户第一个，用于 `flow-tool` 默认发本人私聊）。
+pub(crate) fn default_self_feishu_open_id() -> Option<String> {
+    let cfg = config::feishu_dir_prod().map(|d| config::load_config_in(&d)).unwrap_or_default();
+    cfg.allowed_user_open_ids.into_iter().find(|s| !s.trim().is_empty())
 }
 
 /// 供统一远程入口中枢下载飞书消息图片字节。

@@ -18,7 +18,7 @@ use super::model::{
     TenantToken,
 };
 
-fn http_client() -> Result<&'static reqwest::Client, String> {
+pub(crate) fn http_client() -> Result<&'static reqwest::Client, String> {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
     if let Some(c) = C.get() {
         return Ok(c);
@@ -84,7 +84,7 @@ pub(crate) async fn fetch_tenant_token(cfg: &FeishuConfig) -> Result<TenantToken
     parse_tenant_token_response(&text)
 }
 
-fn is_token_invalid_code(code: i64) -> bool {
+pub(crate) fn is_token_invalid_code(code: i64) -> bool {
     matches!(code, 99_991_661 | 99_991_662 | 99_991_663)
 }
 
@@ -157,7 +157,7 @@ async fn get_token_direct(cfg: &FeishuConfig) -> Result<String, String> {
     super::get_cached_token(cfg, false).await
 }
 
-async fn post_im_card(url: String, body: Value, token: &str) -> Result<(String, i64), (i64, String)> {
+pub(crate) async fn post_im_card(url: String, body: Value, token: &str) -> Result<(String, i64), (i64, String)> {
     let resp = match http_client() {
         Ok(c) => c
             .post(&url)

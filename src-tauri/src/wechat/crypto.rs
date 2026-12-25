@@ -161,12 +161,99 @@ pub(crate) fn aes128_ecb_decrypt_pkcs7(data: &[u8], key: &[u8]) -> Result<Vec<u8
     pkcs7_unpad(&out, 16)
 }
 
+fn sub_bytes(s: &mut [u8; 16]) {
+    for b in s.iter_mut() {
+        *b = SBOX[*b as usize];
+    }
+}
+
+fn shift_rows(s: &mut [u8; 16]) {
+    let old = *s;
+    // 状态按列主序排列 s[4*c+r]；第 r 行左移 r 位：new[4*c+r] = old[4*((c+r)%4)+r]
+    for r in 0..4 {
+        for c in 0..4 {
+            s[4 * c + r] = old[4 * ((c + r) % 4) + r];
+        }
+    }
+}
+
+fn mix_columns(s: &mut [u8; 16]) {
+    for c in 0..4 {
+        let i = 4 * c;
+        let a0 = s[i];
+        let a1 = s[i + 1];
+        let a2 = s[i + 2];
+        let a3 = s[i + 3];
+        s[i] = gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3;
+        s[i + 1] = a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3;
+        s[i + 2] = a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3);
+        s[i + 3] = gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2);
+    }
+}
+
+pub(crate) fn aes128_encrypt_block(block: &[u8; 16], key: &[u8; 16]) -> [u8; 16] {
+    let w = expand_key(key);
+    let mut s = *block;
+    add_round_key(&mut s, &w, 0);
+    for round in 1..=9 {
+        sub_bytes(&mut s);
+        shift_rows(&mut s);
+        mix_columns(&mut s);
+        add_round_key(&mut s, &w, round);
+    }
+    sub_bytes(&mut s);
+    shift_rows(&mut s);
+    add_round_key(&mut s, &w, 10);
+    s
+}
+
+pub(crate) fn pkcs7_pad(data: &[u8], block_size: usize) -> Vec<u8> {
+    let pad_len = block_size - (data.len() % block_size);
+    let mut out = Vec::with_capacity(data.len() + pad_len);
+    out.extend_from_slice(data);
+    out.resize(data.len() + pad_len, pad_len as u8);
+    out
+}
+
+pub(crate) fn aes128_ecb_encrypt_pkcs7(data: &[u8], key: &[u8]) -> Result<Vec<u8>, String> {
+    if key.len() != 16 {
+        return Err(format!("AES key 长度必须为 16 字节，收到 {}", key.len()));
+    }
+    let key_arr: [u8; 16] = key.try_into().map_err(|_| "key 转换失败".to_string())?;
+    let padded = pkcs7_pad(data, 16);
+    let mut out = Vec::with_capacity(padded.len());
+    for chunk in padded.chunks_exact(16) {
+        let block: &[u8; 16] = chunk.try_into().map_err(|_| "块切片失败".to_string())?;
+        out.extend_from_slice(&aes128_encrypt_block(block, &key_arr));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn fips197_official_aes128_vector_encrypts_exactly_and_roundtrips() {
+        let key: [u8; 16] = hex("000102030405060708090a0b0c0d0e0f").try_into().unwrap();
+        let plain_block: [u8; 16] = hex("00112233445566778899aabbccddeeff").try_into().unwrap();
+        let expected_cipher = hex("69c4e0d86a7b0430d8cdb78070b4c55a");
+        let enc = aes128_encrypt_block(&plain_block, &key);
+        assert_eq!(&enc[..], &expected_cipher[..], "FIPS-197 AES-128 block encrypt must match official vector");
+
+        // 多组非整块长度（含 0、1、15、16、17、1024 字节）加密→解密往返完全一致
+        for len in [0usize, 1, 15, 16, 17, 63, 1024] {
+            let data: Vec<u8> = (0..len).map(|i| ((i * 37) % 251) as u8).collect();
+            let cipher = aes128_ecb_encrypt_pkcs7(&data, &key).unwrap();
+            assert_eq!(cipher.len() % 16, 0);
+            assert_eq!(cipher.len(), ((len + 16) / 16) * 16);
+            let dec = aes128_ecb_decrypt_pkcs7(&cipher, &key).unwrap();
+            assert_eq!(dec, data, "roundtrip failed at len={len}");
+        }
     }
 
     #[test]
