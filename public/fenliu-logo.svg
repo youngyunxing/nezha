@@ -11,14 +11,16 @@
   <g clip-path="url(#sqA)">
     <rect x="88" y="88" width="848" height="848" fill="url(#bgA)"/>
   </g>
-  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M 471 512 C 561 512, 585 328, 687 328" stroke="#1B2A5B" stroke-width="46"/>
-    <path d="M 471 512 C 561 512, 585 696, 687 696" stroke="#1B2A5B" stroke-width="46"/>
-    <path d="M 471 512 L 687 512" stroke="#FFFFFF" stroke-width="46"/>
+  <g fill="none" stroke="#FFFFFF" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 471 512 C 561 512, 585 328, 687 328" stroke-width="46"/>
+    <path d="M 471 512 C 561 512, 585 696, 687 696" stroke-width="46"/>
+    <path d="M 471 512 L 687 512" stroke-width="46"/>
   </g>
-  <circle cx="743" cy="328" r="28" fill="#1B2A5B"/>
-  <circle cx="743" cy="696" r="28" fill="#1B2A5B"/>
-  <circle cx="743" cy="512" r="28" fill="#FFFFFF"/>
+  <g fill="#FFFFFF">
+    <circle cx="743" cy="328" r="28"/>
+    <circle cx="743" cy="696" r="28"/>
+    <circle cx="743" cy="512" r="28"/>
+  </g>
   <line x1="259" y1="512" x2="471" y2="512" stroke="#FFFFFF" stroke-width="60" stroke-linecap="round"/>
   <circle cx="471" cy="512" r="52" fill="#FFFFFF"/>
 </svg>
