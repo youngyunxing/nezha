@@ -274,6 +274,14 @@ describe("右侧统一会话面板 UnifiedSessionPanel", () => {
     expect(screen.getAllByText("引用你的原话").length).toBe(2);
     expect(screen.getByText("帮我修复登录样式")).toBeTruthy();
 
+    // 聊天式布局：时间线在输入框上方；记录正序（新的在最下面靠近输入框）
+    const tl = screen.getByTestId("us-timeline");
+    const composerInput = screen.getByLabelText("统一会话需求输入");
+    expect(tl.compareDocumentPosition(composerInput) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const cardOld = screen.getByTestId("us-card-r-us_r1");
+    const cardNew = screen.getByTestId("us-card-r-us_r2");
+    expect(cardOld.compareDocumentPosition(cardNew) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
     // 展开按钮点击不冒泡触发卡片跳转
     fireEvent.click(screen.getByRole("button", { name: "展开全文" }));
     expect(onOpen).not.toHaveBeenCalled();

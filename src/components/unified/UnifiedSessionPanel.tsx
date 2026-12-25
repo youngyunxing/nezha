@@ -21,6 +21,7 @@ export interface UnifiedSessionOpenTarget {
 interface TimelineRow {
   key: string;
   queueId?: string;
+  queueSeq: number;
   taskId?: string | null;
   projectId?: string | null;
   sessionId?: string | null;
@@ -42,8 +43,8 @@ function formatClock(ts: number): string {
 }
 
 /**
- * 右侧「统一会话」面板：顶部直接就是统一会话输入框（进入默认显示并聚焦），下方为统一会话历史记录流。
- * 记录流合并展示实时排队位置与持久化的「引用原话 + 回复」，点击某条跳转主工作区对应会话窗口。
+ * 右侧「统一会话」面板（聊天式布局）：
+ * 上方为会话记录时间线（正序、最新在底部输入框上方），底部固定统一会话输入框（进入默认聚焦）。
  */
 export function UnifiedSessionPanel({
   dispatcher,
@@ -70,12 +71,13 @@ export function UnifiedSessionPanel({
     jumpToTaskOnly,
   } = dispatcher;
   const taRef = useRef<HTMLTextAreaElement | null>(null);
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   const aliveRef = useRef(true);
   const [sendShortcut, setSendShortcut] = useState<SendShortcut>(DEFAULT_SEND_SHORTCUT);
   const [records, setRecords] = useState<UnifiedSessionRecord[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
-  // 进入面板默认就聚焦统一会话输入框
   useEffect(() => {
     aliveRef.current = true;
     taRef.current?.focus();
@@ -142,6 +144,8 @@ export function UnifiedSessionPanel({
     for (const r of records) {
       if (r.requestId) byReq.set(r.requestId, r);
     }
+    const queueSeqById = new Map<string, number>();
+    snapshot.queue.forEach((q, idx) => queueSeqById.set(q.id, idx));
     const queueReqIds = new Set(snapshot.queue.map((q) => q.requestId));
     const out: TimelineRow[] = [];
 
@@ -156,6 +160,7 @@ export function UnifiedSessionPanel({
       out.push({
         key: `q:${q.id}`,
         queueId: q.id,
+        queueSeq: queueSeqById.get(q.id) ?? 0,
         taskId: q.taskId,
         projectId: pid,
         sessionId: rec?.sessionId ?? t?.claudeSessionId,
@@ -170,12 +175,13 @@ export function UnifiedSessionPanel({
     }
 
     for (const r of records) {
-      if (r.requestId && queueReqIds.has(r.requestId)) continue; // 已在上方排队行合并展示，避免重复
+      if (r.requestId && queueReqIds.has(r.requestId)) continue;
       const t = r.taskId ? tasks.find((x) => x.id === r.taskId) : undefined;
       const pName = projects.find((p) => p.id === r.projectId)?.name;
       const baseTitle = t?.name || r.taskTitle || "会话";
       out.push({
         key: `r:${r.id}`,
+        queueSeq: -1,
         taskId: r.taskId ?? t?.id,
         projectId: r.projectId ?? t?.projectId,
         sessionId: r.sessionId ?? t?.claudeSessionId,
@@ -188,9 +194,23 @@ export function UnifiedSessionPanel({
       });
     }
 
-    out.sort((a, b) => b.createdAt - a.createdAt || a.key.localeCompare(b.key));
+    // 正序（旧的在上、最新在底部输入框上方）；同毫秒的排队项按 FIFO 序号保持先排在前
+    out.sort((a, b) => a.createdAt - b.createdAt || a.queueSeq - b.queueSeq || a.key.localeCompare(b.key));
     return out;
   }, [records, snapshot.queue, tasks, projects]);
+
+  const tailRow = rows.length > 0 ? rows[rows.length - 1] : undefined;
+  const tailSig = tailRow
+    ? `${rows.length}:${tailRow.status}:${tailRow.replyText?.length ?? 0}:${tailRow.queuePos ?? 0}`
+    : "empty";
+
+  // 初始加载及新内容到达时，若用户原本就在底部附近则自动滚到底部（往上翻旧记录时不硬拽）
+  useEffect(() => {
+    const el = timelineRef.current;
+    if (el && stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [tailSig]);
 
   const busy = snapshot.phase === "routing" || snapshot.phase === "executing";
   const routing = snapshot.phase === "routing";
@@ -198,106 +218,43 @@ export function UnifiedSessionPanel({
 
   const handleSend = () => {
     if (!draft.trim() || routing) return;
+    stickToBottomRef.current = true;
     void submit();
   };
 
   return (
     <div className="us-panel" data-testid="unified-session-panel">
       <div className="us-header">
-        <div>
-          <div className="us-title">统一会话</div>
-          <div className="us-subtitle">在这里说一句，自动派给对应会话；下方自动汇总「你说的话 + 它的回复」。</div>
+        <div className="us-header-left">
+          <span className="us-title">统一会话</span>
+          <span className="us-hint">引用原话 + 回复</span>
         </div>
-        {onClosePanel && (
-          <button type="button" className="us-icon-btn" aria-label="收起统一会话面板" onClick={onClosePanel}>
-            <X size={14} />
-          </button>
-        )}
-      </div>
-
-      <div className="us-composer">
-        <div className="us-composer-top">
-          <span className="us-composer-label">
-            <Sparkles size={12} />
-            统一会话入口
-          </span>
+        <div className="us-header-right">
           <span className="us-kbd">⌘K</span>
-        </div>
-        <textarea
-          ref={taRef}
-          className="us-textarea"
-          aria-label="统一会话需求输入"
-          rows={3}
-          placeholder="直接说需求（可说「用 Kimi / 用 DeepSeek」指定模型、「提交」自动提交代码）…"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
-            if (shouldSubmitPromptKey(e, sendShortcut)) {
-              e.preventDefault();
-              handleSend();
-            }
-          }}
-        />
-        <div className="us-composer-footer">
-          <span className="us-hint">{sendShortcut === "enter" ? "Enter 发送" : "⌘Enter 发送"} · 自动跳转常开</span>
-          <button type="button" className="us-send-btn" disabled={!draft.trim() || routing} onClick={handleSend}>
-            {routing ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}
-            {routing ? "判断中…" : "发送"}
-          </button>
+          {onClosePanel && (
+            <button type="button" className="us-icon-btn" aria-label="收起统一会话面板" onClick={onClosePanel}>
+              <X size={14} />
+            </button>
+          )}
         </div>
       </div>
-
-      {routing && (
-        <div className="us-note" data-tone="info" data-testid="dispatcher-routing-indicator">
-          <Loader2 size={12} className="us-spin" />
-          <span>正在匹配相关会话…</span>
-        </div>
-      )}
-      {snapshot.queueNote && (
-        <div className="us-note" data-tone="warn" data-testid="us-queue-note">
-          <MessageSquare size={12} />
-          <span>{snapshot.queueNote}</span>
-        </div>
-      )}
-      {snapshot.phase === "error" && snapshot.lastMessage && (
-        <div className="us-note" data-tone="error" data-testid="dispatcher-last-message">
-          <span>{snapshot.lastMessage}</span>
-        </div>
-      )}
-      {showConfirmPanel && (
-        <div className="us-confirm-box">
-          <div className="us-confirm-head">
-            <span>确认派往哪个会话</span>
-            <button type="button" className="us-icon-btn" aria-label="收起确认卡片" onClick={dismissConfirm}>
-              <X size={12} />
-            </button>
-          </div>
-          <DispatcherCandidates
-            decision={snapshot.decision}
-            lastMessage={snapshot.lastMessage}
-            lastTone={snapshot.lastTone}
-            tasks={tasks}
-            projects={projects}
-            busy={busy}
-            onConfirm={(opts) => void confirm(opts)}
-            onJumpOnly={(pid, tid) => {
-              jumpToTaskOnly(pid, tid);
-              dismissConfirm();
-            }}
-            onFeedback={(c) => void feedback(c)}
-          />
-        </div>
-      )}
 
       <div className="us-history-head">
-        <span className="us-history-title">统一会话记录（{rows.length}）</span>
-        <span className="us-hint">点记录查看会话窗口</span>
+        <span className="us-history-title">会话记录</span>
+        <span className="us-hint">{rows.length} 条 · 点卡片打开对应会话</span>
       </div>
 
-      <div className="us-timeline" data-testid="us-timeline">
+      <div
+        ref={timelineRef}
+        className="us-timeline"
+        data-testid="us-timeline"
+        onScroll={() => {
+          const el = timelineRef.current;
+          if (el) stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+        }}
+      >
         {rows.length === 0 ? (
-          <div className="us-empty">还没有记录。在上面输入第一句需求试试；之后每个会话结束回复都会自动带回到这里。</div>
+          <div className="us-empty">还没有记录。在下方输入第一句需求试试；之后每个会话回复完都会自动带回到这里。</div>
         ) : (
           rows.map((row) => {
             const liveTask = row.taskId ? tasks.find((t) => t.id === row.taskId) : undefined;
@@ -318,6 +275,7 @@ export function UnifiedSessionPanel({
             const tone = isQueued ? "warn" : isWaiting ? "info" : row.status === "completed" ? "ok" : "muted";
             const needExpand = Boolean(row.replyText && row.replyText.length > 420);
             const shownReply = row.replyText && !expanded[row.key] ? row.replyText.slice(0, 420) : row.replyText;
+            const testKey = row.key.replace(":", "-");
 
             return (
               <div
@@ -325,7 +283,7 @@ export function UnifiedSessionPanel({
                 className="us-card"
                 role="button"
                 tabIndex={0}
-                data-testid={`us-card-${row.key.replace(":", "-")}`}
+                data-testid={`us-card-${testKey}`}
                 data-status={row.status}
                 onClick={() =>
                   onOpenTarget({
@@ -358,13 +316,14 @@ export function UnifiedSessionPanel({
                   <ArrowUpRight size={12} className="us-open-ico" />
                 </div>
 
-                <div className="us-quote" data-testid={`us-quote-${row.key.replace(":", "-")}`}>
+                <div className="us-quote" data-testid={`us-quote-${testKey}`}>
                   <span className="us-quote-label">引用你的原话</span>
                   <div className="us-quote-text">{row.userText}</div>
                 </div>
 
                 {row.replyText ? (
                   <div className="us-reply">
+                    <span className="us-reply-label">会话回复</span>
                     <div className="us-reply-text">{shownReply}{needExpand && !expanded[row.key] ? "…" : ""}</div>
                     {needExpand && (
                       <button
@@ -408,6 +367,79 @@ export function UnifiedSessionPanel({
             );
           })
         )}
+      </div>
+
+      <div className="us-bottom-dock">
+        {routing && (
+          <div className="us-note" data-tone="info" data-testid="dispatcher-routing-indicator">
+            <Loader2 size={12} className="us-spin" />
+            <span>正在匹配相关会话…</span>
+          </div>
+        )}
+        {snapshot.queueNote && (
+          <div className="us-note" data-tone="warn" data-testid="us-queue-note">
+            <MessageSquare size={12} />
+            <span>{snapshot.queueNote}</span>
+          </div>
+        )}
+        {snapshot.phase === "error" && snapshot.lastMessage && (
+          <div className="us-note" data-tone="error" data-testid="dispatcher-last-message">
+            <span>{snapshot.lastMessage}</span>
+          </div>
+        )}
+        {showConfirmPanel && (
+          <div className="us-confirm-box">
+            <div className="us-confirm-head">
+              <span>确认派往哪个会话</span>
+              <button type="button" className="us-icon-btn" aria-label="收起确认卡片" onClick={dismissConfirm}>
+                <X size={12} />
+              </button>
+            </div>
+            <DispatcherCandidates
+              decision={snapshot.decision}
+              lastMessage={snapshot.lastMessage}
+              lastTone={snapshot.lastTone}
+              tasks={tasks}
+              projects={projects}
+              busy={busy}
+              onConfirm={(opts) => void confirm(opts)}
+              onJumpOnly={(pid, tid) => {
+                jumpToTaskOnly(pid, tid);
+                dismissConfirm();
+              }}
+              onFeedback={(c) => void feedback(c)}
+            />
+          </div>
+        )}
+
+        <div className="us-composer">
+          <textarea
+            ref={taRef}
+            className="us-textarea"
+            aria-label="统一会话需求输入"
+            rows={3}
+            placeholder="直接说需求（可说「用 Kimi」指定模型、「提交」自动提交代码）…"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (shouldSubmitPromptKey(e, sendShortcut)) {
+                e.preventDefault();
+                handleSend();
+              }
+            }}
+          />
+          <div className="us-composer-footer">
+            <span className="us-composer-foot-left">
+              <Sparkles size={11} />
+              <span className="us-hint">{sendShortcut === "enter" ? "Enter 发送" : "⌘Enter 发送"} · 自动跳转</span>
+            </span>
+            <button type="button" className="us-send-btn" disabled={!draft.trim() || routing} onClick={handleSend}>
+              {routing ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}
+              {routing ? "判断中…" : "发送"}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );
