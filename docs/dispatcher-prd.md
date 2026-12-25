@@ -564,7 +564,31 @@ interface RouteDecision {
 
 ## 9. Feishu 后续接入
 
-### 9.1 Step 14 飞书 WebSocket 适配器实装规格（2026-12-25 对照官方 `lark-oapi 1.10.0` 源码与开放平台文档定稿）
+### 9.0 默认飞书远程通道：本地 `cc-connect` 微信同款桥（2026-12-25 定稿，替代手填 App ID 直连）
+
+用户拍板：飞书不再让用户在设置里手填 App ID / App Secret（设置里也不展示开关与表单），直接复用本机正在运行的 `cc-connect`——把「给微信用的那个（`claude-weixin` 项目）」也给飞书用，并**支持远程权限与问答审批**（推翻早期「权限永不远程代批」约束）。以下结论全部对照本机运行的 `cc-connect v1.4.1` 官方源码（`core/setup.go`、`core/management.go`、`core/engine.go`、`config/config.go`、`platform/feishu/ws_shared.go`、`cmd/cc-connect/main.go`）逐行核实。
+
+- **零配置本地发现与安全凭证处理（后端 `src-tauri/src/cc_bridge.rs`）**：
+  - 自动读取 `~/.cc-connect/config.toml`（`toml` crate 解析通用 `toml::Value`），取 `[management]` 的 `enabled`/`port`（默认 9820）/`token` 与 `[[projects]]` 列表；不弹任何配置框。
+  - 目标项目解析：优先名为 `claude-weixin` 的项目，否则第一个平台含 `weixin` 的 `[[projects]]`（用户「给微信用的那个」所指对象）。目标项目与它的 `platforms` 中判断 `feishu_configured`（是否已配 `feishu`/`lark` 平台）。
+  - `management.token` 只存在后端变量/参数里，**绝不放进 Serialize DTO、绝不写日志/telemetry**；所有管理 API 请求 URL 硬编码为 `http://127.0.0.1:<port>`（回环字面量，不接受前端 host），token 只走 `Authorization: Bearer` Header；`reqwest` 客户端固定 `.redirect(Policy::none())` 防 Bearer token 被重定向带走；错误一律 `.without_url()`。
+- **接入流程（用户唯一动作：飞书官方授权确认一次，无需手填任何凭证）**：
+  1. `cc_bridge_start_feishu_bind` 预检：`management` 可用、找到目标微信桥项目；若目标项目已配置飞书平台则直接提示已接入不重复覆盖（保护现有机器人配置）。`AtomicBool` 单飞防并发。
+  2. 调 `POST /api/v1/setup/feishu/begin`（cc-connect 服务端走飞书官方 `accounts.feishu.cn` PersonalAgent 设备注册 `archetype=PersonalAgent`），拿 `{ device_code, qr_url, interval, expires_in }` 存内存 `BIND_STATE` 快照（不落盘、不写日志），emit `cc-bridge:bind-progress`。
+  3. **打开官方授权页**（生成独立 `app_id`，不碰现有 6 个飞书 bot、不与其长连接抢消息）：前端点「打开飞书授权页」调 `cc_bridge_open_auth_page`——后端只打开 `BIND_STATE` 中由 `begin` 返回的那个 `qr_url`，并二次校验必须以 `https://accounts.feishu.cn/` 或 `https://accounts.larksuite.com/` 开头，用 Rust `tauri_plugin_opener` `open_url` 打开（不走 webview opener ACL scope，也不接受前端传任意 URL）。用户可在浏览器直接确认授权，或用飞书 App 扫页面上的官方二维码。
+  4. 后台任务按 `max(interval, 2)` 秒轮询 `/api/v1/setup/feishu/poll`（body 带 `{ device_code, base_url }`，每次回传响应里的最新 `base_url` 以支持 feishu→lark 自动切换；`slow_down` 额外退避 2s；总超时 `min(max(expires_in, 60), 900)` 秒）。`denied`/`expired`/`error` 立即终止并把原因写进快照。
+  5. `completed`（得 `app_id`/`app_secret`/`owner_open_id`/`platform`）后：
+     - 先备份原 `~/.cc-connect/config.toml` 到 `~/.nezha/backups/cc-connect/config-<ms>.toml`（目录 0700、文件 0600，绝不打印内容）；
+     - `POST /api/v1/setup/feishu/save`，body `{ project: target_name, app_id, app_secret, platform_type, owner_open_id, work_dir: "", agent_type: "" }`。源码核实 `EnsureProjectWithFeishuPlatform` 对已有项目采用**纯文本行插入追加 `[[projects.platforms]]` 块**——**原 `weixin` 平台、agent 配置、`work_dir`、注释与其他项目全部不动**；`SaveFeishuPlatformCredentials` 只更新新追加的该 feishu 块，并设 `allow_from = owner_open_id`（**只扫码者本人 `open_id` 可用**，其他飞书用户发消息会被拒绝）；
+     - `POST /api/v1/restart` body `{}`：源码核实 `handleReload` 不会热加平台，官方路径是 `RestartCh` 优雅关停（关闭平台连接与内存调度器）→ `instanceLock.Release()` → `syscall.Exec` 原地自重启（**PID 不变**，重启后从磁盘 `CronStore` 自动重载定时任务、`claude-weixin` 微信会话 transcript 保留可 `--resume`）。用 `/api/v1/status` 的 `uptime_seconds` 比重启前变小来**确认 `exec` 重启真实发生**（超时 60s），再轮询 `GET /api/v1/projects/{name}` 直到 `platforms` 里出现 `feishu`/`lark` 运行实例（超时 45s）。
+  - 状态查询 `cc_bridge_get_status` 同时返回实时探测状态与内存 `BIND_STATE` 快照，前端 `RemoteBridgePanel` 收起/重开、切项目重挂都能恢复当前二维码链接与进度文案。
+- **远程权限与问答审批（支持远程）**：
+  - 本机 `claude-weixin` 实测 `agent.type="claudecode"`、`mode="default"`。源码核实 cc-connect 在 `default` 模式下把 Claude Code 权限请求渲染为交互按钮卡（`允许` / `拒绝` / `全部允许`，回调 `perm:allow` / `perm:deny` / `perm:allow_all`），提问渲染选项按钮卡，由 cc-connect 原生 `--permission-prompt-tool stdio`/stdio 控制协议把用户选择送回对应 Claude 进程；
+  - 权限安全由 cc-connect 原生机制保证：`allow_from` 锁定扫码者 `open_id` + 引擎核对点击者 `user_id`（回答他人 prompt 需 authenticated `user_id`）+ 会话归属当前 session_key；
+  - 这条远程链路跑在独立常驻的 `cc-connect` 进程里：**即使 Flow Router App 完全退出，飞书远程对话与远程权限审批依然在线**（优于旧内嵌 WS 只在 App 运行期响应的方案）。远程会话不会向桌面 Nezha PTY 盲发按键；桌面端 `input_required` 不代按回车的前端安全门保持不变。
+- **与旧 Step 14 内嵌飞书直连 WS 的关系**：原 `src-tauri/src/feishu/` 代码与测试完整保留作未启用的备选；本机未生成 `~/.nezha/channels/feishu/config.json` 时它启动即不联网。设置弹窗不渲染手填 App ID 的 `FeishuSettingsPanel`，也不渲染自治开关表单；统一由右侧工具栏「远程入口」面板展示 `cc_bridge` 状态。
+
+### 9.1 Step 14 飞书 WebSocket 适配器实装规格（2026-12-25 对照官方 `lark-oapi 1.10.0` 源码与开放平台文档定稿；现为未默认启用的备选直连方案，默认推荐 §9.0 `cc-connect` 桥）
 
 - **协议与依赖（官方一手参数，非纸面猜测）**：
   - 新增依赖 `tokio-tungstenite`（`default-features=false`，仅 `connect` + `handshake` + `rustls-tls-native-roots`）与 `futures-util`（`std` + `sink`）；复用现有 `reqwest(rustls)`，不引 OpenSSL/native-tls、不引 `protoc`。

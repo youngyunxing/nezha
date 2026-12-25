@@ -327,6 +327,29 @@ export interface RecentDispatch {
   reason: string;
 }
 
+/** 本地 `cc-connect` 桥绑定进度快照（`cc_bridge.rs`，camelCase） */
+export interface CcBindSnapshot {
+  inProgress: boolean;
+  status: string;
+  message: string;
+  qrUrl?: string | null;
+}
+
+/** `cc_bridge_get_status` 返回（绝不含 management token / app_secret） */
+export interface CcBridgeStatus {
+  configFound: boolean;
+  managementEnabled: boolean;
+  managementReachable: boolean;
+  version: string;
+  targetProjectName?: string | null;
+  weixinPlatformPresent: boolean;
+  feishuConfigured: boolean;
+  feishuRunning: boolean;
+  agentMode: string;
+  remoteApprovalSupported: boolean;
+  bind: CcBindSnapshot;
+}
+
 /** `worktree_merge_to_workspace` 返回（对应后端 `worktree_sync::WorkspaceMergeReport`） */
 export interface WorkspaceMergeReport {
   applied: string[];

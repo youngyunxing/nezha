@@ -8,6 +8,7 @@ mod analytics;
 mod app_settings;
 mod autonomy;
 mod capability;
+mod cc_bridge;
 mod collab;
 mod config;
 mod dispatcher;
@@ -336,6 +337,9 @@ pub fn run() {
             collab::collab_list_runs,
             worktree_sync::worktree_merge_to_workspace,
             worktree_sync::worktree_commit_and_merge,
+            cc_bridge::cc_bridge_get_status,
+            cc_bridge::cc_bridge_start_feishu_bind,
+            cc_bridge::cc_bridge_open_auth_page,
             feishu::feishu_get_config,
             feishu::feishu_save_config,
             feishu::feishu_connect,

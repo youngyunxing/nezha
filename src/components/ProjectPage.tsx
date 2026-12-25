@@ -1,6 +1,7 @@
 import { lazy, Suspense, useMemo, useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { AutonomyPanel } from "./autonomy/AutonomyPanel";
+import { RemoteBridgePanel } from "./remote/RemoteBridgePanel";
 import type {
   Project,
   ProjectAvatarStyle,
@@ -662,6 +663,13 @@ export function ProjectPage({
                 onJumpToTask={(id) => handleSelectTask(id)}
               />
             </ErrorBoundary>
+          )}
+          {rightPanel === "remote" && (
+            <div className="rb-panel-slot" style={{ width: rightPanelWidth }}>
+              <ErrorBoundary label="远程入口">
+                <RemoteBridgePanel />
+              </ErrorBoundary>
+            </div>
           )}
           {rightPanel === "git-history" && (
             <ErrorBoundary label="Git 历史">
