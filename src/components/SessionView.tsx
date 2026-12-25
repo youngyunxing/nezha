@@ -257,6 +257,7 @@ export function SessionView({
 }) {
   const { t } = useI18n();
   const [messages, setMessages] = useState<SessionMessage[]>([]);
+  const [source, setSource] = useState<string>("live");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -271,12 +272,15 @@ export function SessionView({
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setSource("live");
     // 换会话重新钉回底部
     pinnedRef.current = true;
-    invoke<SessionMessage[]>("read_session_messages", { sessionPath })
-      .then((msgs) => {
+    invoke<{ messages?: SessionMessage[]; source?: string } | SessionMessage[]>("read_session_replay", { sessionPath })
+      .then((res) => {
         if (cancelled) return;
-        setMessages(msgs);
+        const list = Array.isArray(res) ? res : Array.isArray(res?.messages) ? res.messages : [];
+        setMessages(list);
+        setSource(!Array.isArray(res) && typeof res?.source === "string" ? res.source : "live");
         setLoading(false);
       })
       .catch((err) => {
@@ -358,6 +362,16 @@ export function SessionView({
           {error && (
             <div style={{ ...s.sessionPaneHint, color: "var(--text-muted)" }}>
               {t("session.unableToLoad", { error })}
+            </div>
+          )}
+          {!loading && !error && source === "archive" && (
+            <div className="session-source-banner" data-testid="session-source-archive">
+              正在展示飞流归档保存的历史副本：原会话文件已不在原路径（或已被 Claude 清理），完整历史已在飞流归档中保留；点恢复仍可直接接着聊。
+            </div>
+          )}
+          {!loading && !error && source === "screen" && (
+            <div className="session-source-banner session-source-banner-warn" data-testid="session-source-screen">
+              原会话记录已被 Claude 的 30 天保留期清理（不在飞流归档中）。以下内容由本地终端屏幕快照清洗还原，可能不含最早段落或带换行碎片。
             </div>
           )}
           {!loading && !error && messages.length === 0 && (

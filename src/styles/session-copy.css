@@ -133,3 +133,23 @@
   -webkit-user-select: none;
   user-select: none;
 }
+
+
+/* 回放来源提示（归档副本 / 屏幕快照抢救） */
+.session-source-banner {
+  margin: 0 0 14px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-dim);
+  border-left: 3px solid var(--accent, #FF6A00);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.session-source-banner-warn {
+  border-left-color: var(--warning);
+}

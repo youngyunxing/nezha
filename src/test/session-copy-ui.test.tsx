@@ -42,15 +42,55 @@ afterEach(() => {
   window.getSelection()?.removeAllRanges();
 });
 
+describe("会话回放归档与抢救来源提示", () => {
+  test("archive 来源显示归档徽标提示，原返回为数组时兼容不报错", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "read_session_replay") {
+        return { source: "archive", messages: [{ role: "assistant", content: [{ type: "text", text: "这是归档里的完整回复" }] }] };
+      }
+      return null;
+    });
+    render(
+      <I18nProvider>
+        <SessionView sessionPath="/tmp/deleted-original.jsonl" themeVariant="light" />
+      </I18nProvider>,
+    );
+    await screen.findByTestId("session-source-archive");
+    expect(screen.getByText("这是归档里的完整回复")).toBeTruthy();
+    expect(invokeMock.mock.calls.some(([c]) => c === "read_session_replay")).toBe(true);
+    expect(screen.queryByTestId("session-source-screen")).toBeNull();
+  });
+
+  test("screen 来源显示屏幕快照抢救说明", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "read_session_replay") {
+        return { source: "screen", messages: [{ role: "assistant", content: [{ type: "text", text: "快照里还原出来的句子" }] }] };
+      }
+      return null;
+    });
+    render(
+      <I18nProvider>
+        <SessionView sessionPath="/tmp/deleted-original.jsonl" themeVariant="light" />
+      </I18nProvider>,
+    );
+    await screen.findByTestId("session-source-screen");
+    expect(screen.getByTestId("session-source-screen").textContent).toContain("30 天保留期");
+    expect(screen.getByText("快照里还原出来的句子")).toBeTruthy();
+  });
+});
+
 describe("会话回放页复制按钮支持选中局部文字", () => {
   test("AI 回复：有选区只复制选区，无选区复制本条全文，复制本轮问答含提问", async () => {
     const aiRaw = "前半段重要结论。\n\n后半段细节不需要复制。";
     invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "read_session_messages") {
-        return [
-          { role: "user", content: [{ type: "text", text: "原始提问一二三" }] },
-          { role: "assistant", content: [{ type: "text", text: aiRaw }] },
-        ];
+      if (cmd === "read_session_replay" || cmd === "read_session_messages") {
+        return {
+          source: "live",
+          messages: [
+            { role: "user", content: [{ type: "text", text: "原始提问一二三" }] },
+            { role: "assistant", content: [{ type: "text", text: aiRaw }] },
+          ],
+        };
       }
       return null;
     });

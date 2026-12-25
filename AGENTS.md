@@ -281,6 +281,15 @@ interface Task {
 - **Review 闭环与竞态护栏**：`waitForTasksTurn` 跟踪 `steerEpoch` 与 `turnStartedAt`——发现 epoch 变化或有未排空 `pendingSteers` 时重置完成判定基线并继续等，**绝不因干预排队未送完或新指令刚下发就提前切 `reviewing`**；所有干预轮次跑完后照常进入 Reviewer。若用户在 `reviewing`/`fixing` 阶段发起干预，则换新 `ctrl` 重启 `executing`（`hasAnyLaunched` 保护不重复拉起已有子任务）并 `mergeTriggeredRuns.delete` 使新改动可再次合入。
 - **微信/飞书协同总入口**：`remote_hub` 第 2 步命令区识别显式前缀（纯函数 `parse_collab_steer_input`：`给协同说…` / `/collab …` / `/c …`，`/clear` 与普通句子不误匹配），emit `remote-hub:collab-steer` `{requestId, instruction, channel, chatKey}`；`useCollabWorkflow` 监听后调 `dispatchRemoteCollabSteer`（`pickCollabRunForRemoteSteer` 优先最近活跃未取消 run，无活跃回落最近 done，全取消/无 run 回执提示），结果经 `remote_hub_collab_steer_reply` Tauri command（限长、非空校验、走 `send_remote_text` 校验 channel）发回原聊天。普通无前缀消息仍走原统一会话路由，不被协同抢占。
 
+### 会话持久化与归档约定
+
+- **背景**：Claude Code 的 `cleanupPeriodDays` 默认 **30 天**自动清理 `~/.claude/projects` 下旧 JSONL（schema 最小 1、禁止 0，官方建议长期保留设大数如 `3650`）。飞流回放/搜索原先只读原 `claudeSessionPath`，原文件被扫掉后历史回放报错、全文搜索中断、`--resume` 只能开空白新会话。
+- **独立完整归档（`session_archive.rs`）**：`~/.nezha/session-archive/`（0700 目录 / 0600 文件）存飞流任务认领的会话（`tasks.json` 中 `claudeSessionPath` 集合，含软删除任务仍存在的原文件，防误删连带丢历史）+ `track_session_path` 运行时登记的额外路径的**完整原始 `.jsonl` 副本**。`archive_basename_for` 只取 basename 并严格限制非点前缀安全字符 `*.jsonl` 防路径穿越；按 `(len, mtime)` 跳过未变文件，`.tmp` + `rename` 原子重拷（兼容追加写与 compact 重写）；后台纯 OS 线程（不依赖 Tokio reactor，`catch_unwind` 包裹）启动 5s 首轮全量 + 每 30s 增量同步。归档默认永久保留、不受 Claude 清理器影响。
+- **回放三级兜底**：`session.rs::read_session_replay_sync` 按 `live`（原文件存在）→ `archive`（飞流归档副本）→ `screen`（本地 `~/.nezha/projects/<pid>/screens/<tid>.txt` 清洗还原，经 `screen_snapshot_to_messages` 去 ANSI/转圈 spinner/Tip/状态栏行、相邻重行去重、`❯` 识别 user 段落）依次回落；`read_session_messages` 保持原签名不变供内部调用，新增 `read_session_replay` 返回 `{ messages, source }`；`SessionView.tsx` 调 `read_session_replay` 并按 `source` 显示 `session-source-banner` 来源提示条（screen 明确标注快照还原可能不完整）。
+- **搜索兜底**：`is_allowed_session_search_path` 白名单根加入 `~/.nezha/session-archive`；`resolve_search_source_path_in` 在原路径 `canonicalize` 失败时解析归档同名副本并校验白名单；`search_session_texts` 对单条原/归档都缺失的路径用 `continue` 跳过而不再 `?` 中断整批；命中仍 push 原输入 `path` 保证前端映射不变。
+- **`--resume` 恢复自动还原**：`pty.rs` `transcript_bytes` 在读取目标 transcript 字节数前，若目标文件不存在则调 `session_archive::restore_archive_to_path`——先拷到目标同目录临时文件再用 `fs::hard_link` 原子创建（目标已存在返回 AlreadyExists 不覆盖），还原成功后自然走原生 `--resume` 恢复完整上下文接着聊。
+- **Claude 原生保留期（本机配置，非代码强写）**：用户拍板本机 `~/.claude/settings.json` 已设 `"cleanupPeriodDays": 3650`（10 年双保险，覆盖飞流外手动跑的 Claude 会话与 `history.jsonl`），修改前已 0600 备份原文件并保留全部 hooks/顶层键。开源代码不擅自强改用户全局 `settings.json`，仅在文档给出推荐设置说明。
+
 ### 后端性能
 
 - **Tauri async 命令内禁止直接调用阻塞操作**——当前 `git.rs` 中所有命令（`git_status`、`git_log`、`git_push` 等）和 `fs.rs` 中的 `read_dir_entries`、`list_project_files` 虽标记为 `async fn`，但内部直接调用 `std::process::Command::output()` 等同步阻塞操作而未使用 `spawn_blocking`，会阻塞 Tokio 异步运行时。**新增 Tauri 命令凡涉及文件 I/O、进程启动、网络请求，必须包裹 `tokio::task::spawn_blocking`。**
