@@ -152,7 +152,15 @@ pnpm tauri dev        # 完整桌面开发模式
 
 - 版本号同步修改四处：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
 - 显示名（`productName`）为 `"Flow Router"`（中文名「飞流」）；bundle identifier（`com.hanshutx.nezha`）与数据目录 `~/.nezha` 不改。
-- 发版流程：版本号同步后推送 annotated tag `v<version>`（例如 `v1.2.4`）→ `.github/workflows/release-desktop.yml` 自动校验版本一致性并构建 macOS ARM64 / Intel DMG 发布到 GitHub Release（CI 默认 ad-hoc/未公证，若需 Developer ID 公证请在 GitHub Secrets 自行配置，**切勿把证书文件提交进仓库**）。
+- 发版流程：版本号同步后推送 annotated tag `v<version>`（例如 `v1.2.4`）→ `.github/workflows/release-desktop.yml` 可校验版本一致性并构建 macOS ARM64 / Intel DMG 发布到 GitHub Release（CI 仅产出无证书身份的 ad-hoc 包，**切勿把证书文件或含个人证书签名的配置提交进仓库**）。
+- **公开 Release 严禁带个人签名信息（红线）**：用本机 `Apple Development` 个人证书签名的安装包包含开发者实名和 Team ID，**只能留在本机自用**（保持完全磁盘访问等 TCC 授权稳定），**绝不传 GitHub**。公开发布包一律为无个人身份的 `ad-hoc` 应用签名 + **未签名的 DMG 镜像**，推荐直接用仓库脚本产出并自检：
+  ```bash
+  FORBIDDEN_SIGNER_BYTES="你的姓名,你的TeamID" \
+    bash scripts/build-adhoc-dmg.sh aarch64-apple-darwin /tmp/release-unsigned --with-sidecar
+  FORBIDDEN_SIGNER_BYTES="你的姓名,你的TeamID" \
+    bash scripts/build-adhoc-dmg.sh x86_64-apple-darwin /tmp/release-unsigned --with-sidecar
+  ```
+  脚本会强制剥离证书签名并做纯 `ad-hoc` 重签、逐个 Mach-O 校验无 `Authority` 且 `TeamIdentifier=not set`、扫描指定身份字节、校验 `CFBundleExecutable=nezha`，再用 `hdiutil create` 生成不签名的 DMG。上传后建议 `gh release download` 拉回远端文件复核。
 - 持续集成：`checks.yml` 在每次 push / PR 跑前端 ESLint + Vitest + `tsc` 构建、macOS 上的 `cargo test --all-targets`（`-D warnings`）与非阻断的 `cargo audit`。
 
 ### 签名打包（本机证书不入库）
@@ -166,7 +174,7 @@ cp docs/examples/tauri.signing.example.json FORK-tools/tauri.signing.json
 # 编辑 FORK-tools/tauri.signing.json 把 signingIdentity 改成你自己的 "Apple Development: Your Name (TEAM_ID)"
 ```
 
-直接运行裸 `pnpm tauri build` 会产出 ad-hoc 签名包（本地试用可以），cdhash 每次变化会导致完全磁盘访问、屏幕录制等 TCC 授权反复失效；长期本机使用建议带签名配置构建。
+直接运行裸 `pnpm tauri build` 会产出 ad-hoc 签名包（本地试用可以），cdhash 每次变化会导致完全磁盘访问、屏幕录制等 TCC 授权反复失效；长期本机使用建议带签名配置构建。**注意：本节产出的带证书签名包只供你自己本机使用，请勿上传 GitHub Release（公开分发请用上一节的无个人签名 `scripts/build-adhoc-dmg.sh`）。**
 
 `dist/assets` 文件多，标准 `beforeBuildCommand` 清空目录可能触发批量删除保护。将前端产物构建到临时目录，并合并配置（加 `--bundles app` 只打 `.app` 更快、也避免 DMG 挂载残留）：
 
