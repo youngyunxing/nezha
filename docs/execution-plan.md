@@ -395,3 +395,10 @@
 - 收尾文档与本节：验收指南见 `docs/统一验收与问题清单.md` 顶部「阶段 C 分步提交验收指南」。
 
 **阶段 C DoD 实测结果**：Rust `-D warnings` 全量 337 passed / 0 failed；前端 eslint 0 警告、`tsc --noEmit` 0 错、vitest 499 passed / 0 failed；Apple Development 签名（Team `33HZMGTRDL`）构建 `Flow Router.app` 并方式 A 无中断替换 `/Applications/NeZha.app`，`codesign --verify --deep --strict` 与二进制 `cmp` 均通过；旧 NeZha 进程与 `cc-connect` 进程全程未杀。
+
+### 7.5 阶段 D：飞流改名、空闲自动退出恢复与右侧统一会话面板（2026-12-25 交付）
+
+- `931087e`：中文品牌名「分流」改「飞流」（英文保持 `Flow Router`，`productName`/`Flow Router.app` 不变；`~/.nezha`、`com.hanshutx.nezha`、`/Applications/NeZha.app` 内部标识护栏不变）。
+- `c49ea4e`：`session_idle.rs` 默认无开关空闲自动停：仅 `claude` 未删任务连续 `idle`/`awaiting_review` 满 30 分钟（running/pending/input_required 重置计时、写前二次核对状态、5min 冷却）→ PTY 写 `/exit`+`\r`，既有 `finalize_task_exit` 落 `done`；`classifyTargetForContinue` 对 `idle`/`awaiting_review` 且 `processAlive === false` 也归一为 `resume`；`DispatchExecutor` 对 `done` 且有 session 的队列目标自动 `resumeWithPrompt` 唤醒续发队首（队列项不再丢弃）。
+- `e32e2a2`：右栏 `RightToolbar` 第一位（文件浏览器上方、大脑上方）新增「统一会话」按钮（`RightPanel="unified"`，`openPanel`），`UnifiedSessionPanel` 默认显示并聚焦输入框，`⌘K` 展开右栏面板并聚焦；移除左栏底部 `DispatcherInlineBar`。后端 `unified_session.rs`（`records.json` 0600、上限 200、按 `requestId` 幂等）记录 `onDispatchActivity`（queued/delivered/waiting_reply/auto_collab），并在 `event_watcher` `Stop` 输出安静 emit `awaiting_review` 后用 `extract_task_facts` 把「原始用户话 + final_assistant_text」按 FIFO 回填待回复记录（直接终端轮次也生成 `source=terminal` 卡），广播 `unified-session:changed`。面板合并 `snapshot.queue` 显示排队第 N 位/取消按钮；点击卡片调 App 回调跳 `RunningView`（活跃终端 / done 回放）或 `LocalSessionView`。
+- 核验：Rust `-D warnings` 342 passed / 0 failed；eslint 0 警告、`tsc` 0 错、vitest 503 passed / 0 failed；签名 `Flow Router.app` 方式 A 替换 `/Applications/NeZha.app`，保留运行中 PID `14059`（inode `139066083`）与 `cc-connect` PID `1363` 未中断，`codesign --deep --strict` 与 `cmp` 均通过。
