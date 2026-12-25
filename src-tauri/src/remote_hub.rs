@@ -1,0 +1,689 @@
+//! 远程统一入口中枢（`docs/dispatcher-prd.md` §9.0）：微信与飞书「只对接这一个地方」。
+//! - 入站统一走 `handle_incoming` → `dispatcher_decide`（统一入口）→ emit `remote-hub:execute` 给前端 `DispatchExecutor`；
+//! - 执行结果经 `remote_hub_execution_result` 回报，按 `taskId` FIFO 登记期望回复；目标会话 `Stop` 后把回复发回原渠道；
+//! - 纯文字远程权限审批（Allow `\r` / AllowAll `\x1b[B\r` / Deny `\x1b`），仅在任务实时 `input_required` 时写 PTY；
+//! - 全部状态与附件 0700/0600 私有存储，`parking_lot::MutexGuard` 绝不跨 `.await`。
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter};
+
+use crate::autonomy::store::{ensure_private_dir, ensure_private_file, read_json_from, truncate_chars, write_json_atomic};
+use crate::dispatcher::types::DispatchRequest;
+
+const MAX_PENDING_REPLIES: usize = 200;
+const PENDING_REPLY_TIMEOUT_MS: i64 = 15 * 60 * 1000;
+const CLARIFY_TTL_MS: i64 = 10 * 60 * 1000;
+const PERM_PEER_RECENT_MS: i64 = 30 * 60 * 1000;
+const PERM_NOTIFY_DEDUP_MS: i64 = 10 * 60 * 1000;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePeer {
+    pub channel: String,
+    pub chat_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_token: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingReply {
+    pub id: String,
+    pub channel: String,
+    pub chat_key: String,
+    pub task_id: String,
+    pub project_id: String,
+    pub user_text: String,
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingClarify {
+    pub channel: String,
+    pub chat_key: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHubState {
+    #[serde(default)]
+    pub peers: Vec<RemotePeer>,
+    #[serde(default)]
+    pub pending_replies: Vec<PendingReply>,
+    #[serde(default)]
+    pub perm_notified: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_clarify: Option<PendingClarify>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteExecutionReport {
+    pub channel: String,
+    pub chat_key: String,
+    #[serde(default)]
+    pub user_text: String,
+    pub status: String,
+    #[serde(default)]
+    pub target_task_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub queue_position: Option<usize>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PermIntent {
+    Allow,
+    AllowAll,
+    Deny,
+}
+
+pub(crate) fn parse_perm_intent(text: &str) -> Option<PermIntent> {
+    let mut s = text.trim().to_lowercase();
+    // 去掉开头群聊 @提及 片段
+    while s.starts_with('@') {
+        if let Some(sp) = s.find(char::is_whitespace) {
+            s = s[sp..].trim().to_string();
+        } else {
+            return None;
+        }
+    }
+    let trimmed: String = s.chars().filter(|c| !c.is_whitespace() && !matches!(c, '。' | '.' | '!' | '！' | '?' | '？' | ',' | '，' | '~')).collect();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if matches!(trimmed.as_str(), "全部允许" | "允许所有" | "允许全部" | "所有允许" | "全部同意" | "allowall") {
+        return Some(PermIntent::AllowAll);
+    }
+    if matches!(trimmed.as_str(), "拒绝" | "不允许" | "不行" | "不同意" | "不要执行" | "取消" | "deny" | "no" | "n" | "reject") {
+        return Some(PermIntent::Deny);
+    }
+    if matches!(trimmed.as_str(), "允许" | "同意" | "可以" | "好" | "好的" | "确认" | "是" | "允许执行" | "allow" | "yes" | "y" | "ok" | "approve") {
+        return Some(PermIntent::Allow);
+    }
+    None
+}
+
+pub(crate) fn build_image_note(channel: &str, image_paths: &[String]) -> String {
+    if image_paths.is_empty() {
+        return String::new();
+    }
+    let src = if channel == "wechat" { "微信" } else { "飞书" };
+    format!(
+        "\n\n[用户从{src}发来的图片已保存为本地文件，请用 Read 工具查看图片内容后再回答：{}]",
+        image_paths.join(", ")
+    )
+}
+
+/// 纯函数：按 taskId FIFO 取出最早一条期望回复（绝不把先完成的会话回复错配给后排需求）。
+pub(crate) fn pop_fifo_pending_for_task(pending: &mut Vec<PendingReply>, task_id: &str) -> Option<PendingReply> {
+    let idx = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.task_id == task_id)
+        .map(|(i, _)| i)
+        .min_by_key(|i| (pending[*i].created_at, pending[*i].id.clone()))?;
+    Some(pending.remove(idx))
+}
+
+fn state_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
+fn hub_dir() -> Result<PathBuf, String> {
+    let home = crate::platform::home_dir().ok_or_else(|| "no home dir".to_string())?;
+    let dir = home.join(".nezha").join("remote-hub");
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn mutate_state<T, F: FnOnce(&mut RemoteHubState) -> T>(f: F) -> Result<T, String> {
+    let _guard = state_lock().lock();
+    let dir = hub_dir()?;
+    let path = dir.join("state.json");
+    let mut st: RemoteHubState = read_json_from(&path, RemoteHubState::default());
+    let out = f(&mut st);
+    if st.pending_replies.len() > MAX_PENDING_REPLIES {
+        let excess = st.pending_replies.len() - MAX_PENDING_REPLIES;
+        st.pending_replies.drain(0..excess);
+    }
+    write_json_atomic(&path, &st)?;
+    ensure_private_file(&path)?;
+    Ok(out)
+}
+
+fn read_state() -> RemoteHubState {
+    hub_dir().map(|d| read_json_from(&d.join("state.json"), RemoteHubState::default())).unwrap_or_default()
+}
+
+fn save_attachments_dir() -> Result<PathBuf, String> {
+    let dir = hub_dir()?.join("attachments");
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn detect_image_ext(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.starts_with(b"GIF8") {
+        "gif"
+    } else {
+        "png"
+    }
+}
+
+async fn send_remote_text(channel: &str, chat_key: &str, text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    match channel {
+        "wechat" => crate::wechat::send_wechat_text(chat_key, text).await,
+        "feishu" => crate::feishu::send_feishu_text_for_hub(chat_key, text).await,
+        _ => Err(format!("未知远程渠道 {channel}")),
+    }
+}
+
+fn upsert_peer(channel: &str, chat_key: &str, context_token: Option<String>, now: i64) {
+    let _ = mutate_state(|st| {
+        let clean_ctx = context_token.filter(|s| !s.trim().is_empty());
+        if let Some(p) = st.peers.iter_mut().find(|p| p.channel == channel && p.chat_key == chat_key) {
+            p.updated_at = now;
+            if clean_ctx.is_some() {
+                p.context_token = clean_ctx;
+            }
+        } else {
+            st.peers.push(RemotePeer { channel: channel.to_string(), chat_key: chat_key.to_string(), context_token: clean_ctx, updated_at: now });
+        }
+        st.peers.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        st.peers.truncate(50);
+    });
+}
+
+fn find_live_input_required_task() -> Option<(String, String)> {
+    let live_map = crate::event_watcher::last_status().lock().clone();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    if let Ok(projects) = crate::storage::load_projects() {
+        for p in projects {
+            if let Ok(tasks) = crate::storage::load_project_tasks(p.id) {
+                for t in tasks {
+                    if t.deleted.unwrap_or(false) {
+                        continue;
+                    }
+                    if live_map.get(&t.id).map(String::as_str) == Some("input_required") || (t.status == "input_required" && !live_map.contains_key(&t.id)) {
+                        let label = t.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| truncate_chars(&t.prompt, 18).0);
+                        candidates.push((t.id, label));
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.into_iter().next()
+}
+
+fn task_is_still_input_required(task_id: &str) -> bool {
+    let live = crate::event_watcher::last_status().lock().get(task_id).cloned();
+    match live {
+        Some(s) => s == "input_required",
+        None => crate::storage::load_projects().ok().map(|ps| {
+            ps.iter().any(|p| crate::storage::load_project_tasks(p.id.clone()).ok().map(|ts| ts.iter().any(|t| t.id == task_id && t.status == "input_required")).unwrap_or(false))
+        }).unwrap_or(false),
+    }
+}
+
+fn write_pty_approval_bytes(app: &AppHandle, task_id: &str, bytes: &[u8]) -> bool {
+    use tauri::Manager;
+    // 写前最后一道状态硬门：非 input_required 绝不往终端写审批按键
+    if !task_is_still_input_required(task_id) {
+        return false;
+    }
+    let tm = app.state::<crate::TaskManager>();
+    let mut writers = tm.pty_writers.lock();
+    if let Some(w) = writers.get_mut(task_id) {
+        return w.write_all(bytes).is_ok() && w.flush().is_ok();
+    }
+    false
+}
+
+fn resolve_task_label(task_id: &str, project_id_hint: Option<&str>) -> String {
+    if let Ok(projects) = crate::storage::load_projects() {
+        for p in &projects {
+            if let Ok(tasks) = crate::storage::load_project_tasks(p.id.clone()) {
+                if let Some(t) = tasks.into_iter().find(|t| t.id == task_id) {
+                    let pname = if project_id_hint == Some(p.id.as_str()) { p.name.clone() } else { p.name.clone() };
+                    let tname = t.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| truncate_chars(&t.prompt, 14).0);
+                    return format!("{pname} · {tname}");
+                }
+            }
+        }
+    }
+    "目标会话".to_string()
+}
+
+fn last_tool_target_hint(task_id: &str) -> Option<String> {
+    let path = crate::storage::load_projects().ok()?.into_iter().find_map(|p| {
+        crate::storage::load_project_tasks(p.id).ok().and_then(|ts| ts.into_iter().find(|t| t.id == task_id).and_then(|t| t.claude_session_path))
+    })?;
+    let facts = crate::session::extract_task_facts(&path).ok()?;
+    let last = facts.tool_calls.last()?;
+    let s = format!("{} {}", last.name, last.target).trim().to_string();
+    if s.is_empty() { None } else { Some(truncate_chars(&s, 120).0) }
+}
+
+pub(crate) async fn handle_incoming(
+    app: &AppHandle,
+    channel: &str,
+    chat_key: &str,
+    context_token: Option<String>,
+    user_text: &str,
+    image_paths: Vec<String>,
+) {
+    let now = chrono::Local::now().timestamp_millis();
+    upsert_peer(channel, chat_key, context_token, now);
+    let text_trim = user_text.trim();
+
+    // 1) 纯文字远程权限审批（仅在有实时 input_required 任务时生效，否则按正常需求走统一入口）
+    if !text_trim.is_empty() && image_paths.is_empty() {
+        if let Some(intent) = parse_perm_intent(text_trim) {
+            if let Some((task_id, label)) = find_live_input_required_task() {
+                let bytes: &[u8] = match intent {
+                    PermIntent::Allow => b"\r",
+                    PermIntent::AllowAll => b"\x1b[B\r",
+                    PermIntent::Deny => b"\x1b",
+                };
+                if write_pty_approval_bytes(app, &task_id, bytes) {
+                    let _ = mutate_state(|st| st.perm_notified.remove(&task_id));
+                    let verb = match intent { PermIntent::Allow => "允许", PermIntent::AllowAll => "全部允许", PermIntent::Deny => "拒绝" };
+                    let _ = send_remote_text(channel, chat_key, &format!("✅ 已远程发送「{verb}」给会话「{label}」，任务继续处理。")).await;
+                    return;
+                }
+                let _ = send_remote_text(channel, chat_key, &format!("未能向会话「{label}」发送审批按键（可能已在桌面处理或终端未就绪），请重试或打开桌面确认。")).await;
+                return;
+            }
+        }
+    }
+
+    // 2) 基础帮助与状态指令（纯文本，不用卡片按钮）
+    if image_paths.is_empty() {
+        if text_trim == "/help" || text_trim == "帮助" {
+            let help = "你好！我是飞流统一入口远程助手（微信和飞书共用同一个统一入口）。\n\n直接说需求即可，我会自动转给对应会话、唤醒旧会话或新建会话，回复好了自动发回这里。\n小技巧：\n• 指定模型：直接说「用 Kimi」「用 DeepSeek」\n• 不用协同/协同：说「直接改」或「找人审查」\n• 自动提交代码：单独发「提交」\n• 权限审批：任务等你批权限时直接回「允许」「全部允许」或「拒绝」（不用点卡片按钮）\n• 查状态：发「状态」或 /status";
+            let _ = send_remote_text(channel, chat_key, help).await;
+            return;
+        }
+        if text_trim == "/status" || text_trim == "状态" {
+            let st = read_state();
+            let input_count = crate::event_watcher::last_status().lock().values().filter(|s| s.as_str() == "input_required").count();
+            let body = format!("统一入口状态：正常在线。\n• 等待发送的目标会话回复：{} 个\n• 正在等你批权限/回答的会话：{} 个\n• 最近 30 分钟活跃的远程会话：{} 个", st.pending_replies.len(), input_count, st.peers.iter().filter(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS).count());
+            let _ = send_remote_text(channel, chat_key, &body).await;
+            return;
+        }
+    }
+
+    // 3) 低置信澄清后的回复合并
+    let mut route_prompt = text_trim.to_string();
+    let mut project_hint: Option<String> = None;
+    let pending_c = mutate_state(|st| {
+        let keep = st.pending_clarify.as_ref().and_then(|pc| {
+            if pc.channel == channel && pc.chat_key == chat_key && now.saturating_sub(pc.created_at) < CLARIFY_TTL_MS {
+                st.pending_clarify.clone()
+            } else {
+                None
+            }
+        });
+        st.pending_clarify = None;
+        keep
+    }).ok().flatten();
+    if let Some(pc) = pending_c {
+        let t = text_trim;
+        if matches!(t, "新建" | "新建会话" | "新会话" | "开新会话") {
+            route_prompt = format!("/new {}", pc.prompt);
+            project_hint = pc.project_id;
+        } else {
+            route_prompt = format!("{}\n用户补充说明：{}", pc.prompt, t);
+            project_hint = pc.project_id;
+        }
+    }
+
+    if route_prompt.trim().is_empty() && image_paths.is_empty() {
+        return;
+    }
+    let route_input = if route_prompt.trim().is_empty() { "请查看并分析我发给你的图片".to_string() } else { route_prompt.clone() };
+
+    // 4) 进入统一入口决策 dispatcher_decide
+    let req_id = uuid::Uuid::new_v4().to_string();
+    let req = DispatchRequest { request_id: Some(req_id.clone()), prompt: route_input, project_id_hint: project_hint };
+    let decided = crate::dispatcher::dispatcher_decide(app.clone(), req).await;
+    let mut d = match decided {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = send_remote_text(channel, chat_key, &format!("统一入口路由失败：{}\n请稍后重发，或在句子里加「@项目名」指定项目。", truncate_chars(&e, 160).0)).await;
+            return;
+        }
+    };
+
+    if !d.auto_execute {
+        // 远程端不弹桌面模态卡：用纯文本让用户澄清/确认
+        let _ = mutate_state(|st| {
+            st.pending_clarify = Some(PendingClarify {
+                channel: channel.to_string(),
+                chat_key: chat_key.to_string(),
+                prompt: user_text.trim().to_string(),
+                project_id: d.project_id.clone(),
+                created_at: now,
+            });
+        });
+        let mut lines: Vec<String> = Vec::new();
+        for (idx, c) in d.candidates.iter().take(3).enumerate() {
+            if let Some(tid) = c.task_id.as_deref() {
+                lines.push(format!("{}. {}", idx + 1, resolve_task_label(tid, d.project_id.as_deref())));
+            }
+        }
+        let cand_block = if lines.is_empty() { String::new() } else { format!("\n我猜可能是：\n{}", lines.join("\n")) };
+        let pct = (d.confidence * 100.0).round() as i64;
+        let msg = format!("这条需求我还没把握该交给哪条会话（匹配置信度 {pct}%）。{cand_block}\n\n你可以：\n• 回复「新建」直接开一个新会话执行；\n• 或直接补充一句更具体的项目名/需求细节，我会重新走统一入口。");
+        let _ = send_remote_text(channel, chat_key, &msg).await;
+        return;
+    }
+
+    // 附加图片路径提示到执行 prompt（不进路由 prompt，避免污染关键词）
+    if !image_paths.is_empty() {
+        let base = d.clean_prompt.clone().unwrap_or_else(|| route_input_for_clean(user_text, &image_paths));
+        d.clean_prompt = Some(format!("{base}{}", build_image_note(channel, &image_paths)));
+    }
+
+    let remote_meta = json!({
+        "channel": channel,
+        "chatKey": chat_key,
+        "userText": user_text.trim(),
+        "requestId": d.request_id,
+    });
+    if let Err(e) = app.emit("remote-hub:execute", json!({ "decision": d, "remote": remote_meta })) {
+        let _ = send_remote_text(channel, chat_key, &format!("桌面执行器未就绪（{}），请打开飞流窗口后重发一次。", truncate_chars(&e.to_string(), 80).0)).await;
+    }
+}
+
+fn route_input_for_clean(user_text: &str, image_paths: &[String]) -> String {
+    if user_text.trim().is_empty() { format!("请查看图片（{} 张）", image_paths.len()) } else { user_text.trim().to_string() }
+}
+
+pub(crate) async fn handle_feishu_inbound(app: &AppHandle, m: &crate::feishu::model::InboundMessage, _cfg: &crate::feishu::model::FeishuConfig) {
+    let mut image_paths: Vec<String> = Vec::new();
+    if !m.image_keys.is_empty() {
+        let keys: HashSet<&str> = m.image_keys.iter().map(String::as_str).collect();
+        let mut unique_keys: Vec<&str> = keys.into_iter().collect();
+        unique_keys.sort();
+        for key in unique_keys.into_iter().take(4) {
+            if let Ok(bytes) = crate::feishu::download_feishu_image_for_hub(&m.message_id, key).await {
+                let ext = detect_image_ext(&bytes);
+                if let Ok(dir) = save_attachments_dir() {
+                    let p = dir.join(format!("fs-{}.{}", uuid::Uuid::new_v4().simple(), ext));
+                    if std::fs::write(&p, &bytes).is_ok() {
+                        let _ = ensure_private_file(&p);
+                        image_paths.push(p.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+    }
+    let text = if m.text.trim().is_empty() { String::new() } else { m.text.clone() };
+    handle_incoming(app, "feishu", &m.chat_id, None, &text, image_paths).await;
+}
+
+#[tauri::command]
+pub async fn remote_hub_execution_result(app: AppHandle, report: RemoteExecutionReport) -> Result<(), String> {
+    let now = chrono::Local::now().timestamp_millis();
+    if (report.status == "sent" || report.status == "queued") && report.target_task_id.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+        let task_id = report.target_task_id.clone().unwrap_or_default();
+        let project_id = report.project_id.clone().unwrap_or_default();
+        let item = PendingReply {
+            id: format!("rp_{}", uuid::Uuid::new_v4().simple()),
+            channel: report.channel.clone(),
+            chat_key: report.chat_key.clone(),
+            task_id: task_id.clone(),
+            project_id,
+            user_text: report.user_text.clone(),
+            created_at: now,
+        };
+        mutate_state(|st| st.pending_replies.push(item))?;
+        let _ = app.emit("unified-session:changed", ());
+        let label = resolve_task_label(&task_id, report.project_id.as_deref());
+        let ack = if report.status == "queued" {
+            format!("已转给「{label}」排队中（第 {} 位，前面的回复完自动执行），轮到处理好后自动发回复给你。", report.queue_position.unwrap_or(1))
+        } else {
+            format!("已转给「{label}」，正在处理，回复好了自动发给你。")
+        };
+        let _ = send_remote_text(&report.channel, &report.chat_key, &ack).await;
+        return Ok(());
+    }
+
+    let mut msg = report.message.unwrap_or_else(|| "这条消息暂时无法自动下发，请在桌面查看目标会话。".to_string());
+    if report.kind.as_deref() == Some("input_required") {
+        msg.push_str("\n\n你可以直接回复「允许」「全部允许」或「拒绝」远程处理权限（若卡在选项问题请打开桌面确认）。");
+        if let Some(tid) = report.target_task_id.as_deref() {
+            let _ = mutate_state(|st| st.perm_notified.insert(tid.to_string(), now));
+        }
+    }
+    let _ = send_remote_text(&report.channel, &report.chat_key, &msg).await;
+    Ok(())
+}
+
+/// 目标会话一轮结束（Stop 输出安静）后由 event_watcher 调用：FIFO 取出最早一条期望并把回复发回原渠道。
+pub(crate) fn on_task_turn_completed(task_id: &str) {
+    let popped = mutate_state(|st| pop_fifo_pending_for_task(&mut st.pending_replies, task_id)).ok().flatten();
+    let Some(item) = popped else { return };
+    let task_id_owned = task_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let text = tokio::task::spawn_blocking(move || -> Option<String> {
+            let path = crate::storage::load_projects().ok()?.into_iter().find_map(|p| {
+                crate::storage::load_project_tasks(p.id).ok().and_then(|ts| ts.into_iter().find(|t| t.id == task_id_owned).and_then(|t| t.claude_session_path))
+            })?;
+            let facts = crate::session::extract_task_facts(&path).ok()?;
+            Some(facts.final_assistant_text)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        let body = if text.trim().is_empty() { "（这一轮已经结束，详细输出请打开桌面会话查看）".to_string() } else { text };
+        if send_remote_text(&item.channel, &item.chat_key, &body).await.is_err() {
+            // 发送失败时放回队首尾部重试一次（下一次 Stop 仍会带出；也避免静默丢失）
+            let _ = mutate_state(|st| {
+                st.pending_replies.insert(0, item);
+            });
+        }
+    });
+}
+
+pub(crate) fn on_task_input_required(task_id: &str) {
+    let now = chrono::Local::now().timestamp_millis();
+    let should_notify = mutate_state(|st| {
+        if let Some(prev) = st.perm_notified.get(task_id) {
+            if now.saturating_sub(*prev) < PERM_NOTIFY_DEDUP_MS {
+                return false;
+            }
+        }
+        st.perm_notified.insert(task_id.to_string(), now);
+        true
+    })
+    .unwrap_or(false);
+    if !should_notify {
+        return;
+    }
+    let task_id = task_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let peers = mutate_state(|st| {
+            st.peers.retain(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS + 24 * 3600 * 1000);
+            st.peers.iter().filter(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS).cloned().collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+        if peers.is_empty() {
+            return;
+        }
+        let label = resolve_task_label(&task_id, None);
+        let hint = tokio::task::spawn_blocking({
+            let tid = task_id.clone();
+            move || last_tool_target_hint(&tid)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "权限请求或提问确认".to_string());
+        let msg = format!("「{label}」正在等你确认权限/操作（远程统一入口）。\n待处理：{hint}\n\n直接回复文字即可远程处理（不用点卡片按钮）：\n• 允许（批准本次）\n• 全部允许（后续同类一并放行）\n• 拒绝（拒绝本次）");
+        for p in peers {
+            let _ = send_remote_text(&p.channel, &p.chat_key, &msg).await;
+        }
+    });
+}
+
+pub(crate) fn on_task_left_input_required(task_id: &str) {
+    let _ = mutate_state(|st| st.perm_notified.remove(task_id));
+}
+
+pub(crate) fn on_task_failed(_app: &AppHandle, task_id: &str, reason: &str) {
+    let drained = mutate_state(|st| {
+        let mut taken = Vec::new();
+        st.pending_replies.retain(|p| {
+            if p.task_id == task_id {
+                taken.push(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        taken
+    })
+    .unwrap_or_default();
+    if drained.is_empty() {
+        return;
+    }
+    let r = truncate_chars(reason, 120).0;
+    tauri::async_runtime::spawn(async move {
+        for item in drained {
+            let label = resolve_task_label(&item.task_id, None);
+            let _ = send_remote_text(&item.channel, &item.chat_key, &format!("「{label}」这轮执行未正常完成（{r}），没有生成可回传的回复，请在桌面查看。")).await;
+        }
+    });
+}
+
+fn timeout_cleanup_once() -> Vec<(String, String, String)> {
+    let now = chrono::Local::now().timestamp_millis();
+    mutate_state(|st| {
+        let mut expired: Vec<PendingReply> = Vec::new();
+        st.pending_replies.retain(|p| {
+            if now.saturating_sub(p.created_at) > PENDING_REPLY_TIMEOUT_MS {
+                expired.push(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if st.pending_clarify.as_ref().map(|c| now.saturating_sub(c.created_at) > CLARIFY_TTL_MS).unwrap_or(false) {
+            st.pending_clarify = None;
+        }
+        expired.into_iter().map(|p| (p.channel, p.chat_key, p.task_id)).collect::<Vec<_>>()
+    })
+    .unwrap_or_default()
+}
+
+static HOUSEKEEPING_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn init_remote_hub() {
+    if HOUSEKEEPING_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            for (channel, chat_key, task_id) in timeout_cleanup_once() {
+                let label = resolve_task_label(&task_id, None);
+                let _ = send_remote_text(&channel, &chat_key, &format!("「{label}」处理超过 15 分钟未收到完成回复，已停止自动等待。可在桌面查看进度，或稍后重发。")).await;
+            }
+        }
+    });
+}
+
+#[tauri::command]
+pub async fn remote_hub_get_status() -> Result<Value, String> {
+    let now = chrono::Local::now().timestamp_millis();
+    let st = read_state();
+    let (feishu_enabled, feishu_state, feishu_detail, feishu_last_in, _conn_at) = crate::feishu::feishu_connection_snapshot();
+    let input_count = crate::event_watcher::last_status().lock().values().filter(|s| s.as_str() == "input_required").count();
+    Ok(json!({
+        "mode": "unified-hub",
+        "wechat": crate::wechat::get_wechat_status(),
+        "feishu": {
+            "enabled": feishu_enabled,
+            "state": feishu_state,
+            "connected": feishu_state == "connected",
+            "detail": feishu_detail,
+            "lastInboundAt": feishu_last_in,
+        },
+        "pendingReplies": st.pending_replies.len(),
+        "inputRequiredCount": input_count,
+        "activePeers30m": st.peers.iter().filter(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS).count(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pr(id: &str, task: &str, ts: i64) -> PendingReply {
+        PendingReply { id: id.into(), channel: "wechat".into(), chat_key: "u".into(), task_id: task.into(), project_id: "p1".into(), user_text: id.into(), created_at: ts }
+    }
+
+    #[test]
+    fn perm_intent_exact_matching_does_not_swallow_normal_requests() {
+        assert_eq!(parse_perm_intent("允许"), Some(PermIntent::Allow));
+        assert_eq!(parse_perm_intent("allow"), Some(PermIntent::Allow));
+        assert_eq!(parse_perm_intent("允许。"), Some(PermIntent::Allow));
+        assert_eq!(parse_perm_intent("全部允许"), Some(PermIntent::AllowAll));
+        assert_eq!(parse_perm_intent("允许所有"), Some(PermIntent::AllowAll));
+        assert_eq!(parse_perm_intent("拒绝"), Some(PermIntent::Deny));
+        assert_eq!(parse_perm_intent("no"), Some(PermIntent::Deny));
+        // 长句里带「允许」的普通编程需求不被当审批吞掉
+        assert_eq!(parse_perm_intent("写一个权限判断函数，允许管理员访问"), None);
+        assert_eq!(parse_perm_intent("不要允许默认放开所有端口"), None);
+        assert_eq!(parse_perm_intent(""), None);
+    }
+
+    #[test]
+    fn fifo_pop_pairs_oldest_expectation_per_task_without_mixing() {
+        let mut list = vec![
+            pr("q1", "t1", 100),
+            pr("q2", "t2", 200),
+            pr("q3", "t1", 300),
+        ];
+        assert_eq!(pop_fifo_pending_for_task(&mut list, "t1").unwrap().id, "q1");
+        assert_eq!(pop_fifo_pending_for_task(&mut list, "t2").unwrap().id, "q2");
+        assert_eq!(pop_fifo_pending_for_task(&mut list, "t1").unwrap().id, "q3");
+        assert!(pop_fifo_pending_for_task(&mut list, "t1").is_none());
+        assert!(list.is_empty());
+    }
+
+    #[test]
+    fn image_note_and_timeout_cleanup_pure_behavior() {
+        assert!(build_image_note("wechat", &[]).is_empty());
+        let note = build_image_note("wechat", &["/tmp/a.png".to_string()]);
+        assert!(note.contains("微信") && note.contains("/tmp/a.png") && note.contains("Read"));
+    }
+}

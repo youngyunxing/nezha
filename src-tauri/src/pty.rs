@@ -245,6 +245,10 @@ fn finalize_task_exit(
 
     // 只读旁路：先记录终态状态迁移（供 status_changed），再发 task.finished（带真实会话统计）。
     crate::event_watcher::note_status(task_id, status);
+    if status == "failed" {
+        let reason = payload.get("failure_reason").and_then(|v| v.as_str()).unwrap_or("任务进程退出失败");
+        crate::remote_hub::on_task_failed(app, task_id, reason);
+    }
     let project_id = telemetry_project_id(project_path);
     let mut data = serde_json::json!({ "status": status });
     if let Some(reason) = payload.get("failure_reason").and_then(|v| v.as_str()) {

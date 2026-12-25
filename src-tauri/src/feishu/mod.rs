@@ -538,6 +538,11 @@ async fn process_inbound_message(app: AppHandle, m: model::InboundMessage) {
         note_activity_in(&mut g, "inbound", &format!("收到飞书消息：{}", clean_text(&m.text, 80)));
     }
 
+    if cfg.unified_hub_mode {
+        crate::remote_hub::handle_feishu_inbound(&app, &m, &cfg).await;
+        return;
+    }
+
     let reply_to = ReplyTarget {
         reply_message_id: m.message_id.clone(),
         chat_id: m.chat_id.clone(),
@@ -1198,6 +1203,7 @@ pub async fn feishu_save_config(app: AppHandle, input: FeishuSaveInput) -> Resul
             allow_all_users_in_dm: input.allow_all_users_in_dm,
             allowed_user_open_ids: clean_id_list(&input.allowed_user_open_ids),
             allowed_chat_ids: clean_id_list(&input.allowed_chat_ids),
+            unified_hub_mode: old.unified_hub_mode,
         };
         if cfg.enabled && cfg.app_secret.is_empty() {
             return Err("开启连接前请填写 App Secret（或已保存的密钥仍在，若清空请重填）".to_string());
@@ -1502,4 +1508,31 @@ mod tests {
         let handled = feishu_report_execution(inp).await.unwrap();
         assert!(!handled, "desktop-origin requestId must not trigger Feishu network call");
     }
+}
+
+/// 供统一远程入口中枢（remote_hub）发送纯文本回复到指定 chat_id。
+pub(crate) async fn send_feishu_text_for_hub(chat_id: &str, text: &str) -> Result<(), String> {
+    let cfg = {
+        let c = rt().lock().config_cache.clone();
+        if c.app_id.trim().is_empty() {
+            config::feishu_dir_prod().map(|d| config::load_config_in(&d)).unwrap_or_default()
+        } else {
+            c
+        }
+    };
+    ws::send_text_message(&cfg, chat_id, text).await
+}
+
+/// 供统一远程入口中枢下载飞书消息图片字节。
+pub(crate) async fn download_feishu_image_for_hub(message_id: &str, file_key: &str) -> Result<Vec<u8>, String> {
+    let cfg = config::feishu_dir_prod().map(|d| config::load_config_in(&d)).unwrap_or_default();
+    ws::download_image_resource_bytes(&cfg, message_id, file_key).await
+}
+
+/// 返回内置飞书长连接状态快照（供统一远程状态视图展示，不含凭证）。
+pub(crate) fn feishu_connection_snapshot() -> (bool, String, String, Option<i64>, Option<i64>) {
+    let g = rt().lock();
+    let enabled = g.config_cache.enabled;
+    let state = g.status.state.clone();
+    (enabled, state, g.status.detail.clone(), g.status.last_inbound_at, g.status.connected_at)
 }

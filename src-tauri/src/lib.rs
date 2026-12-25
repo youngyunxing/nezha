@@ -26,6 +26,8 @@ mod session_idle;
 mod storage;
 mod telemetry;
 mod unified_session;
+mod remote_hub;
+mod wechat;
 mod worktree_sync;
 
 use session::ClaudeSessionInfo;
@@ -172,6 +174,8 @@ pub fn run() {
             crate::autonomy::init();
             crate::feishu::init(app.handle().clone());
             crate::session_idle::init_idle_reaper(app.handle().clone());
+            crate::remote_hub::init_remote_hub();
+            crate::wechat::init_wechat(app.handle().clone());
             Ok(())
         })
         .manage(TaskManager {
@@ -343,6 +347,8 @@ pub fn run() {
             cc_bridge::cc_bridge_get_status,
             cc_bridge::cc_bridge_start_feishu_bind,
             cc_bridge::cc_bridge_open_auth_page,
+            remote_hub::remote_hub_get_status,
+            remote_hub::remote_hub_execution_result,
             unified_session::unified_session_list_records,
             unified_session::unified_session_record_activity,
             feishu::feishu_get_config,
@@ -373,6 +379,7 @@ pub fn run() {
             // CPU 和 API 额度。
             if let tauri::RunEvent::Exit = event {
                 crate::pty::mark_app_exiting();
+                crate::wechat::stop_wechat_loop();
                 crate::feishu::shutdown();
                 app_handle.state::<TaskManager>().kill_all_children();
                 crate::telemetry::flush_and_shutdown(std::time::Duration::from_secs(2));

@@ -573,7 +573,51 @@ interface RouteDecision {
 
 ## 9. Feishu 后续接入
 
-### 9.0 默认飞书远程通道：本地 `cc-connect` 微信同款桥（2026-12-25 定稿，替代手填 App ID 直连）
+### 9.0 微信与飞书统一远程通道（2026-12-25 下午最终拍板：都直连 Flow Router 统一入口，只对接一个地方；cc-connect 仅保留其他 bot 与 cron）
+
+用户在微信实测发现回复是 `你好！… *ccs-claude-kimi--k3.2-flash[1m] · out 40 · in 52.6k … ~/Downloads/ClaudeWorkWeixin*`，明确指出这是 **cc-connect 自己在 `ClaudeWorkWeixin` 目录里跑的一个独立 Claude 会话**，绕过了 Flow Router 统一入口与模型/会话/规则体系。据此拍板：**微信和飞书都对接到统一入口、只对接一个地方，原 cc-connect 对微信与飞流这两个通道的 Agent 对接不要了**；cc-connect 进程本身保留运行（其余 6 个飞书 bot 与 10 个定时任务全部在 `claude-cron` 等别的项目下，完全不受影响）。
+
+- **架构（唯一汇合点 = 后端 `src-tauri/src/remote_hub.rs`）**：
+  ```
+  微信 iLink 长轮询（src-tauri/src/wechat/ 原生 Rust） ─┐
+                                                        ├─→ remote_hub::handle_incoming（唯一汇合点）
+  飞书 WS 长连接（feishu/ WS Adapter + unified_hub_mode）─┘         │ ① 纯文字远程权限审批短路（仅 input_required 硬门）
+                                                                    │ ② 其余消息 → dispatcher_decide（统一入口决策）
+                                                                    ▼
+                                              emit "remote-hub:execute" → 前端单例 DispatchExecutor
+                                              （executeRemotePrecomputedDecision，ctx.remote 透传；
+                                                channel != "desktop" 绝不跳屏、不改桌面 draft/状态）
+                                                                    │ ③ 通过 remote_hub_execution_result 回报执行结果
+                                                                    ▼
+                                      remote_hub 按 taskId FIFO 登记期望回复 → 发简短受理回执到原渠道
+                                                                    │ ④ 目标会话 Stop（输出安静）触发 on_task_turn_completed
+                                                                    ▼
+                                      按 taskId FIFO 取最早一条期望 → 取 JSONL final_assistant_text → 发回原渠道
+                                      （同时统一会话记录里也有同一组「引用原话+回复」，统一会话一处可见）
+  ```
+- **微信原生适配器（`src-tauri/src/wechat/`）**：
+  - 凭证：从原 `~/.cc-connect/config.toml` 的 `weixin` 平台只读迁移一次到 `~/.nezha/channels/wechat/config.json`（`base_url`、`cdn_base_url`、`token`），**0600** 私有文件；token 只发给官方 `ilinkai.weixin.qq.com` / `*.weixin.qq.com` 域名（URL host 白名单校验 + `redirect(Policy::none())`），绝不写日志或前端 DTO。
+  - 协议：`POST /ilink/bot/getupdates`（`Authorization: Bearer <token>`、`AuthorizationType: ilink_bot_token`、`X-WECHAT-UIN: base64(uint32)`，body `{ get_updates_buf, base_info: { channel_version } }`，超时随响应 `longpolling_timeout_ms` 调整，请求超时按正常空轮询处理）；游标 `get_updates_buf` 每批原子写 `state.json`（0600），重启从游标续拉不丢消息；`context_token` 按 `from_user_id` 持久化供回发；按 `from|message_id|seq|create_time_ms|client_id` 去重（最近 500 条落盘）并跳过启动前 60 秒以上的离线积压；只收 `message_type` 0/1 且非 bot 自循环。
+  - 回发：`POST /ilink/bot/sendmessage`（`message_type=2`、`message_state=2`、`text_item`、`context_token`、UUID `client_id`），长回复按字符安全切成 ≤2800 字分片顺序发送，检查 `ret == 0`；`errcode=-14` 标记会话过期并在状态里提示需重扫码。
+  - 图片：`item.type == 2` 用 `media.encrypt_query_param` 下载 `<cdn_base>/download?encrypted_query_param=...`，AES key 优先取 `image_item.aeskey`（32 位 hex 16 字节）否则 `media.aes_key`（base64 16 字节或 base64(32 hex)），用**纯 Rust AES-128-ECB + PKCS#7 去填充**解密（零新增 Cargo 依赖，FIPS-197 官方向量单测验证）落盘为本地图片文件。
+- **飞书原生适配器改造（复用 Step 14 长连接）**：
+  - `FeishuConfig` 新增 `unified_hub_mode`（默认 false 兼容旧测试；本机开启写 `true`）：为 true 时 `process_inbound_message` 在**完成原有白名单校验、离线 60s 积压跳过与 message_id 持久去重之后**直接调用 `remote_hub::handle_feishu_inbound` 并返回——**不执行旧的 `/bind` 绑定优先绕过逻辑、不弹按钮确认卡**（全部回复走纯文本 `send_text_message`，因此**完全不需要配置 `card.action.trigger` 卡片回调**，永久避开「尚未配置卡片回调」弹窗！）。
+  - 图片支持：`parse_message_receive_event` 放行 `message_type == "image"` 并提取 `image` 与 `post` 富文本里的 `image_key` 列表到 `image_keys`；`remote_hub` 调 `/open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=image` 下载字节落盘为本地图片（0600），`cardkit:card:write` 和 `im:resource` 权限已实测具备。
+- **图片进入会话方式**：`remote_hub` 把图片下载到私有 `~/.nezha/remote-hub/attachments/`（0700/0600），在执行 prompt 末尾附上图片绝对路径提示「请用 Read 工具查看图片」（Claude Code 原生 `Read` 工具直接多模态读本地图片，且路径不污染路由匹配关键词）。
+- **统一入口决策与执行衔接**：
+  - `remote_hub` 调 `dispatcher_decide(app, DispatchRequest { request_id, prompt, project_id_hint: None })`；`decision.auto_execute == true` 时 emit `"remote-hub:execute"` `{ decision, remote: { channel, chatKey, userText, requestId } }` 给前端 `useDispatcher`（新增监听），调 `executor.executeRemotePrecomputedDecision(d, rawPrompt, remote, channel)` 走与普通桌面统一入口完全相同的 `runRoute` / `DispatchExecutor`（按 taskId FIFO 队列、latch 防抢跑、`input_required` 门、`resume_task` 带 `initialPrompt`、难度自动模型档位、能力自动挂载全部一致）。因 `ctx.channel != "desktop"`，`patchChannel`/`notifyChannel`/`afterSuccess` 不修改桌面 `useDispatcher` 弹窗/draft 状态、不跳屏、不弹桌面 banner。
+  - `!decision.auto_execute`（低置信 `clarify`）不弹桌面卡：直接在远程聊天回纯文本列出候选会话并提示「回复『新建』直接开新会话执行，或补充更具体的项目/会话描述再发一次」，记入 `pending_clarify`（10 分钟有效）；同聊天下一句话自动合并进原需求重走 `dispatcher_decide`（回「新建」则加 `/new` 前缀强制新建）。
+  - 执行结果通过 Tauri 命令 `remote_hub_execution_result` 回报：
+    - `status: "sent" | "queued"`（已知目标 `taskId`）：写入 `state.json` 的 `pending_replies`（按 `taskId` FIFO），并立即给远程聊天发一条简洁受理回执（如「已转给「项目 · 会话」，正在处理，回复好了自动发给你」或「已排队（第 N 位），前面完成后自动发」——**绝无 `*model tokens ctx%` 尾注**）；随后 `Stop` 完成时按该 `taskId` 最早一条期望把回复发回原渠道并移除。15 分钟超时未回复自动清理并发超时提示，绝不无限干等；目标 `failed` 时立即回报失败原因并清理期望。
+    - `status: "immediate"`：立即把结果文本发回远程聊天（例如目标正 `input_required` 时直接提示该会话正在等审批并给出文字审批指引，同时挂起权限通知）。
+- **纯文字远程权限审批（不依赖任何卡片回调）**：
+  - `event_watcher::emit_active_status` 作为状态单点在状态变为 `input_required` 时通知 `remote_hub::on_task_input_required`（离开该状态时清除 `perm_notified`）：向**最近 30 分钟内有发消息记录的远程聊天（微信/飞书）**推送一条权限提示（含项目·会话标题、最近一次工具调用目标摘要如命令/文件路径，以及「回复『允许』『全部允许』或『拒绝』」指引），同一任务一次 `input_required` 周期只推一次防刷屏。
+  - `handle_incoming` 收到消息先判是否是审批意图词（`允许/同意/可以/y/allow/yes` → Allow；`全部允许/允许所有/allow all` → AllowAll；`拒绝/不允许/no/n/deny` → Deny）**且当前确实存在 `last_status == "input_required"` 的任务**：确认目标任务**实时** `last_status == "input_required"` 后，向其 `pty_writers` 写入对应导航按键（Allow → `\r` 选中默认第 1 项 Yes；AllowAll → `\x1b[B\r` 下移第 2 项并回车；Deny → `\x1b` Esc 拒绝），立即回执确认文字并从 `perm_notified` 清除。
+    - **安全硬门**：若当前没有任何 `input_required` 任务，或写前复查状态已离开 `input_required`（例如用户已在桌面批过了），**绝不往 PTY 写任何字节**，把「允许」等文字当普通需求正常走统一入口。无人近 30 分钟远程交互时也不主动外发权限提示。
+- **cc-connect 侧切换（一次性迁移操作）**：先从 `config.toml` 读出微信 `token`/`base_url` 与「飞流」`app_id`/`app_secret` 保存到 Flow Router 的 `0600` 配置（`~/.nezha/channels/wechat/config.json` 与 `~/.nezha/channels/feishu/config.json` 后者设 `enabled=true`、`unified_hub_mode=true`、`allow_all_users_in_dm=true`）；备份原 `config.toml` 后**删除整个 `claude-weixin` 的 `[[projects]]` 块**（已核实 `claude-weixin` 下零 cron 任务、10 个 cron 全在 `claude-cron` 下），`POST /api/v1/restart` 优雅自重启并确认剩余 6 个项目与 10 个 cron 全部正常且 `claude-weixin` 已消失。严格保证 **cc-connect 先停掉这两个平台后，Flow Router 再连同一个微信 token / 同一个飞书 `app_id`**，绝不双跑抢消息。右栏「远程入口」面板改为展示这两个原生通道直连统一入口的实时状态（无开关、无凭证表单）。
+- **运行边界（如实说明）**：微信与飞书原生适配器跑在 Flow Router App 进程内（App 最小化/隐藏到 Dock 持续在线，红叉关窗也是收起到 Dock 不断线）；**只有 `⌘Q` 完全退出 App 时两个远程通道暂停**，重开 App 自动恢复长轮询游标与 WS 连接。其他 6 个飞书机器人和 cron 定时任务由常驻 cc-connect 承载，不受 Flow Router 开关影响。
+
+### 9.0A 历史方案存档：曾用本地 `cc-connect` 桥承载微信与飞书（已被上文替代，不再作为默认）
 
 用户拍板：飞书不再让用户在设置里手填 App ID / App Secret（设置里也不展示开关与表单），直接复用本机正在运行的 `cc-connect`——把「给微信用的那个（`claude-weixin` 项目）」也给飞书用，并**支持远程权限与问答审批**（推翻早期「权限永不远程代批」约束）。以下结论全部对照本机运行的 `cc-connect v1.4.1` 官方源码（`core/setup.go`、`core/management.go`、`core/engine.go`、`config/config.go`、`platform/feishu/ws_shared.go`、`cmd/cc-connect/main.go`）逐行核实。
 

@@ -45,6 +45,9 @@ pub struct FeishuConfig {
     pub allowed_user_open_ids: Vec<String>,
     #[serde(default)]
     pub allowed_chat_ids: Vec<String>,
+    /// true 时入站消息直接进 remote_hub 统一入口（纯文本收发与文字权限审批，不走旧 /bind 与按钮确认卡）
+    #[serde(default)]
+    pub unified_hub_mode: bool,
 }
 
 impl Default for FeishuConfig {
@@ -57,6 +60,7 @@ impl Default for FeishuConfig {
             allow_all_users_in_dm: false,
             allowed_user_open_ids: Vec::new(),
             allowed_chat_ids: Vec::new(),
+            unified_hub_mode: false,
         }
     }
 }
@@ -302,7 +306,40 @@ pub(crate) struct InboundMessage {
     pub sender_type: String,
     pub message_type: String,
     pub text: String,
+    pub image_keys: Vec<String>,
     pub create_time_ms: i64,
+}
+
+/// 提取飞书图片消息（`image`）或富文本（`post`）中的 `image_key` 列表（去重、最多 8 个）。
+pub(crate) fn extract_image_keys(message_type: &str, content_raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Ok(v) = serde_json::from_str::<Value>(content_raw) else { return out };
+    let mut push_key = |k: Option<&Value>| {
+        if let Some(s) = k.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && !s.contains('"') && s.len() < 200) {
+            let s = s.to_string();
+            if !out.contains(&s) && out.len() < 8 {
+                out.push(s);
+            }
+        }
+    };
+    if message_type == "image" {
+        push_key(v.get("image_key"));
+        return out;
+    }
+    if message_type == "post" {
+        if let Some(paragraphs) = v.get("content").and_then(Value::as_array) {
+            for p in paragraphs.iter().take(30) {
+                if let Some(runs) = p.as_array() {
+                    for r in runs {
+                        if r.get("tag").and_then(Value::as_str) == Some("img") {
+                            push_key(r.get("image_key"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 fn extract_text_content(message_type: &str, content_raw: &str) -> Option<String> {
@@ -414,9 +451,11 @@ pub(crate) fn parse_message_receive_event(v: &Value, now_ms: i64) -> Option<Inbo
     let root_id = msg.get("root_id").and_then(Value::as_str).map(str::to_string);
     let message_type = msg.get("message_type").and_then(Value::as_str).unwrap_or("text").to_string();
     let content_raw = msg.get("content").and_then(Value::as_str).unwrap_or("{}");
-    let raw_text = extract_text_content(&message_type, content_raw)?;
+    let image_keys = extract_image_keys(&message_type, content_raw);
+    let raw_text_opt = extract_text_content(&message_type, content_raw);
+    let raw_text = raw_text_opt.unwrap_or_default();
     let cleaned = if chat_type == "group" { clean_group_mentions(&raw_text) } else { raw_text.trim().to_string() };
-    if cleaned.trim().is_empty() {
+    if cleaned.trim().is_empty() && image_keys.is_empty() {
         return None;
     }
     let create_time_ms = parse_event_time_ms(msg.get("create_time").and_then(Value::as_str), now_ms);
@@ -430,6 +469,7 @@ pub(crate) fn parse_message_receive_event(v: &Value, now_ms: i64) -> Option<Inbo
         sender_type,
         message_type,
         text: clean_text(&cleaned, 6_000),
+        image_keys,
         create_time_ms,
     })
 }
@@ -654,4 +694,28 @@ pub struct FeishuActivityItem {
     pub ts: i64,
     pub kind: String,
     pub summary: String,
+}
+
+#[cfg(test)]
+mod extra_image_model_tests {
+    use super::*;
+
+    #[test]
+    fn image_and_post_image_keys_extracted_and_pure_image_allowed() {
+        let img_ev = json!({
+            "schema": "2.0",
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_u1" }, "sender_type": "user" },
+                "message": {
+                    "message_id": "om_img1", "chat_id": "oc_c1", "chat_type": "p2p",
+                    "message_type": "image", "create_time": "1800000000000",
+                    "content": "{\"image_key\":\"img_v3_abc123\"}"
+                }
+            }
+        });
+        let m = parse_message_receive_event(&img_ev, 1_800_000_000_000).unwrap();
+        assert_eq!(m.image_keys, vec!["img_v3_abc123".to_string()]);
+        assert!(m.text.is_empty());
+    }
 }

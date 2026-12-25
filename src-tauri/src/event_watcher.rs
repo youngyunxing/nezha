@@ -373,6 +373,7 @@ fn handle_stop_after_output_quiet(app: &AppHandle, ev: &HookEvent) {
         let tp_for_us = ev.transcript_path.clone();
         thread::spawn(move || {
             crate::unified_session::record_stopped_turn(&app_for_us, &tid_for_us, &sid_for_us, &tp_for_us);
+            crate::remote_hub::on_task_turn_completed(&tid_for_us);
         });
     });
 }
@@ -484,6 +485,11 @@ fn emit_active_status(app: &AppHandle, ev: &HookEvent, status: &str) {
         "task-status",
         serde_json::json!({ "task_id": ev.task_id, "status": status }),
     );
+    if status == "input_required" {
+        crate::remote_hub::on_task_input_required(&ev.task_id);
+    } else {
+        crate::remote_hub::on_task_left_input_required(&ev.task_id);
+    }
     let mut data = serde_json::json!({ "to": status, "source": "hook" });
     if let Some(p) = prev {
         data["from"] = serde_json::json!(p);

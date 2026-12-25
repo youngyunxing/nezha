@@ -517,3 +517,68 @@ mod tests {
         assert_eq!(items, vec!["om_loop_msg1|分片合并成功".to_string(), "om_loop_msg1|分片合并成功".to_string()]);
     }
 }
+
+/// 发送纯文本消息到指定 chat_id（无需任何卡片回调，分片 ≤2800 字符自动顺序发）。
+pub(crate) async fn send_text_message(cfg: &FeishuConfig, chat_id: &str, text: &str) -> Result<(), String> {
+    let domain = super::model::normalize_feishu_domain(&cfg.domain);
+    let url = format!("{domain}/open-apis/im/v1/messages?receive_id_type=chat_id");
+    let chunks = crate::wechat::split_text_chunks(text.trim(), 2800);
+    for chunk in chunks {
+        if chunk.trim().is_empty() {
+            continue;
+        }
+        let content = serde_json::to_string(&json!({ "text": chunk })).map_err(|e| e.to_string())?;
+        let body = json!({ "receive_id": chat_id, "msg_type": "text", "content": content });
+        let mut token = super::get_cached_token(cfg, false).await?;
+        for attempt in 0..2 {
+            match post_im_card(url.clone(), body.clone(), &token).await {
+                Ok(_) => break,
+                Err((code, msg)) => {
+                    if is_token_invalid_code(code) && attempt == 0 {
+                        token = super::get_cached_token(cfg, true).await?;
+                        continue;
+                    }
+                    return Err(format!("发送飞书文本失败 code={code}：{msg}"));
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    Ok(())
+}
+
+fn safe_resource_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// 下载消息里的图片资源原始字节（带 tenant_access_token，token 失效自动刷新重试一次）。
+pub(crate) async fn download_image_resource_bytes(cfg: &FeishuConfig, message_id: &str, file_key: &str) -> Result<Vec<u8>, String> {
+    if !safe_resource_id(message_id) || !safe_resource_id(file_key) {
+        return Err("非法的消息或资源 ID".into());
+    }
+    let domain = super::model::normalize_feishu_domain(&cfg.domain);
+    let url = format!("{domain}/open-apis/im/v1/messages/{message_id}/resources/{file_key}?type=image");
+    let mut token = super::get_cached_token(cfg, false).await?;
+    for attempt in 0..2 {
+        let resp = http_client()?
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .map_err(|e| format!("下载图片网络错误：{}", e.without_url()))?;
+        let status = resp.status();
+        if status.is_success() {
+            let bytes = resp.bytes().await.map_err(|e| format!("读取图片字节失败：{}", e.without_url()))?.to_vec();
+            if bytes.is_empty() {
+                return Err("下载到空图片".into());
+            }
+            return Ok(bytes);
+        }
+        if attempt == 0 && (status.as_u16() == 401 || status.as_u16() == 403) {
+            token = super::get_cached_token(cfg, true).await?;
+            continue;
+        }
+        return Err(format!("下载飞书图片 HTTP {}", status.as_u16()));
+    }
+    Err("下载飞书图片重试耗尽".into())
+}
