@@ -515,7 +515,7 @@ pub(crate) async fn handle_incoming(
     };
 
     if !d.auto_execute {
-        // 远程端不弹桌面模态卡：用纯文本让用户澄清/确认
+        // 自「默认新建」规则后，走到这里只剩安全/状态硬门（低置信路由已自动新建，不再让用户回「新建」）。
         let _ = mutate_state(|st| {
             upsert_peer_clarify(st, PendingClarify {
                 channel: channel.to_string(),
@@ -525,15 +525,17 @@ pub(crate) async fn handle_incoming(
                 created_at: now,
             });
         });
-        let mut lines: Vec<String> = Vec::new();
-        for (idx, c) in d.candidates.iter().take(3).enumerate() {
-            if let Some(tid) = c.task_id.as_deref() {
-                lines.push(format!("{}. {}", idx + 1, resolve_task_label(tid, d.project_id.as_deref())));
+        let msg = match d.block_reason.as_deref() {
+            Some("target_input_required") => {
+                let label = d.task_id.as_deref().map(|tid| resolve_task_label(tid, d.project_id.as_deref())).unwrap_or_else(|| "目标会话".to_string());
+                format!("会话「{label}」正在等你确认权限或回答问题，为避免误按没有自动写入。\n• 若是权限确认：直接回「允许」「全部允许」或「拒绝」处理；\n• 想另开新会话并行干：回「新建」或发「/new 需求」。")
             }
-        }
-        let cand_block = if lines.is_empty() { String::new() } else { format!("\n我猜可能是：\n{}", lines.join("\n")) };
-        let pct = (d.confidence * 100.0).round() as i64;
-        let msg = format!("这条需求我还没把握该交给哪条会话（匹配置信度 {pct}%）。{cand_block}\n\n你可以：\n• 回复「新建」直接开一个新会话执行；\n• 或直接补充一句更具体的项目名/需求细节，我会重新走统一入口。");
+            Some("process_alive") => "目标会话进程仍在运行但连接已断开（为避免重复起进程暂未发送）。请先在飞流桌面点「重连」，或回「新建」另开会话执行。".to_string(),
+            Some("untrusted_dir") => "目标项目目录还没通过 Claude Code 的信任确认（首次进入会弹信任确认框），请先在飞流桌面打开该项目确认信任后重发，或换一个已信任的项目。".to_string(),
+            Some("fork_confirm") => "分叉会话需要你在桌面确认一下：可点右侧面板确认，或直接回复「新建」以普通新会话执行。".to_string(),
+            Some("project_unresolved") => "目前还没有可用的项目目录，请先在飞流桌面添加一个项目目录后再发。".to_string(),
+            _ => format!("这条消息暂未自动下发（{}）。你可以补充具体项目名后重发，或回「新建」直接开新会话执行。", d.reason),
+        };
         let _ = send_remote_text(channel, chat_key, &msg).await;
         return;
     }

@@ -225,7 +225,7 @@
   - `clarify`：返回候选，不发送、不跳转。
 - FR-9：5 分钟内短跟进（“继续/ok/再改一下”）直接回上一次目标，不调模型。
 - FR-10：路由输出结构化字段：`action/taskId/projectId/confidence/reason/taskName/alternatives/difficulty?/risk?`。用 `agent_assist` headless + fast 档 + `--json-schema`（S0 已实测返回 `structured_output` 对象），模型名只能由 `ModelPolicy` 映射，LLM 不能自造模型 id。
-- FR-11：模型异常、**超时（默认 20s 可配；S0 实测带 schema 的小请求端到端约 5.7–11.9s，8s 会频繁误超时）**、JSON 非法/缺字段、目标不存在，一律 `clarify` 或 `create_new` 需确认，绝不盲发；UI 提供路由进行中取消按钮。
+- FR-11（**2026-12-25 修订「默认新建」覆盖旧低置信确认**）：**统一入口找不到合适现有会话时默认新建一个会话直接执行，不再拿低置信度退回给用户打字确认**。后端 `policy::apply_default_new_fallback` 统一把 `low_confidence`（含 LLM 返回 `clarify`、目标续聊/唤醒置信度 < `0.85`）、`router_error`（路由模型异常/超时/JSON 解析失败）、`target_missing`（目标会话不存在）转成 `action = "create_new"`、`auto_execute = true`（`reason` 注明「未匹配到合适现有会话，默认新建执行」）；`gate_new` 对 `create_new` 本身**不再设置 `confidence < 0.85` 拦截**（新建不写入任何已有会话，风险低）。**保留不自动执行的安全/状态硬门（绝不转新建绕过）**：`empty_prompt`（空输入）、`target_input_required`（目标正卡在权限/提问确认）、`process_alive`（进程在跑但断连防双进程）、`fork_confirm`（显式 `/fork` 确认）、`untrusted_dir`（目录未通过 Claude 信任确认，见 FR-11b）、以及完全无已知项目时的 `project_unresolved`。`clarify` 动作本身仍恒 `auto_execute = false`（只是低置信路由场景现在直接产 `create_new` 而非 `clarify`）。UI 保留路由进行中取消按钮。
 - FR-11b（S0 实测新增·目录信任边界）：派发/新建前只读检查 `~/.claude.json` 的 `projects[<canonicalPath>].hasTrustDialogAccepted === true`（路径 canonicalize 后匹配，注意 macOS `/tmp` → `/private/tmp`）。未信任时：Claude Code TUI 会停在信任确认弹窗且**默认选中 `No, exit`**。Dispatcher **绝不自动按键替用户通过信任确认**；行为 = 不发送 prompt，跳转过去提示「请先在终端确认信任此目录」（或 `clarify` 让用户先在前台打开信任），信任完成后用户点「继续发送」或（可配置）检测到 `idle` 后续发。
 
 ### 5.4 执行与并发
@@ -251,7 +251,7 @@
 
 ### 5.5 自动新建
 
-- FR-17：项目解析顺序：显式路径/仓库名 → 项目别名 → 用户配置的默认项目/收件箱项目。**无项目锚点且未配置默认项目时不自动猜目录或自动建目录**，返回 `clarify` 让用户选项目。
+- FR-17（2026-12-25 修订与「默认新建」配套）：新建项目解析确定性顺序为 **`explicit @项目` → 模型明确给出的已知 `project_id`（`apply_default_new_fallback` 兜底转换时只采纳已通过信任确认的项目，低置信候选会话的 `project_id` 不盲目采信）→ 入口上下文 `context_project_id`（桌面当前活跃项目等 hint）→ `default_project_id`**。`default_project_id` 由 `dispatcher_decide` 预计算：**已通过 Claude 信任确认的项目优先，再按 `last_opened_at` 降序（最近活跃），最后按 `id` 字典序保证确定性**——优先落已信任目录可避开 Claude 首启「Trust this folder?」弹窗（FR-11b）。**不自动新建磁盘目录**；仅当已知项目列表完全为空（连一个可用项目都没有）时才返回 `project_unresolved` 并提示先在桌面添加项目。
 - FR-18：自动标题：优先 `generate_task_name`（`fast` 档），失败/超时用本地规则提取标题；同名加后缀；先乐观用本地截断标题立即上屏、模型命名完成后异步改名也可以。
 - FR-19（A1 修订·前端执行所有权）：任务记录创建、列表 state 与 `tasks.json` 持久化**全部由前端执行路径负责**（复用从 `App.tsx::handleSubmitTask` 抽出的编排函数：生成 `Task` → `setTasks` + `persistTasks`（`save_project_tasks` 全量覆盖写 `~/.nezha/projects/<id>/tasks.json`）→ `tm.createOutputChannel` 调 `run_task` → 更新 `projectViews`）。**禁止后端 Dispatcher 直接改 `tasks.json` 或直接调 `run_task`/`resume_task`**（否则前端旧内存数组下次保存会把新任务覆盖掉，且后端无前端 `Channel` 导致终端收不到输出）。前端乐观上屏 → 左侧立即可见 → 发 `task-status`/`task-session` 事件。
 - FR-20：新建目录（若未来允许）必须限制在配置的工作区根目录内（`canonicalize` + `starts_with`），不能依据飞书文本任意路径建目录；新建后的目录仍需过 FR-11b 的 Claude 信任检查（新建空目录首次进 Claude Code 默认弹信任确认）。
@@ -606,7 +606,7 @@ interface RouteDecision {
 - **图片进入会话方式**：`remote_hub` 把图片下载到私有 `~/.nezha/remote-hub/attachments/`（0700/0600），在执行 prompt 末尾附上图片绝对路径提示「请用 Read 工具查看图片」（Claude Code 原生 `Read` 工具直接多模态读本地图片，且路径不污染路由匹配关键词）。
 - **统一入口决策与执行衔接**：
   - `remote_hub` 调 `dispatcher_decide(app, DispatchRequest { request_id, prompt, project_id_hint: None })`；`decision.auto_execute == true` 时 emit `"remote-hub:execute"` `{ decision, remote: { channel, chatKey, userText, requestId } }` 给前端 `useDispatcher`（新增监听），调 `executor.executeRemotePrecomputedDecision(d, rawPrompt, remote, channel)` 走与普通桌面统一入口完全相同的 `runRoute` / `DispatchExecutor`（按 taskId FIFO 队列、latch 防抢跑、`input_required` 门、`resume_task` 带 `initialPrompt`、难度自动模型档位、能力自动挂载全部一致）。因 `ctx.channel != "desktop"`，`patchChannel`/`notifyChannel`/`afterSuccess` 不修改桌面 `useDispatcher` 弹窗/draft 状态、不跳屏、不弹桌面 banner。
-  - `!decision.auto_execute`（低置信 `clarify`）不弹桌面卡：直接在远程聊天回纯文本列出候选会话并提示「回复『新建』直接开新会话执行，或补充更具体的项目/会话描述再发一次」，记入 `pending_clarifies`（按 `(channel, chatKey)` 隔离，10 分钟有效，绝不被别的聊天清掉或串合并）；同聊天同一作用域下一句自动合并进原需求重走 `dispatcher_decide`（回「新建」则加 `/new` 前缀强制新建）。
+  - `!decision.auto_execute`（自「默认新建」规则后**仅剩安全/状态硬门**，低置信路由已默认新建不再到此分支）不弹桌面卡：按 `block_reason` 回**具体原因与可执行指引**（如 `target_input_required` → 该会话正等你批权限/提问，可回「允许/拒绝」处理权限，或发「/new 需求」强制新建；`untrusted_dir` → 请先在桌面打开该项目确认信任；`process_alive` → 进程连接异常请先在桌面重连；`project_unresolved` → 请先在桌面添加项目），并记入 `pending_clarifies`（按 `(channel, chatKey)` 隔离，10 分钟有效）供用户补充说明后重走路由（回「新建」仍加 `/new` 前缀强制新建，`decide_direct_new` 走 `default_project_id` 兜底自动执行）。
   - 执行结果通过 Tauri 命令 `remote_hub_execution_result` 回报（**登记期望回复的唯一时机是 prompt 真正下发到 PTY 或 resume 启动成功的那一刻，绝不在入队时提前登记**，防止把前一条正在跑的轮次回复错发给后排排队需求）：
     - `status: "sent"`（已下发/已 resume 启动，已知目标 `taskId`）：写入 `state.json` 的 `pending_replies`（按 `taskId` FIFO），并立即给远程聊天发简洁受理回执（**绝无 `*model tokens ctx%` 尾注**）；随后 `Stop` 完成时由 `on_task_turn_completed(task_id, transcript_path_hint)` 优先直接用 Hook 上报的 `transcript_path`（缺失再回落任务 `claude_session_path`）取 `final_assistant_text`，按该 `taskId` 最早一条期望发回原渠道并移除。目标 `failed` 时立即回报失败原因并清理期望。
     - `status: "queued"`（前端 `DispatchExecutor` 队列排队中，`QueuedDispatchItem` 携带 `remote` 上下文）：只发排队位置回执，**不写 `pending_replies`**；等队列排空真正 `deliverPasteNow` / `startResumeDrainOne` 成功时再上报 `sent` 登记期望。排队项过期、目标会话死亡/取消、手动取消或排空时被 `input_required` 挡住时，上报 `immediate`（`kind: cancelled` / `input_required`）明确通知原远程聊天不静默丢消息。分叉 `fork` 失败或无项目/无目标等未执行分支同样上报 `immediate` 原因。

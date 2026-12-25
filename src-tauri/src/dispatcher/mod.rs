@@ -151,6 +151,19 @@ pub async fn dispatcher_decide(
         .cloned()
         .collect();
 
+    // 默认新建兜底项目：已信任项目优先 → last_opened_at 降序（最近活跃）→ id 字典序保证确定性
+    let default_project_id = {
+        let mut pool: Vec<&crate::storage::Project> = data.projects.iter().collect();
+        pool.sort_by(|a, b| {
+            let ta = trusted_project_ids.contains(&a.id);
+            let tb = trusted_project_ids.contains(&b.id);
+            tb.cmp(&ta)
+                .then_with(|| b.last_opened_at.cmp(&a.last_opened_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        pool.first().map(|p| p.id.clone())
+    };
+
     // 空输入不调用模型
     if prompt_trim.is_empty() {
         let params = GateParams {
@@ -163,6 +176,7 @@ pub async fn dispatcher_decide(
             all_cards: &[],
             known_project_ids: &known_project_ids,
             trusted_project_ids: &trusted_project_ids,
+            default_project_id: default_project_id.clone(),
         };
         let mut d = policy::decide_clarify_manual(
             &request_id,
@@ -271,6 +285,7 @@ pub async fn dispatcher_decide(
         all_cards: &light_cards,
         known_project_ids: &known_project_ids,
         trusted_project_ids: &trusted_project_ids,
+        default_project_id: default_project_id.clone(),
     };
 
     let mut from_llm_router = false;
@@ -742,6 +757,7 @@ mod tests {
             all_cards: &cards,
             known_project_ids: &known,
             trusted_project_ids: &trusted,
+            default_project_id: Some("p-nezha".to_string()),
         };
 
         let probes = [

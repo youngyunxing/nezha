@@ -23,6 +23,8 @@ pub(crate) struct GateParams<'a> {
     pub all_cards: &'a [SessionCard],
     pub known_project_ids: &'a HashSet<String>,
     pub trusted_project_ids: &'a HashSet<String>,
+    /// 新建默认兜底项目（由 `dispatcher_decide` 预计算：已信任优先、`last_opened_at` 降序、`id` 字典序）
+    pub default_project_id: Option<String>,
 }
 
 /// 根据真实 `status` 与 `processAlive` 决定可执行动作（不信任 LLM 动作名与状态不符的判断）。
@@ -176,6 +178,37 @@ fn gate_target(
     d
 }
 
+/// 新建项目解析（确定性顺序）：
+/// 1. 显式 `@项目`（用户明确指定，未信任也如实返回触发 `untrusted_dir`）；
+/// 2. LLM 明确给出的已知项目（非显式来源仅在已通过 Claude 信任确认时采纳）；
+/// 3. 入口上下文 `context_project_id`（非显式来源仅在已信任时采纳，避免卡信任弹窗）；
+/// 4. `default_project_id`（预计算的已信任最近活跃项目；若全员未信任则用它触发 `untrusted_dir` 明示）。
+fn resolve_new_project_id(p: &GateParams<'_>, llm_project_id: Option<&str>) -> Option<String> {
+    if let Some(ex) = p.explicit_project_id.as_ref().filter(|pid| p.known_project_ids.contains(*pid)) {
+        return Some(ex.clone());
+    }
+    let non_explicit_candidates = [
+        llm_project_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        p.context_project_id.clone(),
+        p.default_project_id.clone(),
+    ];
+    for cand in non_explicit_candidates.into_iter().flatten() {
+        if p.known_project_ids.contains(&cand) && p.trusted_project_ids.contains(&cand) {
+            return Some(cand);
+        }
+    }
+    // 全部非显式候选均不存在或未信任时，若仍有已知项目则返回默认项（交由下方触发 untrusted_dir 明示原因）
+    non_explicit_fallback(p, llm_project_id)
+}
+
+fn non_explicit_fallback(p: &GateParams<'_>, llm_project_id: Option<&str>) -> Option<String> {
+    llm_project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && p.known_project_ids.contains(*s))
+        .map(str::to_string)
+        .or_else(|| p.default_project_id.clone().filter(|pid| p.known_project_ids.contains(pid)))
+}
+
 fn gate_new(
     request_id: &str,
     llm_project_id: Option<&str>,
@@ -187,24 +220,12 @@ fn gate_new(
     p: &GateParams<'_>,
 ) -> RouteDecision {
     let cands = top_session_candidates(p.candidates, 5);
-    // 项目优先级：显式 @项目 → LLM 明确选出的已知项目 → 入口上下文 hint（仅兜底默认，绝不盖掉 LLM 判断）
-    let effective_pid = p
-        .explicit_project_id
-        .clone()
-        .or_else(|| {
-            llm_project_id
-                .map(str::trim)
-                .filter(|pid| p.known_project_ids.contains(*pid))
-                .map(str::to_string)
-        })
-        .or_else(|| p.context_project_id.clone());
-
-    let Some(pid) = effective_pid.filter(|pid| p.known_project_ids.contains(pid)) else {
+    let Some(pid) = resolve_new_project_id(p, llm_project_id) else {
         let mut d = base_decision(
             request_id,
             ACT_CLARIFY,
             confidence,
-            "还没有确定要在哪个项目新建，请选择一个项目",
+            "还没有任何可用项目目录，请先在桌面添加项目后再新建会话",
             project_candidates(p.known_project_ids, 8),
             p,
         );
@@ -218,14 +239,14 @@ fn gate_new(
     d.difficulty = difficulty;
     d.risk = risk;
 
+    // 「默认新建」拍板（2026-12-25）：新建不污染任何现有会话，只要项目已解析且已信任就直接自动执行，
+    // 不再因 confidence < 0.85 拦截让用户回「新建」。仅保留目录未信任硬门（防卡 Claude 首启信任弹窗）。
     if !p.trusted_project_ids.contains(&pid) {
         d.auto_execute = false;
         d.block_reason = Some("untrusted_dir".to_string());
-    } else if confidence < AUTO_CONFIDENCE {
-        d.auto_execute = false;
-        d.block_reason = Some("low_confidence".to_string());
     } else {
         d.auto_execute = true;
+        d.block_reason = None;
     }
     d
 }
@@ -271,20 +292,61 @@ pub(crate) fn decide_clarify_manual(
     d
 }
 
+/// 默认新建策略收口（纯函数，用户 2026-12-25 拍板「路由不到合适会话就默认新建」）：
+/// 把路由不确定类（低置信 `low_confidence`、路由模型异常/超时 `router_error`、目标不存在 `target_missing`）
+/// 统一转为 `create_new` 直接执行。新建落点只优先采信 LLM 明确给出且已信任的项目，
+/// 不盲信低置信候选会话所属项目，避免「发 logo」类需求被塞到模糊命中的无关项目。
+/// 保留 `input_required` / `process_alive` / `fork_confirm` / `untrusted_dir` / `project_unresolved` 等硬门不动。
+pub(crate) fn apply_default_new_fallback(
+    request_id: &str,
+    d: RouteDecision,
+    llm_project_hint: Option<&str>,
+    p: &GateParams<'_>,
+) -> RouteDecision {
+    if d.auto_execute {
+        return d;
+    }
+    let should_default_new = matches!(
+        d.block_reason.as_deref(),
+        Some("low_confidence") | Some("router_error") | Some("target_missing")
+    );
+    if !should_default_new {
+        return d;
+    }
+    let reason = match d.block_reason.as_deref() {
+        Some("router_error") => "路由判断暂时超时或不可用，已默认新建会话直接执行".to_string(),
+        _ => format!("未匹配到合适的现有会话，默认新建会话直接执行（{}）", d.reason),
+    };
+    let preferred_llm_pid = llm_project_hint
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty() && p.known_project_ids.contains(*pid) && p.trusted_project_ids.contains(*pid));
+    let mut out = gate_new(
+        request_id,
+        preferred_llm_pid,
+        d.confidence,
+        &reason,
+        d.task_name,
+        d.difficulty,
+        d.risk,
+        p,
+    );
+    // 若恰好所有非显式项目都未信任，out 会是 untrusted_dir（不自动新建），这是预期安全保护。
+    if out.auto_execute {
+        out.block_reason = None;
+    }
+    out
+}
+
 pub(crate) fn gate_llm(
     request_id: &str,
     llm_res: Result<LlmRouteOut, String>,
     p: &GateParams<'_>,
 ) -> RouteDecision {
     let Ok(out) = llm_res else {
-        return decide_clarify_manual(
-            request_id,
-            "路由模型暂时不可用或超时，请确认目标会话或选择新建",
-            "router_error",
-            p,
-        );
+        let d = decide_clarify_manual(request_id, "路由模型暂时不可用或超时", "router_error", p);
+        return apply_default_new_fallback(request_id, d, None, p);
     };
-    match out.action.as_str() {
+    let d = match out.action.as_str() {
         ACT_CLARIFY => {
             let mut d = base_decision(
                 request_id,
@@ -305,7 +367,7 @@ pub(crate) fn gate_llm(
             p,
         ),
         ACT_FORK => {
-            // LLM 建议 fork 默认不自动执行（PRD 决策：fork 只作显式/确认中间档）
+            // LLM 建议 fork 默认不自动执行；仅低置信不确定时由默认新建策略接管，显式确认语义不变
             let mut p2_explicit = p.explicit.clone();
             p2_explicit.force_fork = true;
             let p2 = GateParams {
@@ -318,6 +380,7 @@ pub(crate) fn gate_llm(
                 all_cards: p.all_cards,
                 known_project_ids: p.known_project_ids,
                 trusted_project_ids: p.trusted_project_ids,
+                default_project_id: p.default_project_id.clone(),
             };
             gate_target(request_id, out.task_id.as_deref(), out.confidence, &out.reason, &p2)
         }
@@ -332,7 +395,8 @@ pub(crate) fn gate_llm(
             p,
         ),
         _ => decide_clarify_manual(request_id, &out.reason, "low_confidence", p),
-    }
+    };
+    apply_default_new_fallback(request_id, d, out.project_id.as_deref(), p)
 }
 
 #[cfg(test)]
@@ -379,6 +443,7 @@ mod tests {
                 all_cards: &self.all_cards,
                 known_project_ids: &self.known,
                 trusted_project_ids: &self.trusted,
+                default_project_id: Some("p2".to_string()),
             }
         }
     }
@@ -427,12 +492,14 @@ mod tests {
     }
 
     #[test]
-    fn medium_confidence_needs_confirm_with_candidates() {
+    fn medium_confidence_target_defaults_to_new_session_autoxecute() {
         let f = fixture("idle", true);
-        let d = gate_llm("r", llm(ACT_CONTINUE, Some("t1"), None, 0.7), &f.params());
-        assert!(!d.auto_execute);
-        assert_eq!(d.block_reason.as_deref(), Some("low_confidence"));
-        assert!(!d.candidates.is_empty());
+        let d = gate_llm("r", llm(ACT_CONTINUE, Some("t1"), None, 0.72), &f.params());
+        assert_eq!(d.action, ACT_NEW, "低置信未找到合适会话应默认新建");
+        assert!(d.auto_execute, "默认新建直接执行，不再卡低置信确认");
+        assert!(d.task_id.is_none(), "新建不带旧会话 task_id");
+        assert_eq!(d.block_reason, None);
+        assert!(d.reason.contains("默认新建"));
     }
 
     #[test]
@@ -454,22 +521,27 @@ mod tests {
     }
 
     #[test]
-    fn create_new_without_project_is_clarify_and_valid_project_autoxecutes() {
+    fn create_new_uses_deterministic_project_fallback_and_never_low_confidence_gate() {
         let f = fixture("idle", true);
+        // context_project_id 为 None 时回落 default_project_id（fixture 里是 p2）
         let d = gate_llm("r", llm(ACT_NEW, None, None, 0.95), &f.params());
-        assert_eq!(d.action, ACT_CLARIFY);
-        assert!(!d.auto_execute);
-        assert_eq!(d.block_reason.as_deref(), Some("project_unresolved"));
-        assert!(d.candidates.iter().any(|c| c.project_id.is_some()));
+        assert_eq!(d.action, ACT_NEW);
+        assert!(d.auto_execute);
+        assert_eq!(d.project_id.as_deref(), Some("p2"));
 
-        let d2 = gate_llm("r2", llm(ACT_NEW, None, Some("p2"), 0.92), &f.params());
-        assert_eq!(d2.action, ACT_NEW);
-        assert!(d2.auto_execute);
-        assert_eq!(d2.project_id.as_deref(), Some("p2"));
-
+        // 低置信 create_new 也不再被 0.85 拦
         let d3 = gate_llm("r3", llm(ACT_NEW, None, Some("p2"), 0.6), &f.params());
         assert_eq!(d3.action, ACT_NEW);
-        assert!(!d3.auto_execute, "low confidence create_new needs confirmation");
+        assert!(d3.auto_execute, "新建不污染旧会话，低置信直接执行");
+
+        // 连 default_project_id 也没有时才 project_unresolved（前端/远程提示先添加项目）
+        let mut no_default = f.params();
+        no_default.default_project_id = None;
+        no_default.context_project_id = None;
+        let d_none = gate_llm("r-none", llm(ACT_NEW, None, None, 0.95), &no_default);
+        assert_eq!(d_none.action, ACT_CLARIFY);
+        assert!(!d_none.auto_execute);
+        assert_eq!(d_none.block_reason.as_deref(), Some("project_unresolved"));
     }
 
     #[test]
@@ -510,18 +582,89 @@ mod tests {
     }
 
     #[test]
-    fn llm_error_and_untrusted_dir_fail_closed_to_confirm() {
+    fn router_error_defaults_to_new_but_untrusted_dir_still_blocks() {
         let f = fixture("idle", true);
         let d = gate_llm("r", Err("辅助模型调用超时（20 秒）".to_string()), &f.params());
-        assert_eq!(d.action, ACT_CLARIFY);
-        assert!(!d.auto_execute);
-        assert_eq!(d.block_reason.as_deref(), Some("router_error"));
+        assert_eq!(d.action, ACT_NEW, "路由超时/异常默认新建不卡住");
+        assert!(d.auto_execute);
 
+        // 硬门保留：目录未信任绝不自动新建或写入
         let mut untrusted = fixture("idle", true);
         untrusted.trusted.clear();
         let d2 = gate_llm("r2", llm(ACT_CONTINUE, Some("t1"), None, 0.99), &untrusted.params());
         assert!(!d2.auto_execute);
         assert_eq!(d2.block_reason.as_deref(), Some("untrusted_dir"));
+    }
+
+    #[test]
+    fn default_new_does_not_blindly_trust_low_confidence_candidate_project() {
+        let mut f = fixture("idle", true);
+        f.candidates[0].card.project_id = "p1".into(); // 候选会话在 p1（72% 低置信），default_project_id 是 p2
+        let mut p = f.params();
+        p.context_project_id = None; // 让 context 不参与，验证不盲信 p1 而落 p2
+        // LLM 返回 continue 置信 0.72（低置信目标属于 p1，LLM 未给明确 project_id）
+        let d = gate_llm("r", llm(ACT_CONTINUE, Some("t1"), None, 0.72), &p);
+        assert_eq!(d.action, ACT_NEW);
+        assert_eq!(d.project_id.as_deref(), Some("p2"), "低置信会话所属项目 p1 不应被盲信，应落默认项目 p2");
+
+        // LLM 明确给出了已信任项目 project_id=p1（非候选目标项目推断）时优先采纳
+        let d2 = gate_llm("r2", llm(ACT_CLARIFY, None, Some("p1"), 0.5), &p);
+        assert_eq!(d2.action, ACT_NEW);
+        assert_eq!(d2.project_id.as_deref(), Some("p1"));
+
+        // 显式 @项目 永远第一优先（显式给 p1 时盖过默认）
+        let mut explicit = f.explicit.clone();
+        explicit.project_name = Some("项目一".to_string());
+        let p_explicit = GateParams {
+            explicit: &explicit,
+            explicit_project_id: Some("p1".to_string()),
+            context_project_id: None,
+            model_tier: None,
+            model_id: None,
+            candidates: &f.candidates,
+            all_cards: &f.all_cards,
+            known_project_ids: &f.known,
+            trusted_project_ids: &f.trusted,
+            default_project_id: Some("p2".to_string()),
+        };
+        let d3 = gate_llm("r3", llm(ACT_CONTINUE, Some("t1"), None, 0.5), &p_explicit);
+        assert_eq!(d3.action, ACT_NEW);
+        assert_eq!(d3.project_id.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn hard_gates_input_required_process_alive_and_fork_confirm_never_default_new() {
+        // 低置信 + input_required：硬门 target_input_required 优先于 low_confidence，绝不自动发也不转新建绕过
+        let f = fixture("idle", true);
+        let d_in = gate_llm("r-in", llm(ACT_CONTINUE, Some("t-input"), None, 0.4), &f.params());
+        assert_eq!(d_in.block_reason.as_deref(), Some("target_input_required"));
+        assert!(!d_in.auto_execute);
+
+        // 断连但进程仍存活：process_alive 硬门不转新建
+        let d_dead = gate_llm("r-dead", llm(ACT_CONTINUE, Some("t-dead-link"), None, 0.4), &f.params());
+        assert_eq!(d_dead.block_reason.as_deref(), Some("process_alive"));
+        assert!(!d_dead.auto_execute);
+
+        // 显式分叉确认：fork_confirm 保留确认不转普通新建
+        let mut fx_explicit = f.explicit.clone();
+        fx_explicit.force_fork = true;
+        let fx = f.all_cards.iter().find(|c| c.task_id == "t1").unwrap();
+        let p_fx = GateParams {
+            explicit: &fx_explicit,
+            explicit_project_id: None,
+            context_project_id: None,
+            model_tier: None,
+            model_id: None,
+            candidates: &f.candidates,
+            all_cards: &f.all_cards,
+            known_project_ids: &f.known,
+            trusted_project_ids: &f.trusted,
+            default_project_id: Some("p2".to_string()),
+        };
+        let d_fx = gate_target("r-fx", Some(&fx.task_id), 1.0, "fork", &p_fx);
+        let after = apply_default_new_fallback("r-fx", d_fx, None, &p_fx);
+        assert_eq!(after.block_reason.as_deref(), Some("fork_confirm"));
+        assert!(!after.auto_execute);
     }
 
     #[test]
