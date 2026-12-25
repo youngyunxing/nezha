@@ -356,6 +356,7 @@ pub fn run() {
             cc_bridge::cc_bridge_open_auth_page,
             remote_hub::remote_hub_get_status,
             remote_hub::remote_hub_set_default_project,
+            remote_hub::remote_hub_collab_steer_reply,
             remote_hub::remote_hub_execution_result,
             wechat::wechat_save_config,
             wechat::wechat_import_from_cc_connect,

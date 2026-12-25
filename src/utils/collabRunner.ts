@@ -15,6 +15,7 @@ import {
   extendLimitsForResumeJs,
   formatLiveTurnStatusNote,
   isCollabActiveStage,
+  pickCollabRunForRemoteSteer,
   isProgressChanged,
   makeInitialRunRecord,
   recoverInterruptedRun,
@@ -652,7 +653,7 @@ export class CollabRunner {
       const sender = this.callbacks.sendFollowUpToExecutor
         ? this.callbacks.sendFollowUpToExecutor(task, prompt)
         : this.callbacks.resumeTaskWithPrompt(task, prompt);
-      let ok = false;
+      let ok: boolean;
       try {
         ok = await sender;
       } catch {
@@ -1188,4 +1189,33 @@ export class CollabRunner {
 
 function projectPathOf(task: Task, projects: Project[]): string {
   return projects.find((p) => p.id === task.projectId)?.path ?? "";
+}
+
+/** 纯 TS 远程协同总入口消息处理：挑目标协同 run → 走 steerFromUser → 把回执发回原聊天（channel/chatKey 原样带回）。 */
+export async function dispatchRemoteCollabSteer(
+  runner: CollabRunner,
+  payload: { instruction?: string; channel?: string; chatKey?: string },
+  sendReply: (channel: string, chatKey: string, text: string) => Promise<void>,
+): Promise<void> {
+  const channel = String(payload.channel ?? "").trim();
+  const chatKey = String(payload.chatKey ?? "").trim();
+  if (!channel || !chatKey) return;
+  const instruction = String(payload.instruction ?? "").trim();
+  if (!instruction) {
+    await sendReply(channel, chatKey, "请带上要对协同总入口说的话，例如：「给协同说 先别做视频，只做图文」。");
+    return;
+  }
+  const run = pickCollabRunForRemoteSteer(runner.getSnapshot());
+  if (!run) {
+    await sendReply(
+      channel,
+      chatKey,
+      "当前没有可对话的协同任务（没有进行中或未取消的协同记录）。可以先在飞流桌面发起一次协同，之后就能在这里对我说「给协同说 …」随时调整它。",
+    );
+    return;
+  }
+  const res = await runner.steerFromUser(run.runId, instruction);
+  const shortObj = run.objective.trim().slice(0, 18);
+  const body = res.ok ? (res.replyText ?? "已处理。") : (res.error ?? "处理失败，请稍后再试。");
+  await sendReply(channel, chatKey, `协同「${shortObj}」总控回复：\n${body}`);
 }

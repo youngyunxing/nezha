@@ -256,6 +256,15 @@ export function sanitizeSteerActionsJs(
   return out.slice(0, 8);
 }
 
+/** 远程（微信/飞书）「给协同说…」要对话的协同 run：优先最近活跃的（活跃/暂停/失败），没有活跃则取最近一条未取消记录（done 也可继续指挥）。 */
+export function pickCollabRunForRemoteSteer(runs: readonly CollabRunRecord[]): CollabRunRecord | null {
+  const candidates = runs.filter((r) => r.stage !== "cancelled");
+  if (candidates.length === 0) return null;
+  const activeLike = candidates.filter((r) => isCollabActiveStage(r.stage) || r.stage === "paused_budget" || r.stage === "failed");
+  const pool = activeLike.length > 0 ? activeLike : candidates;
+  return [...pool].sort((a, b) => b.updatedAt - a.updatedAt)[0];
+}
+
 /** 某项目内嵌进度区展示的协同 run：本项目内优先挑活跃推进/暂停/失败中最新一条，其次最新一条（done 也可再追加交互）。 */
 export function pickCollabRunForProject(runs: readonly CollabRunRecord[], projectId: string): CollabRunRecord | null {
   const own = runs.filter((r) => r.projectId === projectId).sort((a, b) => b.updatedAt - a.updatedAt);

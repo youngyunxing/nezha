@@ -168,6 +168,26 @@ pub(crate) fn parse_perm_intent(text: &str) -> Option<PermIntent> {
     None
 }
 
+/// 纯函数：识别微信/飞书发给「协同总入口」的显式指令前缀（`给协同说 …` / `/collab …` / `/c …`）。
+/// 普通编程需求、`/clear` 等非匹配词一律返回 None，绝不误抢正常路由。
+pub(crate) fn parse_collab_steer_input(text: &str) -> Option<String> {
+    let t = text.trim();
+    for prefix in ["/collab", "/c"] {
+        if t == prefix {
+            return Some(String::new());
+        }
+        if let Some(rest) = t.strip_prefix(prefix) {
+            if rest.chars().next().map(|c| c.is_whitespace()).unwrap_or(false) {
+                return Some(rest.trim().to_string());
+            }
+        }
+    }
+    if let Some(rest) = t.strip_prefix("给协同说") {
+        return Some(rest.trim_start_matches([' ', '：', ':']).trim().to_string());
+    }
+    None
+}
+
 pub(crate) fn build_image_note(channel: &str, image_paths: &[String]) -> String {
     if image_paths.is_empty() {
         return String::new();
@@ -817,7 +837,7 @@ pub(crate) async fn handle_incoming(
     // 2) 基础帮助与状态指令（纯文本，不用卡片按钮）
     if image_paths.is_empty() {
         if text_trim == "/help" || text_trim == "帮助" {
-            let help = "你好！我是飞流统一入口远程助手（微信和飞书共用同一个统一入口）。\n\n直接说需求即可，我会自动转给对应会话、唤醒旧会话或新建会话，回复好了自动发回这里。\n小技巧：\n• 权限规则：默认完全授权模式所有操作无需确认直接执行，删文件（rm）自动移入废纸篓（可从废纸篓找回），不弹窗不打扰\n• 指定模型：直接说「用 Kimi」「用 DeepSeek」\n• 不用协同/协同：说「直接改」或「找人审查」\n• 自动提交代码：单独发「提交」\n• 查状态：发「状态」或 /status";
+            let help = "你好！我是飞流统一入口远程助手（微信和飞书共用同一个统一入口）。\n\n直接说需求即可，我会自动转给对应会话、唤醒旧会话或新建会话，回复好了自动发回这里。\n小技巧：\n• 权限规则：默认完全授权模式所有操作无需确认直接执行，删文件（rm）自动移入废纸篓（可从废纸篓找回），不弹窗不打扰\n• 指定模型：直接说「用 Kimi」「用 DeepSeek」\n• 不用协同/协同：说「直接改」或「找人审查」\n• 自动提交代码：单独发「提交」\n• 查状态：发「状态」或 /status\n• 指挥协同：发「给协同说 要调整的事」（协同运行中也能说，总控去调子 Agent）";
             let _ = send_remote_text(channel, chat_key, help).await;
             return;
         }
@@ -831,6 +851,26 @@ pub(crate) async fn handle_incoming(
         if text_trim == "/project" || text_trim == "默认项目" || text_trim.starts_with("/project ") || text_trim.starts_with("默认项目 ") || text_trim.starts_with("默认项目：") || text_trim.starts_with("默认项目:") {
             let reply = default_project_command_reply(text_trim);
             let _ = send_remote_text(channel, chat_key, &reply).await;
+            return;
+        }
+        if let Some(ins) = parse_collab_steer_input(text_trim) {
+            if ins.is_empty() {
+                let usage = "用法：给协同说 <你对协同总入口说的话>\n例如：\n• 给协同说 先别做视频，这周只做图文\n• 给协同说 图文那个立刻停下改白底\n• 给协同说 现在进度怎么样了\n（也支持 /collab 或 /c 前缀；协同运行中、多 Worker 并行时都能直接说。）";
+                let _ = send_remote_text(channel, chat_key, usage).await;
+                return;
+            }
+            let req_id = format!("cs_{}", uuid::Uuid::new_v4().simple());
+            let payload = json!({
+                "requestId": req_id,
+                "instruction": ins,
+                "channel": channel,
+                "chatKey": chat_key,
+            });
+            if let Err(e) = app.emit("remote-hub:collab-steer", payload) {
+                let _ = send_remote_text(channel, chat_key, &format!("协同总入口暂时不可用（{}），请打开飞流桌面窗口后重试。", truncate_chars(&e.to_string(), 80).0)).await;
+                return;
+            }
+            let _ = send_remote_text(channel, chat_key, "已转给协同总入口分析处理，调整结果马上回你（默认温和纠偏，急话才打断当前手活）。").await;
             return;
         }
     }
@@ -1472,6 +1512,15 @@ fn default_project_command_reply(text: &str) -> String {
 }
 
 #[tauri::command]
+pub async fn remote_hub_collab_steer_reply(channel: String, chat_key: String, text: String) -> Result<(), String> {
+    let clean = truncate_chars(text.trim(), 3500).0;
+    if clean.is_empty() {
+        return Err("协同回执内容为空".to_string());
+    }
+    send_remote_text(&channel, &chat_key, &clean).await
+}
+
+#[tauri::command]
 pub async fn remote_hub_set_default_project(project_id: Option<String>) -> Result<Value, String> {
     let clean = project_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if let Some(pid) = clean.as_deref() {
@@ -1506,6 +1555,21 @@ mod tests {
             kind: None,
             message: None,
         }
+    }
+
+    #[test]
+    fn parse_collab_steer_prefix_matches_explicit_commands_only() {
+        assert_eq!(parse_collab_steer_input("给协同说 先别做视频"), Some("先别做视频".to_string()));
+        assert_eq!(parse_collab_steer_input("给协同说：只做图文"), Some("只做图文".to_string()));
+        assert_eq!(parse_collab_steer_input("/collab 进度怎么样了"), Some("进度怎么样了".to_string()));
+        assert_eq!(parse_collab_steer_input("/c 把封面改白底"), Some("把封面改白底".to_string()));
+        assert_eq!(parse_collab_steer_input("给协同说"), Some(String::new()));
+        assert_eq!(parse_collab_steer_input("/collab"), Some(String::new()));
+        // 普通消息和 /clear 绝不误抢
+        assert_eq!(parse_collab_steer_input("/clear"), None);
+        assert_eq!(parse_collab_steer_input("把协同逻辑改一下"), None);
+        assert_eq!(parse_collab_steer_input("给协同事务加个锁"), None);
+        assert_eq!(parse_collab_steer_input("改一下代码"), None);
     }
 
     #[test]

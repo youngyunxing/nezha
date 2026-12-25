@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { CollabPlan, CollabReview, CollabRunRecord, Project, SessionUsage, Task } from "../types";
-import { CollabRunner, type CollabStartConfig } from "../utils/collabRunner";
+import { CollabRunner, dispatchRemoteCollabSteer, type CollabStartConfig } from "../utils/collabRunner";
 import { buildBracketedPaste, PASTE_ENTER_DELAY_MS } from "../utils/dispatchExec";
 import { taskSessionPath } from "../types";
 
@@ -134,6 +135,31 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
       ),
     [],
   );
+
+  // 远程（微信/飞书）「给协同说…」指令：交给同一个 runner 总入口，处理完把回执发回原聊天
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    try {
+      const p = listen<{ instruction?: string; channel?: string; chatKey?: string }>("remote-hub:collab-steer", (ev) => {
+        void dispatchRemoteCollabSteer(runner, ev.payload ?? {}, async (ch, ck, text) => {
+          await invoke("remote_hub_collab_steer_reply", { channel: ch, chatKey: ck, text });
+        }).catch(() => {});
+      });
+      void Promise.resolve(p)
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // 测试环境无事件桥时静默跳过
+    }
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, [runner]);
 
   const runs = useSyncExternalStore(runner.subscribe, runner.getSnapshot);
 
