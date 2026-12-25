@@ -552,11 +552,16 @@ interface InjectIndex {
 | `claude-marketplace` | 读本地 marketplace 缓存仓库（`claude plugin marketplace add` 过的），或 `claude plugin marketplace list` 输出解析 | T1/T2 | 搜索在本地做；新增 marketplace 才需网络 |
 | `mcp-registry` | `GET https://registry.modelcontextprotocol.io/v0/servers?search=<q>&limit=20` | T1 | 只是元数据；实际包在 npm/PyPI/Docker/GitHub，需继续解析 |
 | `skills-sh` | 站点搜索接口 / HTML（实施前核对） | T2 | 仅取仓库与条目信息，不自动跑 `npx skills add` |
-| `github` | `GET https://api.github.com/search/repositories?q=<q>+in:name,description,readme&sort=stars&per_page=10` | T3 | 匿名限流 ~10 req/min；`GITHUB_TOKEN` 环境变量存在时自动附带（可选） |
+| `github` | `GET https://api.github.com/search/repositories?q=<q>+in:name,description,readme&sort=stars&per_page=10` | T3 | 匿名限流 ~10 req/min；自动解析本机 GitHub token（见下方 Token 解析链）后附带 Bearer，命中认证额度（core 5000 req/h、search 30 req/min） |
 | `npm` | `GET https://registry.npmjs.org/-/v1/search?text=<q>&size=20` | T2 | 搜 MCP server 包 |
 | `pypi` | 已知包名时 `GET https://pypi.org/pypi/<name>/json` | T2 | 无官方搜索，仅做元数据补全 |
 | `web` | Bing HTML / DuckDuckGo HTML lite 搜索，解析结果链接，限定 `github.com` 等代码托管 | T3 | 最不稳定；失败不影响其他源；永不自动安装 |
 
+- GitHub Token 自动解析链（`capability/github.rs`，对用户零配置）：
+  1. 顺序查进程 env `GITHUB_TOKEN` → `GH_TOKEN` → 登录 shell env `GITHUB_TOKEN` → `GH_TOKEN`（跳过空白值）；
+  2. 仍未命中则执行 `gh auth token`（候选路径：登录 shell `PATH` 各目录下的 `gh` → `/opt/homebrew/bin/gh` → `/usr/local/bin/gh` → 裸命令 `"gh"`；子进程带上登录 shell `PATH`/`HOME`/`GH_CONFIG_DIR`/`XDG_CONFIG_HOME`，`stdin=null`、`kill_on_drop(true)`、5s 超时），只接受退出码 0 且单行非空白 token；
+  3. 结果进程内缓存：命中缓存 30 分钟，未命中缓存 5 分钟（避免反复 fork `gh`）；全程不打印、不落盘、不进 telemetry 或错误字符串；
+  4. **域名白名单硬闸门**：`github_auth_for_url` 仅在 URL scheme 为 `https` 且 host 精确等于 `api.github.com` 或 `codeload.github.com` 时返回 Bearer token（拒绝 `api.github.com@evil.com`、`api.github.com.evil.com`、裸 `github.com` HTML 等）；GitHub 搜索与 `codeload` tarball 下载共用同一解析函数，跨域重定向由 reqwest 剥离敏感头。
 - 调度：各源 `tokio::time::timeout(8s)` 并发，总 15s；`reqwest` 复用现有依赖；结果归一化去重（同 git URL 或同 kind+name 合并来源）；写 `cache/search/<sha(query+sources)>.json`（24h TTL）；每次检索写事件 `capability.searched`。
 - 候选进入安装前必须：解析出可获取的制品（git 仓库/目录、npm 包名+版本、plugin 名），否则只在 UI 展示为「无法自动获取」。
 

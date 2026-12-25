@@ -54,7 +54,7 @@
 
 ### 6. Audited Capability Loop (Discover → Audit → Install/Rollback → On-Demand Mount)
 - **Local catalog**: read-only scan of local Skills, MCP servers (env **key names only**, never token values), and plugins.
-- **Free external sources**: Official MCP Registry, npm, GitHub public repos (optional `GITHUB_TOKEN` for rate limits), and cached local marketplaces (24h cache, per-source failure isolation). Web HTML search is opt-in and never auto-installs.
+- **Free external sources**: Official MCP Registry, npm, GitHub public repos (auto-uses local `gh auth token` or `GITHUB_TOKEN`/`GH_TOKEN` to avoid rate limits), and cached local marketplaces (24h cache, per-source failure isolation). Web HTML search is opt-in and never auto-installs.
 - **Four gates**:
   - **G0 static scan**: script vs Markdown weighting and warning-context downgrading; hard red lines (credential exfiltration combo, `rm -rf ~` in scripts, `curl | bash`, zero-width injection) produce `reject` with **no force-install button**.
   - **G1 independent model reviewer** via `--json-schema` (skipped when G0 hard-rejects; `unreviewed` external packages cap at `needs-confirmation`).

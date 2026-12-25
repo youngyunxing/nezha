@@ -541,12 +541,21 @@ pub(crate) fn entry_key_for(manifest: &CapabilityManifest) -> String {
 // ── 下载与解压（只拉 tar.gz，绝不执行 install/postinstall 脚本） ──────────────────
 
 async fn download_bytes_capped(url: &str, max_bytes: usize, timeout_secs: u64) -> Result<Vec<u8>, String> {
+    download_bytes_capped_with_auth(url, max_bytes, timeout_secs, None).await
+}
+
+async fn download_bytes_capped_with_auth(url: &str, max_bytes: usize, timeout_secs: u64, auth_token: Option<&str>) -> Result<Vec<u8>, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::limited(5))
         .user_agent("Nezha-Capability-Client/1.0")
         .build()
         .map_err(|e| e.to_string())?;
-    let mut resp = client.get(url).send().await.map_err(|e| format!("下载失败：{}", e.without_url()))?;
+    let mut req = client.get(url);
+    if let Some(tok) = super::github::github_auth_for_url(auth_token, url) {
+        req = req.bearer_auth(tok);
+    }
+    let mut resp = req.send().await.map_err(|e| format!("下载失败：{}", e.without_url()))?;
     if !resp.status().is_success() {
         return Err(format!("下载返回 HTTP {}", resp.status().as_u16()));
     }
@@ -688,7 +697,8 @@ async fn prepare_staging_dir(base: &Path, candidate: &CapabilityCandidate, kind:
                 let branch = candidate.branch.as_deref().filter(|b| valid_git_ref(b)).unwrap_or("main");
                 let ref_enc = percent_encode_query(branch).replace("%2F", "/");
                 let url = format!("https://codeload.github.com/{owner}/{repo}/tar.gz/{ref_enc}");
-                let bytes = download_bytes_capped(&url, MAX_TGZ_BYTES, 35).await?;
+                let gh_token = super::github::resolve_github_token().await;
+                let bytes = download_bytes_capped_with_auth(&url, MAX_TGZ_BYTES, 35, gh_token.as_deref()).await?;
                 fs::write(&tgz, &bytes).map_err(|e| e.to_string())?;
                 ensure_private_file(&tgz)?;
                 extract_targz(&tgz, &unpack).await?;

@@ -72,7 +72,7 @@
 
 ### 6. 能力自给：发现、审计、安装回滚与按需挂载（「自主与记忆 → 能力」Tab）
 - **本机能力目录**：只读扫描本机 Skill、MCP（全局 + 项目 `.mcp.json`，只读 env 键名绝不落 token 值）与已装插件，查看详情与上下文成本。
-- **外部免费源发现**：并发检索官方 MCP Registry、npm registry、GitHub 公开仓库（支持可选 `GITHUB_TOKEN` 提速防限流）与本地 marketplace 缓存（24h 缓存、单源失败不影响其他源）；网页 HTML 搜索源独立开关默认关且永不自动安装。
+- **外部免费源发现**：并发检索官方 MCP Registry、npm registry、GitHub 公开仓库（自动读取本机 `gh auth token` 或 `GITHUB_TOKEN`/`GH_TOKEN` 提速防限流，无需手动配置）与本地 marketplace 缓存（24h 缓存、单源失败不影响其他源）；网页 HTML 搜索源独立开关默认关且永不自动安装。
 - **四道安全闸门**：
   - **G0 静态审计**：脚本与 Markdown 区分权重、安全警示语境降权；凭据读取+外发组合、删根/家目录脚本、`curl | bash` 等命中硬红线直接 `reject`，**UI 不提供强制安装按钮**。
   - **G1 独立 Reviewer 模型语义审计**：`reviewer` 角色 `--json-schema` 输出（G0 硬拒绝短路不调模型省钱；失败降级标 `unreviewed` 外部包最高只能到「需人工确认」）。

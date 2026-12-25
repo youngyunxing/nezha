@@ -540,18 +540,6 @@ async fn http_get_bytes(client: &reqwest::Client, url: &str, accept: &str, auth_
     Ok(bytes.to_vec())
 }
 
-fn github_optional_token() -> Option<String> {
-    if let Ok(t) = std::env::var("GITHUB_TOKEN") {
-        if !t.trim().is_empty() {
-            return Some(t);
-        }
-    }
-    crate::app_settings::get_login_shell_env()
-        .iter()
-        .find(|(k, v)| k == "GITHUB_TOKEN" && !v.trim().is_empty())
-        .map(|(_, v)| v.clone())
-}
-
 async fn fetch_mcp_registry(query: &str, limit: usize) -> Result<Vec<CapabilityCandidate>, String> {
     let client = reqwest::Client::builder().timeout(Duration::from_secs(SEARCH_TIMEOUT_SECS)).build().map_err(|e| e.to_string())?;
     let url = format!(
@@ -580,7 +568,9 @@ async fn fetch_github(query: &str, limit: usize) -> Result<Vec<CapabilityCandida
     let client = reqwest::Client::builder().timeout(Duration::from_secs(SEARCH_TIMEOUT_SECS)).build().map_err(|e| e.to_string())?;
     let q = format!("{} claude skill in:name,description,readme", query);
     let url = format!("https://api.github.com/search/repositories?q={}&sort=stars&per_page={}", percent_encode_query(&q), limit.min(15));
-    let bytes = http_get_bytes(&client, &url, "application/vnd.github+json", github_optional_token().as_deref()).await?;
+    let token = super::github::resolve_github_token().await;
+    let bearer = super::github::github_auth_for_url(token.as_deref(), &url);
+    let bytes = http_get_bytes(&client, &url, "application/vnd.github+json", bearer.as_deref()).await?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("github json parse: {e}"))?;
     Ok(parse_github_search_response(&v, limit))
 }

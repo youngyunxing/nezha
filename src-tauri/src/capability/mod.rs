@@ -7,6 +7,7 @@ pub(crate) mod catalog;
 pub(crate) mod discover;
 pub(crate) mod g0_rules;
 pub(crate) mod generate;
+pub(crate) mod github;
 pub(crate) mod install;
 pub(crate) mod policy;
 pub(crate) mod sandbox;
