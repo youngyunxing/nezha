@@ -50,6 +50,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
+      # macOS Intel 宿主机容量有限，串行构建避免并发 job 在队列里等满 15 分钟被自动取消
+      max-parallel: 1
       matrix:
         include:
           - name: macOS ARM64 (Apple Silicon)
