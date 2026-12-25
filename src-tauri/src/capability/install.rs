@@ -1346,7 +1346,7 @@ fn repoint_existing_links(base: &Path, entry: &CapabilityEntry) {
     }
 }
 
-async fn commit_pending_install(token: &str, mount_mode: &str, project_id: Option<&str>) -> Result<CapabilityEntry, String> {
+pub(crate) async fn commit_pending_install(token: &str, mount_mode: &str, project_id: Option<&str>) -> Result<CapabilityEntry, String> {
     if token.trim().is_empty() {
         return Err("评估卡已安装或已失效，请重新审计获取".to_string());
     }

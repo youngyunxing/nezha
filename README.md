@@ -82,7 +82,7 @@
   - **G2 沙箱试跑**：只有 G0/G1 干净通过才执行代码探针；`env_clear` 白名单环境变量（占位假密钥，绝不传真实 token）+ 独立 HOME/TMPDIR + 15–20s 超时 + 进程组强杀；stdio MCP 驱动 JSON-RPC `initialize` → `tools/list` 统计工具数。冷下载超时不误杀好包，降为人工确认。
   - **G3 安装评估卡**：展示来源/信任级/权限/文件预览/findings 后确认。npm MCP 先拉精确版本 tarball 审真实源码，运行与探针均锁定精确版本 `pkg@x.y.z` 防版本漂移；不执行 `npm install` / `postinstall`。
 - **版本安全与回滚**：包存 `~/.nezha/capability/packages/`（TOCTOU 哈希复核，审什么装什么）；保留最近 3 个历史版本目录一键回滚；卸载整体移入 `~/.nezha/trash/` 可恢复；只动 `links.json` 记录的托管软链，绝不覆盖或删除你自己的目录。
-- **AI 生成 Skill 补缺口**：输入目标让模型生成 SKILL.md 与脚本 → G0 审计 → 白名单测试命令沙箱自测（30s 超时）→ 标 `experimental` 经你确认后安装。
+- **AI 生成 Skill 补缺口（免确认自动安装加载）**：输入目标让模型生成 SKILL.md 与脚本 → G0 安全审计 → 白名单测试命令沙箱自测（30s 超时）→ 通过后**直接自动安装**（`state=available`、标 `experimental`）并在后续相关任务里**自动挂载加载**，全程无需确认；含脚本未过自测或审计有风险则自动拦截清理。
 - **Skill / MCP 三层归属**：项目层（项目 `.claude/skills` / `.mcp.json` / 绑定项目的受管包）只在对应项目生效；分类层（受管池中带分类标签的包）按任务分类与关键词自动挂载；全局层（用户原生全局 `~/.claude` 配置保持原生常驻不重复注入，受管通用包按需挂载）。能力目录展示层级徽标与分类标签，支持分类 chips 筛选。
 - **Task 级按需挂载**：启动 Claude 任务时按需求关键词与分类亲和（分类命中 +4、项目绑定 +2，仍须总分 ≥6 门槛）从已装受管能力中选 Top 3（低分不挂），Skill 走任务级 `--plugin-dir`（父目录子插件布局），MCP 写任务专属 `mcp.json`（0600、仅声明过的 env 键、缺必需变量跳过并提示），工具子集限制写任务专属 `settings.json` `permissions.deny`。默认**不加** `--strict-mcp-config`（不屏蔽你项目原有 MCP），也绝不写项目 `.mcp.json` 或污染共享 settings；也可手动「固定到项目 `.claude/skills`」。
 

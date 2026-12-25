@@ -1,7 +1,8 @@
-//! AI 生成 Skill（Step 11 尾部 / §6.6）：
-//! headless 结构化输出 → 落沙箱暂存目录（SKILL.md frontmatter 由 Rust 重建）→ G0/G1 审计 →
-//! 仅干净结论 + 严格白名单 testCommand 才在 G2 沙箱跑 fixture（30s 进程组清理）→
-//! 产出带 `experimental` 标签的 `CapabilityInstallCard`，仍走 G3 用户确认安装（trustTier=4，绝不静默自动装）。
+//! AI 生成 Skill（Step 11 尾部 / §6.6；2026-12-25 全自动修订）：
+//! headless 结构化输出 → 落沙箱暂存目录（SKILL.md frontmatter 由 Rust 重建）→ G0 确定性审计（默认不跑慢 G1）→
+//! 含脚本时必须在 G2 沙箱跑严格白名单 testCommand 且通过（30s 进程组清理）；纯文档无脚本免 G2 自测 →
+//! 门禁通过后**无需 G3 确认直接提交安装**（`state="available"`、`tags` 带 `experimental`，任务级按需自动挂载加载）；
+//! 门禁不通过则自动清理暂存目录并返回明确原因，绝不安装有风险的生成包。
 
 use std::fs;
 use std::path::Path;
@@ -15,7 +16,7 @@ use crate::autonomy::store::{ensure_private_dir, truncate_chars};
 
 use super::audit::{run_full_audit_on_dir, run_real_g1_reviewer, save_report_in, AuditTargetMeta};
 use super::discover::CapabilityCandidate;
-use super::install::{build_manifest_for_stage, entry_key_for, finish_pending_card, CapabilityInstallCard};
+use super::install::{build_manifest_for_stage, commit_pending_install, entry_key_for, finish_pending_card, CapabilityInstallCard};
 use super::policy::compute_dir_content_hash;
 use super::sandbox::probe_command_sandbox;
 
@@ -199,6 +200,32 @@ fn build_gen_prompt(goal: &str, name_hint: Option<&str>) -> String {
     )
 }
 
+/// 纯函数：AI 生成 Skill 自动安装门禁（无需人工确认，但安全红线与自测规则不放宽）。
+/// - 审计非干净（hard_reject 或 verdict 非 pass/pass-with-restrictions）→ 拒绝自动装；
+/// - 含可执行脚本：必须有白名单格式 testCommand、脚本存在且沙箱自测 `tests_passed == Some(true)`；
+/// - 纯文档无脚本：审计干净即可自动装（健康检查只看 SKILL.md 必为 available，自动参与按需挂载）。
+pub(crate) fn decide_generated_skill_auto_install(
+    clean_static: bool,
+    has_scripts: bool,
+    test_command_whitelisted: bool,
+    script_exists: bool,
+    tests_passed: Option<bool>,
+) -> Result<String, String> {
+    if !clean_static {
+        return Err("生成 Skill 未通过安全审计（存在风险发现或硬拒绝），已按安全红线拦截".to_string());
+    }
+    if has_scripts {
+        if !test_command_whitelisted || !script_exists {
+            return Err("生成 Skill 含可执行脚本，但未提供符合白名单格式的自测命令或自测脚本缺失，不能自动安装".to_string());
+        }
+        if tests_passed != Some(true) {
+            return Err("生成 Skill 沙箱自测未通过，已拦截自动安装".to_string());
+        }
+        return Ok("G0 安全审计通过且脚本沙箱自测通过，已自动安装并启用任务级自动挂载（无需确认）".to_string());
+    }
+    Ok("纯文档 Skill（无脚本）已通过 G0 安全审计，已自动安装并启用任务级自动挂载（无需确认）".to_string())
+}
+
 pub(crate) async fn generate_skill_production(
     goal: &str,
     name_hint: Option<&str>,
@@ -211,11 +238,7 @@ pub(crate) async fn generate_skill_production(
     if goal_clean.chars().count() > 1500 {
         return Err("Skill 生成目标描述过长（≤1500 字）".to_string());
     }
-    let s = crate::app_settings::load_settings_internal();
-    if !s.autonomy_auto_generate_skill {
-        return Err("「生成 Skill 补能力缺口」开关已关闭，可在设置 → 自主与记忆中开启".to_string());
-    }
-
+    // 生成能力默认开放，不给用户开关（安全由 G0 审计 + 沙箱自测硬门禁保证）
     let model_arg = {
         let f = crate::model_provider::load_models_internal();
         crate::model_provider::cli_arg_for_model_id(&f.policy.tiers.fast, &f.profiles)
@@ -291,7 +314,8 @@ pub(crate) async fn generate_skill_production(
         version: "0.1.0".into(),
         candidate_desc: format!("AI 生成 Skill：{} — {}", slug, draft.description),
     };
-    let want_g1 = run_g1.unwrap_or(s.autonomy_auto_audit_enabled);
+    // 默认走快速确定性 G0 审计 + 沙箱自测，不默认跑慢速 G1（约 10–60s），保证自动链路快且不卡
+    let want_g1 = run_g1.unwrap_or(false);
     let outcome = match run_full_audit_on_dir(
         stage_root.clone(),
         meta,
@@ -313,8 +337,10 @@ pub(crate) async fn generate_skill_production(
     };
 
     let mut report = outcome.report;
-    let mut notes: Vec<String> = vec![format!("由 AI 根据目标生成（`{slug}`），标签 experimental；安装前请审阅下方审计与文件列表。")];
+    let mut notes: Vec<String> = vec![format!("由 AI 根据目标生成（`{slug}`），标签 experimental；通过安全审计与自测后免确认自动安装并自动按需挂载。")];
     let mut tests_passed: Option<bool> = None;
+    let has_scripts = !draft.scripts.is_empty();
+    let mut script_file_exists = false;
 
     let clean_static = !report.hard_reject && (report.verdict == "pass" || report.verdict == "pass-with-restrictions");
     let parsed_test = draft.test_command.as_deref().and_then(parse_whitelisted_test_command);
@@ -322,6 +348,7 @@ pub(crate) async fn generate_skill_production(
     if clean_static {
         if let Some((prog, args)) = &parsed_test {
             let script_exists = args.first().map(|rel| stage_root.join(rel).is_file()).unwrap_or(false);
+            script_file_exists = script_exists;
             if script_exists {
                 let (ok, note) = probe_command_sandbox(prog, args, &stage_root, &base.join("sandbox"), Duration::from_secs(30)).await;
                 tests_passed = Some(ok);
@@ -359,7 +386,7 @@ pub(crate) async fn generate_skill_production(
 
     let mut manifest = build_manifest_for_stage(&stage_root, &candidate, "skill", &content_hash, None);
     manifest.source_kind = "generated".into();
-    manifest.test_command = parsed_test.map(|(p, a)| format!("{p} {}", a.join(" ")));
+    manifest.test_command = parsed_test.as_ref().map(|(p, a)| format!("{p} {}", a.join(" ")));
     if !manifest.tags.iter().any(|t| t == "experimental") {
         manifest.tags.push("experimental".into());
     }
@@ -373,7 +400,7 @@ pub(crate) async fn generate_skill_production(
     };
     let generated_key = entry_key_for(&manifest);
 
-    let card = finish_pending_card(
+    let mut card = finish_pending_card(
         base,
         stage_root,
         &candidate,
@@ -389,6 +416,39 @@ pub(crate) async fn generate_skill_production(
     )
     .await?;
 
+    // 自动安装门禁：通过直接 commit_pending_install 落盘为 available 受管包（参与自动按需挂载）；不通过清理暂存不落地
+    let auto_outcome: Result<String, String> = match decide_generated_skill_auto_install(
+        clean_static,
+        has_scripts,
+        parsed_test.is_some(),
+        script_file_exists,
+        tests_passed,
+    ) {
+        Ok(auto_note) => {
+            match commit_pending_install(&card.staged_token, "task", None).await {
+                Ok(entry) if entry.state == "available" => {
+                    card.installed_entry = Some(entry);
+                    card.staged_token = String::new();
+                    card.requires_confirmation = false;
+                    card.can_auto_install = true;
+                    card.reason_notes.push(auto_note.clone());
+                    Ok(auto_note)
+                }
+                Ok(entry) => {
+                    Err(format!("生成 Skill 安装后状态为 {}，未启用自动挂载（可在受管包列表查看或卸载）", entry.state))
+                }
+                Err(e) => {
+                    let _ = super::install::capability_discard_staging(card.staged_token.clone()).await;
+                    Err(format!("生成 Skill 自动提交安装失败（已清理暂存，未安装）：{e}"))
+                }
+            }
+        }
+        Err(reason) => {
+            let _ = super::install::capability_discard_staging(card.staged_token.clone()).await;
+            Err(format!("{reason}（已自动清理暂存，未安装）。可要求「附带 python3/node scripts/ 自测脚本」后重试。"))
+        }
+    };
+
     crate::telemetry::emit(
         "capability.generated",
         None,
@@ -403,7 +463,7 @@ pub(crate) async fn generate_skill_production(
         }),
     );
 
-    Ok(card)
+    auto_outcome.map(|_| card)
 }
 
 #[tauri::command]
@@ -458,5 +518,20 @@ mod tests {
 
         let parsed = parse_skill_gen_draft(None, "前缀文字 {\"name\":\"x\",\"description\":\"d\",\"skillBody\":\"body\"} 后缀").unwrap();
         assert_eq!(parsed.name, "x");
+    }
+
+    #[test]
+    fn generated_skill_auto_install_gate_enforces_audit_and_selftest_rules() {
+        // 纯文档无脚本 + 审计干净 → 自动装
+        assert!(decide_generated_skill_auto_install(true, false, false, false, None).is_ok());
+        // 含脚本 + 白名单自测通过 → 自动装
+        assert!(decide_generated_skill_auto_install(true, true, true, true, Some(true)).is_ok());
+        // 含脚本但自测失败 / 无白名单 testCommand / 脚本缺失 → 拒绝自动装
+        assert!(decide_generated_skill_auto_install(true, true, true, true, Some(false)).is_err());
+        assert!(decide_generated_skill_auto_install(true, true, true, true, None).is_err());
+        assert!(decide_generated_skill_auto_install(true, true, false, true, Some(true)).is_err());
+        assert!(decide_generated_skill_auto_install(true, true, true, false, Some(true)).is_err());
+        // 审计不干净即便自测过也不自动装
+        assert!(decide_generated_skill_auto_install(false, false, false, false, None).is_err());
     }
 }

@@ -145,7 +145,16 @@ beforeEach(() => {
       case "capability_check_upgrade":
         return { upgraded: true, needsConfirmation: false, reason: "审计通过且权限未扩大，已静默升级", card: null, entry: makeEntry({ version: "1.2.4" }) };
       case "capability_generate_skill":
-        return makeCard({ stagedToken: "tok_gen", kind: "skill", manifest: { ...makeEntry().manifest, name: "gen-skill", tags: ["experimental"] } });
+        return {
+          ...makeCard({
+            stagedToken: "",
+            kind: "skill",
+            canAutoInstall: true,
+            requiresConfirmation: false,
+            manifest: { ...makeEntry().manifest, name: "gen-skill", kind: "skill", tags: ["experimental"] },
+          }),
+          installedEntry: makeEntry({ kind: "skill", name: "gen-skill", state: "available" }),
+        };
       default:
         return null;
     }
@@ -249,18 +258,21 @@ describe("Step 11 能力发现、安装评估卡与受管包管理 UI", () => {
     });
   });
 
-  test("AI 生成 Skill 表单提交后返回 experimental 评估卡", async () => {
+  test("AI 生成 Skill 自动安装加载：不弹确认评估卡，直接提示已安装并刷新受管列表", async () => {
     render(<CapabilityTab projectId="p1" />);
     await screen.findByRole("button", { name: "AI 生成 Skill" });
     fireEvent.click(screen.getByRole("button", { name: "AI 生成 Skill" }));
     fireEvent.change(screen.getByLabelText("生成 Skill 目标描述"), { target: { value: "把 Markdown 表格转成 CSV 文件" } });
-    fireEvent.click(screen.getByRole("button", { name: "生成并进入评估卡" }));
+    fireEvent.click(screen.getByRole("button", { name: "生成并自动安装" }));
 
-    const dlg = await screen.findByTestId("install-card-dialog");
-    expect(dlg.textContent).toContain("experimental");
+    const notice = await screen.findByTestId("gen-skill-auto-notice");
+    expect(notice.textContent).toContain("gen-skill");
+    expect(notice.textContent).toContain("无需确认");
+    expect(screen.queryByTestId("install-card-dialog")).toBeNull();
     await waitFor(() => {
       const calls = invokeMock.mock.calls.filter(([c]) => c === "capability_generate_skill");
       expect((calls[0][1] as { goal: string }).goal).toContain("Markdown");
+      expect((calls[0][1] as { runG1?: boolean }).runG1).toBe(false);
     });
   });
 

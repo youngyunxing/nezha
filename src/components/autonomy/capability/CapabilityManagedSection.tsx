@@ -40,6 +40,7 @@ export function CapabilityManagedSection({
   const [genGoal, setGenGoal] = useState("");
   const [genName, setGenName] = useState("");
   const [generating, setGenerating] = useState(false);
+  const [genNotice, setGenNotice] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -127,14 +128,25 @@ export function CapabilityManagedSection({
     }
     setGenerating(true);
     setError("");
+    setGenNotice("");
     try {
       const card = await invoke<CapabilityInstallCard>("capability_generate_skill", {
         goal,
         nameHint: genName.trim() || null,
-        runG1: undefined,
+        runG1: false,
       });
-      setGenOpen(false);
-      onOpenCard(card);
+      if (card.installedEntry) {
+        const entry = card.installedEntry;
+        setGenOpen(false);
+        setGenGoal("");
+        setGenNotice(
+          `已自动安装「${entry.name}」v${entry.version}（状态 ${entry.state}，无需确认），后续相关任务会自动挂载加载它（带 experimental 标签）。`,
+        );
+        await load();
+        onChanged();
+      } else {
+        onOpenCard(card);
+      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -161,7 +173,7 @@ export function CapabilityManagedSection({
         <div className="au-card" data-testid="generate-skill-form">
           <div className="au-card-title">AI 生成 Skill 补能力缺口</div>
           <div className="au-muted">
-            模型生成 SKILL.md 与 scripts/ 后自动跑 G0 审计与沙箱白名单自测（30s 超时、无真实密钥），通过后仍需你在评估卡确认才安装（标记 experimental）。
+            模型生成 SKILL.md 与 scripts/ 后自动跑 G0 安全审计与沙箱自测（30s 超时、无真实密钥），通过后**直接自动安装并自动按需加载**（无需确认，标记 experimental）；含脚本但未过自测的会自动拦截不安装。
           </div>
           <div className="au-field">
             <label className="au-field-label" htmlFor="gen-skill-goal">
@@ -193,7 +205,7 @@ export function CapabilityManagedSection({
           <div className="au-footer-end">
             <button type="button" className="au-btn au-btn-primary" disabled={generating || genGoal.trim().length < 4} onClick={() => void generateSkill()}>
               {generating && <Loader2 size={12} className="au-spin" />}
-              {generating ? "生成与审计中（约 20–90 秒）…" : "生成并进入评估卡"}
+              {generating ? "生成、自测与自动安装中…" : "生成并自动安装"}
             </button>
           </div>
         </div>
@@ -202,6 +214,11 @@ export function CapabilityManagedSection({
       {error && (
         <div className="au-notice" data-tone="error" role="alert">
           {error}
+        </div>
+      )}
+      {genNotice && (
+        <div className="au-notice" data-tone="ok" data-testid="gen-skill-auto-notice" role="status">
+          {genNotice}
         </div>
       )}
 
