@@ -430,7 +430,10 @@ mod brand_guardrail_tests {
             assert!(len > 500, "icon asset {f} must exist and be non-trivial (got {len} bytes)");
         }
         let public_svg = include_str!("../../public/fenliu-logo.svg");
-        assert!(public_svg.contains("<svg") && public_svg.contains("#2D67F2"), "brand svg should be Concept A master artwork");
+        assert!(
+            public_svg.contains("<svg") && public_svg.contains("#FF8E1A") && public_svg.contains("#FF5500") && public_svg.contains("#1B2A5B") && !public_svg.contains("#2D67F2"),
+            "brand svg should be Concept A vivid-orange master artwork"
+        );
         let internal_asset = include_str!("../../src/assets/fenliu-logo.svg");
         assert_eq!(public_svg.trim(), internal_asset.trim(), "public favicon and in-app logo use the same master svg");
     }
