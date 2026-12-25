@@ -239,6 +239,51 @@ fn is_nezha_managed(value: &Value) -> bool {
         .is_some()
 }
 
+/// 识别历史旧版注入、但**没有 `_nezha_managed` 标记**的纯 Nezha hook 组（不能误删用户/其它工具配置）。
+/// 三重约束：① 组对象键仅限 `hooks`（及可选空/`*` `matcher`）；② `hooks` 内恰好一个 `command` hook 且其键仅限
+/// `type`/`command`（有自定义 timeout/env 等配置的不动）；③ 命令精确匹配当前 `node "<script>"`，或（`script`
+/// 为空时按通用后缀）指向 `.nezha/hooks/nezha-hook.mjs` 本身。自定义 `Bash` matcher、AgentPet/orca 等绝不命中。
+fn is_unmarked_nezha_hook_group(item: &Value, script: &str) -> bool {
+    let Some(obj) = item.as_object() else { return false };
+    if is_nezha_managed(item) {
+        return false; // 有标记项由 is_nezha_managed 分支处理
+    }
+    for k in obj.keys() {
+        if k != "hooks" && k != "matcher" {
+            return false;
+        }
+    }
+    if let Some(m) = obj.get("matcher") {
+        let ok_matcher = m.is_null() || m.as_str().map(|s| s.is_empty() || s == "*").unwrap_or(false);
+        if !ok_matcher {
+            return false;
+        }
+    }
+    let Some(arr) = obj.get("hooks").and_then(Value::as_array) else { return false };
+    if arr.len() != 1 {
+        return false;
+    }
+    let Some(h) = arr[0].as_object() else { return false };
+    for k in h.keys() {
+        if k != "type" && k != "command" {
+            return false;
+        }
+    }
+    if h.get("type").and_then(Value::as_str) != Some("command") {
+        return false;
+    }
+    let Some(cmd) = h.get("command").and_then(Value::as_str).map(str::trim) else { return false };
+    if !script.trim().is_empty() {
+        if cmd == hook_command(script) || cmd == format!("node {script}") {
+            return true;
+        }
+    }
+    // 通用回落（uninject 无 script 参数时）：只认 .nezha/hooks/nezha-hook.mjs 这一 Nezha 自有路径结尾
+    let unquoted = cmd.strip_prefix("node ").map(str::trim).unwrap_or(cmd);
+    let unquoted = unquoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(unquoted);
+    unquoted.ends_with("/.nezha/hooks/nezha-hook.mjs")
+}
+
 /// 从 settings JSON 对象上移除 Nezha hooks。
 /// 把 Nezha 的 hook 合并进用户全局 claude settings（每项带 marker，`uninject_claude_value`
 /// 能精确剥掉）。**为什么要动全局文件**：手动在 Nezha 的终端里敲 `claude` 也要上报 ——
@@ -268,8 +313,8 @@ fn inject_claude_value(mut root: Value, script: &str) -> Value {
             *arr = Value::Array(Vec::new());
         }
         let arr = arr.as_array_mut().expect("just ensured array");
-        // 先去掉旧的 Nezha 项（脚本路径可能变过），再追加，避免重复累积
-        arr.retain(|item| !is_nezha_managed(item));
+        // 先去掉旧的 Nezha 项（带标记项 + 历史无标记的纯 Nezha 重复组，脚本路径可能变过），再追加，避免重复累积
+        arr.retain(|item| !is_nezha_managed(item) && !is_unmarked_nezha_hook_group(item, script));
         arr.push(entry.clone());
     }
     root
@@ -307,7 +352,7 @@ fn uninject_claude_value(mut root: Value) -> Value {
         .collect();
     for key in event_keys {
         if let Some(arr) = hooks.get_mut(&key).and_then(|v| v.as_array_mut()) {
-            arr.retain(|entry| !is_nezha_managed(entry));
+            arr.retain(|entry| !is_nezha_managed(entry) && !is_unmarked_nezha_hook_group(entry, ""));
         }
     }
     // 不删除空数组也不删除 hooks 对象本身,保留用户既有结构
@@ -399,6 +444,16 @@ pub fn claude_hooks_usable() -> bool {
 
 /// 启动期一次性安装。失败不阻塞,仅返回状态。
 pub fn ensure_installed() -> HookInstallStatus {
+    // 顺带回收进程崩溃遗留的原子写 .tmp 孤儿（只删 Nezha 自有目录中 >24h 的严格命名普通文件，绝不碰新鲜文件）
+    let tmp_max_age = std::time::Duration::from_secs(24 * 3600);
+    if let Ok(hd) = hooks_dir() {
+        crate::storage::cleanup_stale_atomic_tmp_files(&hd, tmp_max_age);
+    }
+    if let Some(home) = crate::platform::home_dir() {
+        let idx_dir = home.join(".nezha").join("autonomy").join("inject-index");
+        crate::storage::cleanup_stale_atomic_tmp_files(&idx_dir, tmp_max_age);
+    }
+
     let mut status = HookInstallStatus::default();
     let Some(node) = detect_node() else {
         status.error = "node not found in PATH".into();
@@ -638,6 +693,49 @@ mod tests {
         });
         let restored = uninject_claude_value(user_only.clone());
         assert_eq!(restored, user_only);
+    }
+
+    #[test]
+    fn inject_and_uninject_clean_unmarked_legacy_nezha_groups_safely() {
+        let script = "/Users/apple/.nezha/hooks/nezha-hook.mjs";
+        let cmd = hook_command(script);
+        let root = serde_json::json!({
+            "otherTopLevel": { "keep": true },
+            "hooks": {
+                "Stop": [
+                    { "hooks": [{ "type": "command", "command": cmd.clone() }] },
+                    { "hooks": [{ "type": "command", "command": cmd.clone() }] },
+                    { "hooks": [{ "type": "command", "command": cmd.clone() }] },
+                    { NEZHA_MARKER_FIELD: "1", "hooks": [{ "type": "command", "command": cmd.clone() }] },
+                    { "hooks": [{ "type": "command", "command": "\"/Applications/AgentPet.app/Contents/MacOS/agentpet\" hook --agent claude" }] },
+                    { "matcher": "Bash", "hooks": [{ "type": "command", "command": cmd.clone() }] },
+                    { "hooks": [{ "type": "command", "command": cmd.clone(), "timeout": 30 }] }
+                ],
+                "PreToolUse": [
+                    { "hooks": [{ "type": "command", "command": cmd.clone() }] },
+                    { "matcher": "*", "hooks": [{ "type": "command", "command": "orca-hook.sh" }] }
+                ]
+            }
+        });
+        let merged = inject_claude_value(root, script);
+        let stop = merged["hooks"]["Stop"].as_array().unwrap();
+        // 4 个旧 Nezha 项清掉换成 1 个带 marker 新项；其余 3 个非纯默认 Nezha 组全部保留
+        assert_eq!(stop.len(), 4, "只保留 1 个受管 Nezha 项 + AgentPet + 自定义 matcher + 自定义 timeout");
+        assert_eq!(stop.iter().filter(|x| is_nezha_managed(x)).count(), 1);
+        assert_eq!(stop.iter().filter(|x| is_unmarked_nezha_hook_group(x, script)).count(), 0);
+
+        // 旧路径不同但指向 .nezha/hooks/nezha-hook.mjs 的无标记项在关闭全局 hooks（uninject）时也清掉，用户组保留
+        let uninj = uninject_claude_value(serde_json::json!({
+            "hooks": {
+                "SessionEnd": [
+                    { "hooks": [{ "type": "command", "command": "node \"/old/home/.nezha/hooks/nezha-hook.mjs\"" }] },
+                    { "hooks": [{ "type": "command", "command": "my-own-backup.sh" }] }
+                ]
+            }
+        }));
+        let arr = uninj["hooks"]["SessionEnd"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["hooks"][0]["command"], "my-own-backup.sh");
     }
 
     #[test]

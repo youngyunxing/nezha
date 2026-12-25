@@ -327,6 +327,127 @@ pub fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     })
 }
 
+/// 判断文件名是否严格符合本模块 `atomic_write` 临时命名：`.<name>.<pid>-<nanos>.tmp`。
+/// 普通 `.tmp`、`.DS_Store`、目录名等一律不命中。
+pub(crate) fn is_atomic_tmp_file_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.').and_then(|s| s.strip_suffix(".tmp")) else {
+        return false;
+    };
+    let Some((prefix, id_part)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    let Some((pid, nanos)) = id_part.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !nanos.is_empty()
+        && pid.chars().all(|c| c.is_ascii_digit())
+        && nanos.chars().all(|c| c.is_ascii_digit())
+}
+
+/// 清理进程崩溃/kill -9 在 rename 前遗留的原子写 `.tmp` 孤儿文件。
+/// 三重护栏：严格文件名格式 + 目录项本身是普通文件（不跟随软链接）+ mtime 早于 `now - max_age`
+/// （mtime 晚于 now 或太新的文件一律不动）。返回成功删除的文件数。
+pub(crate) fn cleanup_stale_atomic_tmp_files_in(
+    dir: &Path,
+    max_age: std::time::Duration,
+    now: SystemTime,
+) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else { continue };
+        if !is_atomic_tmp_file_name(name) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(mtime) = meta.modified() else { continue };
+        let Ok(age) = now.duration_since(mtime) else { continue };
+        if age >= max_age && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub(crate) fn cleanup_stale_atomic_tmp_files(dir: &Path, max_age: std::time::Duration) -> usize {
+    cleanup_stale_atomic_tmp_files_in(dir, max_age, SystemTime::now())
+}
+
+#[cfg(test)]
+mod atomic_tmp_cleanup_tests {
+    use super::{cleanup_stale_atomic_tmp_files_in, is_atomic_tmp_file_name, atomic_write};
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn stale_atomic_tmp_cleanup_matches_strict_pattern_and_age_only() {
+        let base = std::env::temp_dir().join(format!(
+            "nezha-atomic-tmp-clean-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        assert!(is_atomic_tmp_file_name(".records.json.12345-1798185419990599000.tmp"));
+        assert!(is_atomic_tmp_file_name(".cat-build.json.48897-1798185464650192000.tmp"));
+        assert!(!is_atomic_tmp_file_name("records.json.tmp"));
+        assert!(!is_atomic_tmp_file_name(".records.json.foo-bar.tmp"));
+        assert!(!is_atomic_tmp_file_name(".DS_Store"));
+        assert!(!is_atomic_tmp_file_name(".a.1-2.tmp.bak"));
+
+        let stale_tmp = base.join(".records.json.999-111.tmp");
+        let fresh_tmp = base.join(".records.json.999-222.tmp");
+        let user_tmp = base.join("user-note.tmp");
+        fs::write(&stale_tmp, "old").unwrap();
+        fs::write(&fresh_tmp, "fresh").unwrap();
+        fs::write(&user_tmp, "user").unwrap();
+        // 目录即使命名像 tmp 也绝不删除
+        let dir_named = base.join(".fake.json.1-2.tmp");
+        fs::create_dir(&dir_named).unwrap();
+
+        let now = SystemTime::now();
+        let past = now - Duration::from_secs(3 * 3600);
+        // 把 stale_tmp 与 user_tmp 的 mtime 调到 3 小时前（unix 上用 touch -t 之外纯 Rust 设置：
+        // 直接用 File::set_modified，稳定跨平台）
+        fs::OpenOptions::new().write(true).open(&stale_tmp).unwrap().set_modified(past).unwrap();
+        fs::OpenOptions::new().write(true).open(&user_tmp).unwrap().set_modified(past).unwrap();
+
+        let removed = cleanup_stale_atomic_tmp_files_in(&base, Duration::from_secs(3600), now);
+        assert_eq!(removed, 1, "只删 1 个超龄原子写临时文件");
+        assert!(!stale_tmp.exists());
+        assert!(fresh_tmp.exists(), "未满 1 小时的临时文件绝不删");
+        assert!(user_tmp.exists(), "非本格式命名文件即使很旧也不删");
+        assert!(dir_named.is_dir(), "目录绝不删");
+
+        // atomic_write 正常写完后不残留临时文件
+        atomic_write(&base.join("ok.json"), "{}").unwrap();
+        assert!(atomic_tmp_files_count(&base) == 1, "只剩 fresh_tmp 一个临时文件");
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    fn atomic_tmp_files_count(dir: &std::path::Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_type().map(|t| t.is_file()).unwrap_or(false)
+                    && e.file_name().to_str().map(is_atomic_tmp_file_name).unwrap_or(false)
+            })
+            .count()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Task;
