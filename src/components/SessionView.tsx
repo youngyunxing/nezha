@@ -7,6 +7,9 @@ import { useI18n } from "../i18n";
 import type { ThemeVariant } from "../types";
 import { highlightCode } from "../highlight";
 import { scrollJumpForKey } from "../shortcuts";
+import { writeClipboardText } from "./file-explorer/clipboard";
+import { pickCopyTextForContainer } from "../utils/selectionCopy";
+import { formatTurnPairText, precedingUserText } from "../sessionText";
 
 interface SessionContent {
   type: "text" | "tool_use" | "thinking";
@@ -24,65 +27,35 @@ interface SessionMessage {
 
 function UserMessageBubble({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+    const { text: toCopy } = pickCopyTextForContainer(boxRef.current, text);
+    void writeClipboardText(toCopy)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      })
+      .catch(() => {});
   };
 
   return (
     <div style={{ marginBottom: 14, display: "flex", justifyContent: "flex-end" }}>
-      <div
-        style={{ maxWidth: "72%", position: "relative" }}
-        className="user-message-bubble"
-        onMouseEnter={(e) => {
-          const btn = (e.currentTarget as HTMLElement).querySelector(
-            ".copy-btn",
-          ) as HTMLElement | null;
-          if (btn) btn.style.opacity = "1";
-        }}
-        onMouseLeave={(e) => {
-          const btn = (e.currentTarget as HTMLElement).querySelector(
-            ".copy-btn",
-          ) as HTMLElement | null;
-          if (btn) btn.style.opacity = "0";
-        }}
-      >
-        <button
-          className="copy-btn"
-          onClick={handleCopy}
-          style={{
-            position: "absolute",
-            top: 6,
-            right: 8,
-            opacity: 0,
-            transition: "opacity 0.15s",
-            background: "none",
-            border: "none",
-            cursor: "pointer",
-            padding: 2,
-            color: "var(--text-muted)",
-            display: "flex",
-            alignItems: "center",
-          }}
-        >
-          {copied ? <Check size={13} /> : <Copy size={13} />}
-        </button>
-        <div
-          style={{
-            padding: "10px 16px",
-            background: "var(--accent-subtle)",
-            color: "var(--text-primary)",
-            borderRadius: 20,
-            fontSize: 13.5,
-            lineHeight: 1.6,
-            whiteSpace: "pre-wrap",
-            wordBreak: "break-word",
-          }}
-        >
-          {text}
+      <div className="user-message-bubble" ref={boxRef} style={{ maxWidth: "72%" }}>
+        <div className="user-msg-text">{text}</div>
+        <div className="msg-action-row msg-action-row-right">
+          <button
+            type="button"
+            className="msg-copy-btn"
+            data-testid="user-msg-copy-btn"
+            title="复制选中的文字（未选中则复制本条）"
+            aria-label="复制用户消息"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={handleCopy}
+          >
+            {copied ? <Check size={12} /> : <Copy size={12} />}
+            <span>{copied ? "已复制" : "复制"}</span>
+          </button>
         </div>
       </div>
     </div>
@@ -167,11 +140,80 @@ function MarkdownBody({ text, themeVariant }: { text: string; themeVariant: Them
   );
 }
 
+function AssistantMessageBlock({
+  textParts,
+  prevUserText,
+  themeVariant,
+}: {
+  textParts: SessionContent[];
+  prevUserText: string;
+  themeVariant: ThemeVariant;
+}) {
+  const [copiedKind, setCopiedKind] = useState<"one" | "turn" | null>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const fullText = textParts.map((t) => (t.text ?? "").trim()).filter(Boolean).join("\n\n");
+
+  const flash = (kind: "one" | "turn") => {
+    setCopiedKind(kind);
+    setTimeout(() => setCopiedKind((cur) => (cur === kind ? null : cur)), 1500);
+  };
+
+  const handleCopyOne = () => {
+    const { text: toCopy } = pickCopyTextForContainer(boxRef.current, fullText);
+    void writeClipboardText(toCopy).then(() => flash("one")).catch(() => {});
+  };
+
+  const handleCopyTurn = () => {
+    const pair = formatTurnPairText(prevUserText, fullText, { userLabel: "你", assistantLabel: "Claude" });
+    void writeClipboardText(pair).then(() => flash("turn")).catch(() => {});
+  };
+
+  return (
+    <div className="assistant-message-block session-selectable" ref={boxRef} style={{ marginBottom: 18, maxWidth: "82%" }}>
+      {textParts.map((t, i) => (
+        <MarkdownBody key={i} text={t.text ?? ""} themeVariant={themeVariant} />
+      ))}
+      <div className="msg-action-row">
+        <button
+          type="button"
+          className="msg-copy-btn"
+          data-testid="assistant-msg-copy-btn"
+          title="复制选中的文字（未选中则复制本条 AI 回复）"
+          aria-label="复制 AI 回复"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={handleCopyOne}
+        >
+          {copiedKind === "one" ? <Check size={12} /> : <Copy size={12} />}
+          <span>{copiedKind === "one" ? "已复制" : "复制本条"}</span>
+        </button>
+        {prevUserText && (
+          <button
+            type="button"
+            className="msg-copy-btn"
+            data-testid="assistant-msg-copy-turn-btn"
+            title="复制本轮提问和回答"
+            aria-label="复制本轮问答"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={handleCopyTurn}
+          >
+            {copiedKind === "turn" ? <Check size={12} /> : <Copy size={12} />}
+            <span>{copiedKind === "turn" ? "已复制" : "复制本轮问答"}</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function MessageBlock({
   message,
+  index,
+  messages,
   themeVariant,
 }: {
   message: SessionMessage;
+  index: number;
+  messages: SessionMessage[];
   themeVariant: ThemeVariant;
 }) {
   const isUser = message.role === "user";
@@ -191,11 +233,11 @@ function MessageBlock({
   if (textParts.length === 0) return null;
 
   return (
-    <div style={{ marginBottom: 18, maxWidth: "82%" }}>
-      {textParts.map((t, i) => (
-        <MarkdownBody key={i} text={t.text ?? ""} themeVariant={themeVariant} />
-      ))}
-    </div>
+    <AssistantMessageBlock
+      textParts={textParts}
+      prevUserText={precedingUserText(messages, index)}
+      themeVariant={themeVariant}
+    />
   );
 }
 
@@ -322,7 +364,7 @@ export function SessionView({
             <div style={s.sessionPaneHint}>{t("session.noMessages")}</div>
           )}
           {messages.map((msg, i) => (
-            <MessageBlock key={i} message={msg} themeVariant={themeVariant} />
+            <MessageBlock key={i} message={msg} index={i} messages={messages} themeVariant={themeVariant} />
           ))}
         </div>
       </div>

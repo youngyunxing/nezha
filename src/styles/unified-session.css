@@ -204,6 +204,36 @@
   word-break: break-word;
   max-height: 90px;
   overflow: hidden;
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
+.us-card-head,
+.us-quote-label,
+.us-reply-label {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.us-card-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 2px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.us-card-copy-btn:hover,
+.us-card-copy-btn:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  outline: none;
 }
 
 .us-reply {
@@ -224,6 +254,9 @@
   color: var(--text-primary);
   white-space: pre-wrap;
   word-break: break-word;
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
 }
 
 .us-reply-pending {

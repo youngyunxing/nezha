@@ -9,6 +9,7 @@
 @import "./styles/collab.css";
 @import "./styles/remote-bridge.css";
 @import "./styles/unified-session.css";
+@import "./styles/session-copy.css";
 
 /* ── Reset ─────────────────────────────────────────────────────── */
 *,

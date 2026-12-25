@@ -1,0 +1,135 @@
+/* 会话正文选中与复制按钮、选区右键菜单样式（全部主题变量，组件禁 inline style） */
+
+/* body 全局 user-select:none，但会话正文必须可选中 */
+.session-scroll-pane,
+.session-selectable,
+.user-message-bubble {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.session-scroll-pane button,
+.session-selectable .msg-action-row,
+.msg-action-row {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.user-msg-text {
+  padding: 10px 16px;
+  background: var(--accent-subtle);
+  color: var(--text-primary);
+  border-radius: 20px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.msg-action-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.msg-action-row-right {
+  justify-content: flex-end;
+}
+
+.msg-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+  font-family: inherit;
+  cursor: pointer;
+  opacity: 0.72;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.msg-copy-btn:hover,
+.msg-copy-btn:focus-visible {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-dim);
+  opacity: 1;
+  outline: none;
+}
+
+.msg-copy-btn[data-active="true"] {
+  color: var(--accent-strong, var(--accent));
+  background: var(--accent-subtle);
+  opacity: 1;
+}
+
+.msg-copy-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* 全局「复制所选文本」右键菜单 */
+.sel-ctx-menu {
+  position: fixed;
+  z-index: 3000;
+  min-width: 168px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-medium);
+  border-radius: 8px;
+  box-shadow: var(--shadow-popover);
+  padding: 4px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.sel-ctx-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sel-ctx-menu-item:hover,
+.sel-ctx-menu-item:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+
+.sel-ctx-kbd {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sel-ctx-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 32px;
+  transform: translateX(-50%);
+  z-index: 3100;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border: 1px solid var(--border-medium);
+  box-shadow: var(--shadow-popover);
+  font-size: 12px;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}

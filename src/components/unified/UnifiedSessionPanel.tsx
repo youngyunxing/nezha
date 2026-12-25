@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowUpRight, Loader2, MessageSquare, Send, X } from "lucide-react";
+import { ArrowUpRight, Check, Copy, Loader2, MessageSquare, Send, X } from "lucide-react";
 import type { Project, Task, UnifiedSessionRecord } from "../../types";
 import { shouldSubmitUnifiedSessionKey } from "../../shortcuts";
 import type { useDispatcher } from "../../hooks/useDispatcher";
 import { DispatcherCandidates } from "../dispatcher/DispatcherCandidates";
+import { writeClipboardText } from "../file-explorer/clipboard";
+import { formatTurnPairText } from "../../sessionText";
+import { pickCopyTextForContainer, selectionIntersectsElement } from "../../utils/selectionCopy";
 
 type DispatcherApi = ReturnType<typeof useDispatcher>;
 
@@ -81,6 +84,7 @@ export function UnifiedSessionPanel({
   const aliveRef = useRef(true);
   const [records, setRecords] = useState<UnifiedSessionRecord[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const initialFocusEnabledRef = useRef(active);
 
@@ -289,7 +293,9 @@ export function UnifiedSessionPanel({
                 tabIndex={0}
                 data-testid={`us-card-${testKey}`}
                 data-status={row.status}
-                onClick={() =>
+                onClick={(e) => {
+                  // 用户在卡片里拖选了文字时不触发跳转（拖选松手也会派发 click）
+                  if (selectionIntersectsElement(e.currentTarget)) return;
                   onOpenTarget({
                     projectId: row.projectId,
                     taskId: row.taskId,
@@ -297,9 +303,10 @@ export function UnifiedSessionPanel({
                     sessionPath: row.sessionPath,
                     userText: row.userText,
                     updatedAt: row.createdAt,
-                  })
-                }
+                  });
+                }}
                 onKeyDown={(e) => {
+                  if (e.target !== e.currentTarget) return;
                   if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
                     onOpenTarget({
@@ -317,6 +324,33 @@ export function UnifiedSessionPanel({
                   <span className="us-pill" data-tone={tone}>{badge}</span>
                   <span className="us-card-title" title={row.title}>{row.title}</span>
                   <span className="us-time">{formatClock(row.createdAt)}</span>
+                  <button
+                    type="button"
+                    className="us-card-copy-btn"
+                    data-testid={`us-copy-${testKey}`}
+                    title="复制选中的文字（未选中则复制本轮问答）"
+                    aria-label="复制选中文字或本轮问答"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const cardEl = (e.currentTarget as HTMLElement).closest(".us-card") as HTMLElement | null;
+                      const { text: toCopy } = pickCopyTextForContainer(
+                        cardEl,
+                        formatTurnPairText(row.userText, row.replyText),
+                      );
+                      void writeClipboardText(toCopy)
+                        .then(() => {
+                          setCopiedKey(row.key);
+                          window.setTimeout(
+                            () => setCopiedKey((cur) => (cur === row.key ? null : cur)),
+                            1500,
+                          );
+                        })
+                        .catch(() => {});
+                    }}
+                  >
+                    {copiedKey === row.key ? <Check size={12} /> : <Copy size={12} />}
+                  </button>
                   <ArrowUpRight size={12} className="us-open-ico" />
                 </div>
 

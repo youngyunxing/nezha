@@ -14,6 +14,7 @@ import { useI18n } from "../../i18n";
 import { useToast } from "../Toast";
 import { sessionMessagesToText, type CopyableMessage } from "../../sessionText";
 import { writeClipboardText } from "../file-explorer/clipboard";
+import { getActiveSelectedText } from "../../utils/selectionCopy";
 import s from "../../styles";
 
 const DEFAULT_COUNT = 5;
@@ -55,31 +56,60 @@ export function SessionManageMenu({
   const [view, setView] = useState<"main" | "copy">("main");
   const [count, setCount] = useState(String(DEFAULT_COUNT));
   const [busy, setBusy] = useState(false);
+  // 打开菜单瞬间快照当前选区：Popover 打开后焦点切换可能导致 window.getSelection() 塌陷，快照保证点「复制选中」拿到原文
+  const [selectedSnapshot, setSelectedSnapshot] = useState("");
 
-  /** 复制整段会话，或最近 N 条（N 自己填，1 就是最近一条）。读的就是回放那份文件。 */
-  async function copy(lastN?: number) {
+  /** 复制选中的文字 / 整段会话 / 仅单方发言 / 最近 N 条（N 自己填，1 就是最近一条）。 */
+  async function copy(lastN?: number, roleFilter?: "user" | "assistant") {
     if (busy) return;
     setBusy(true);
     try {
       const messages = await invoke<CopyableMessage[]>("read_session_messages", { sessionPath });
-      const text = sessionMessagesToText(
-        messages,
-        lastN === undefined
-          ? { assistantLabel, youLabel: t("copySession.you") }
-          : { count: lastN, assistantLabel, youLabel: t("copySession.you") },
-      );
+      const text = sessionMessagesToText(messages, {
+        assistantLabel,
+        youLabel: t("copySession.you"),
+        ...(lastN === undefined ? {} : { count: lastN }),
+        ...(roleFilter ? { roleFilter } : {}),
+      });
       if (!text) {
         showToast(t("copySession.empty"), "warning");
         return;
       }
       await writeClipboardText(text);
-      const copied = messages.filter((m) => m.content.some((c) => c.type === "text" && c.text)).length;
-      showToast(
-        lastN === undefined
-          ? t("copySession.copiedAll", { count: copied })
-          : t("copySession.copiedRecent", { count: Math.min(lastN, copied) }),
-        "success",
-      );
+      const scoped = roleFilter ? messages.filter((m) => m.role === roleFilter) : messages;
+      const copied = scoped.filter((m) => m.content.some((c) => c.type === "text" && c.text)).length;
+      if (roleFilter) {
+        showToast(
+          t("copySession.copiedRole", { label: roleFilter === "user" ? "我的发言" : "AI 回复", count: copied }),
+          "success",
+        );
+      } else {
+        showToast(
+          lastN === undefined
+            ? t("copySession.copiedAll", { count: copied })
+            : t("copySession.copiedRecent", { count: Math.min(lastN, copied) }),
+          "success",
+        );
+      }
+      setOpen(false);
+    } catch (error) {
+      showToast(t("copySession.failed", { error: String(error) }), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copySelected() {
+    if (busy) return;
+    const snapshot = selectedSnapshot;
+    if (!snapshot.trim()) {
+      showToast(t("copySession.empty"), "warning");
+      return;
+    }
+    setBusy(true);
+    try {
+      await writeClipboardText(snapshot);
+      showToast(t("copySession.copiedChars", { count: snapshot.trim().length }), "success");
       setOpen(false);
     } catch (error) {
       showToast(t("copySession.failed", { error: String(error) }), "error");
@@ -113,6 +143,8 @@ export function SessionManageMenu({
     <Popover.Root
         open={open}
         onOpenChange={(next) => {
+          if (next) setSelectedSnapshot(getActiveSelectedText());
+          else setSelectedSnapshot("");
           setOpen(next);
           if (!next) setView("main");
         }}
@@ -181,6 +213,19 @@ export function SessionManageMenu({
                   false,
                 )}
                 <div className="radix-select-separator" />
+                {selectedSnapshot.trim() && (
+                  <button
+                    type="button"
+                    className="file-viewer-tab-menu-item"
+                    data-testid="session-copy-selected-btn"
+                    style={s.sessionManageItem}
+                    disabled={busy}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void copySelected()}
+                  >
+                    <span>{t("copySession.copySelected")}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="file-viewer-tab-menu-item"
@@ -189,6 +234,26 @@ export function SessionManageMenu({
                   onClick={() => void copy()}
                 >
                   <span>{t("copySession.copyAll")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="file-viewer-tab-menu-item"
+                  data-testid="session-copy-only-mine"
+                  style={s.sessionManageItem}
+                  disabled={busy}
+                  onClick={() => void copy(undefined, "user")}
+                >
+                  <span>{t("copySession.onlyMine")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="file-viewer-tab-menu-item"
+                  data-testid="session-copy-only-assistant"
+                  style={s.sessionManageItem}
+                  disabled={busy}
+                  onClick={() => void copy(undefined, "assistant")}
+                >
+                  <span>{t("copySession.onlyAssistant")}</span>
                 </button>
                 <div style={s.copySessionRecentRow}>
                   <span style={s.copySessionRecentLabel}>{t("copySession.recentPrefix")}</span>

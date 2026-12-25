@@ -72,7 +72,7 @@ ErrorBoundary  (全局兜底)
         ├── ProjectDrawer        — 左侧抽屉（项目切换、重命名、外观、应用设置入口）
         │   └── AppSettingsDialog — 仅保留常规/字体/快捷键/Hooks/模型路由/Claude 配置（自治开关组与手填飞书表单已从设置隐藏）
         ├── TaskPanel            — 任务列表侧边栏（纯会话列表，底部无输入框）
-        ├── UnifiedSessionPanel  — `components/unified/UnifiedSessionPanel.tsx`（右侧 `unified` 面板，右栏第一个聊天 `MessageSquare` 图标「统一会话」在文件浏览器上面；输入框固定在面板底部、固定 **Enter 直接发送**（`shouldSubmitUnifiedSessionKey`，Shift+Enter 换行，不随全局 `send_shortcut` 改变；`isComposing` / `keyCode===229` 中文输入法组合态与长按 `repeat` 绝不发送）并自动聚焦（启动默认展开右栏该面板；仅当前可见项目自动聚焦），`⌘K` 展开并聚焦；上方正序记录流显示「引用原话+回复」与实时排队位置并自动滚底，点击记录跳左侧/主区会话窗口）
+        ├── UnifiedSessionPanel  — `components/unified/UnifiedSessionPanel.tsx`（右侧 `unified` 面板，右栏第一个聊天 `MessageSquare` 图标「统一会话」在文件浏览器上面；输入框固定在面板底部、固定 **Enter 直接发送**（`shouldSubmitUnifiedSessionKey`，Shift+Enter 换行，不随全局 `send_shortcut` 改变；`isComposing` / `keyCode===229` 中文输入法组合态与长按 `repeat` 绝不发送）并自动聚焦（启动默认展开右栏该面板；仅当前可见项目自动聚焦），`⌘K` 展开并聚焦；上方正序记录流显示「引用原话+回复」与实时排队位置并自动滚底；`.us-quote-text`/`.us-reply-text` 支持 `user-select:text` 自由拖选，存在非空文本选区时点击卡片**不跳转**；卡片头部复制按钮优先复制选区文字、未选中则复制本条完整「问答」，普通点击卡片仍跳左侧/主区会话窗口）
         │   ├── BranchBar        — Git 分支切换 / 创建
         │   └── TaskList → TaskListItem
         ├── NewTaskView          — 任务创建视图
@@ -83,7 +83,7 @@ ErrorBoundary  (全局兜底)
         ├── MainTabBar           — 主区域顶部标签条（会话 / 打开的文件 / diff；见 components/main-tabs/）
         ├── RunningView          — 运行中任务头部（恢复、取消、worktree 信息）
         │   └── TerminalView     — xterm.js 封装组件
-        ├── SessionView          — 会话消息查看器（JSONL 回放）
+        ├── SessionView          — 会话消息查看器（JSONL 回放；正文含用户气泡与 AI `.session-prose` 全部 `user-select:text`；用户气泡与 AI 消息均有复制按钮，容器内已选中文字时只复制选中部分、否则复制该条全文，AI 侧另提供「复制本轮问答」（`formatTurnPairText` 拼接紧邻的前一条用户提问与这条回复）；右上角 `SessionManageMenu` 的「复制」子菜单支持「复制当前选中的文字」（打开时快照选区）、整段、仅我的发言/仅 AI 回复（`sessionMessagesToText` `roleFilter`）与最近 N 条）
         ├── FileViewer           — 主区域的文件内容（每个标签一个；顶部标签条由 MainTabBar 渲染）
         │   └── ImagePreviewPane — 图片/二进制预览
         ├── ShellTerminalPanel   — 嵌入式交互 Shell 终端
@@ -266,6 +266,12 @@ interface Task {
 - **`marked()` 禁止同步调用大文本**——SessionView 中 `marked(text, { async: false })` 会阻塞主线程。对单条消息超过 10KB 的文本应使用异步渲染或 memoize 结果。
 - **@提及搜索必须防抖**——NewTaskView 中的文件搜索（`mentionItems` useMemo）在万级文件项目中每次按键都全量过滤，应加 200ms 防抖或使用 `startTransition`。
 - **CodeMirror / Shiki 语言包必须保持按需加载**——语言包与重型视图已改为动态 `import()`，新增语言或视图时不得回退成全量静态导入。
+
+### 文本选中与复制约定
+
+- `body` 全局 `user-select:none` 保留（防拖 UI 按钮误选标签），但**消息正文必须显式 `user-select:text`**（`.session-scroll-pane`/`.session-selectable`/`.user-message-bubble` 见 `styles/session-copy.css`，统一会话 `.us-quote-text`/`.us-reply-text` 见 `styles/unified-session.css`）。
+- 全局右键不再一刀切只禁菜单：`main.tsx` 调 `installSelectionContextMenu()`（`src/selectionContextMenu.ts`），默认仍 `preventDefault` 屏蔽 WebKit 原生 AutoFill/Services 杂项菜单；输入框/`textarea`/`contenteditable`/`.xterm` 内右键与键盘复制保持原样不接管；**非输入/非终端区域只要存在非空选区，右键弹自定义「复制所选文本」菜单（菜单项 `mousedown` `preventDefault` 防选区塌陷 + 打开即快照字符串双保险），非输入区 `⌘C`/`Ctrl+C` 捕获兜底 `writeClipboardText`**。
+- 所有「点按钮复制选中/本条」的按钮一律在 `onMouseDown` 调 `preventDefault()` 阻止浏览器取消文档选区；复制写入统一走 `components/file-explorer/clipboard.ts` 的 `writeClipboardText`（带 `execCommand` 回退）。可点击卡片若有文本选择需求，点击处理器先判 `hasNonEmptySelection()` 直接早退防误跳转；新增按钮样式写 `styles/session-copy.css` 等 CSS 文件，不写新内联 `style={{}}`。
 
 ### 后端性能
 

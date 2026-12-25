@@ -26,9 +26,10 @@ function messageText(message: CopyableMessage): string {
  */
 export function sessionMessagesToText(
   messages: CopyableMessage[],
-  options: { count?: number; assistantLabel: string; youLabel: string },
+  options: { count?: number; roleFilter?: "user" | "assistant"; assistantLabel: string; youLabel: string },
 ): string {
-  const withText = messages
+  const scoped = options.roleFilter ? messages.filter((m) => m.role === options.roleFilter) : messages;
+  const withText = scoped
     .map((message) => ({ message, text: messageText(message) }))
     .filter((entry) => entry.text !== "");
   const picked = options.count === undefined ? withText : withText.slice(-options.count);
@@ -38,6 +39,30 @@ export function sessionMessagesToText(
     blocks.push(`**${who}**\n\n${text}`);
   }
   return blocks.join("\n\n---\n\n");
+}
+
+/** 单轮问答拼接（单条「复制本轮问答」与统一会话卡片复制兜底用）：只给存在的部分，中间用分隔线分开。 */
+export function formatTurnPairText(
+  userText: string,
+  replyText: string | null | undefined,
+  labels?: { userLabel?: string; assistantLabel?: string },
+): string {
+  const uLabel = labels?.userLabel ?? "你";
+  const aLabel = labels?.assistantLabel ?? "Claude";
+  const blocks: string[] = [];
+  if (userText.trim()) blocks.push(`**${uLabel}**\n\n${userText.trim()}`);
+  if (replyText && replyText.trim()) blocks.push(`**${aLabel}**\n\n${replyText.trim()}`);
+  return blocks.join("\n\n---\n\n");
+}
+
+/** 找出某条 assistant 消息紧邻的前一条非空用户提问（用于回放页「复制本轮问答」）。 */
+export function precedingUserText(messages: CopyableMessage[], index: number): string {
+  for (let i = index - 1; i >= 0; i--) {
+    if (messages[i].role !== "user") continue;
+    const t = messageText(messages[i]);
+    if (t) return t;
+  }
+  return "";
 }
 
 /**
