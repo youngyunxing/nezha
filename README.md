@@ -1,220 +1,193 @@
 <p align="center">
-  <img src="docs/images/logo.png" alt="Nezha Logo" width="150" />
+  <img src="docs/images/logo.png" alt="分流 Logo" width="128" />
 </p>
 
-<h1 align="center">哪吒(Nezha): 三头六臂，并发编程</h1>
-
-## 关于这个 fork
-
-本仓库是 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) 的 fork，同样以 GPL-3.0 分发。
-
-### 新增与改动
-
-| 改动 | 说明 |
-| --- | --- |
-| 终端缩放 | 保持原版的 xterm + PTY 同步缩放，移除会触发额外重画的定制逻辑 |
-| 终端跳转 | `Cmd + ↑↓` 与右上角按钮跳到顶 / 底 |
-| 会话流转 | 回放、导出 Markdown、Fork、流转给另一个 agent |
-| 任务状态 | 状态语义重新定义，列表按「等你 / 待恢复」分组 |
-| 快捷指令 | 按类型与范围管理预设，可自动回车 |
-| 项目栏 | 可收起；未读徽章 + Dock 徽章 |
-| 用量统计 | TPS / token 全部自算，不依赖外部程序 |
+<h1 align="center">分流（Fenliu）：一个入口进来，按事分流到会话，按难度分流到模型</h1>
 
 <p align="center">
-  专为 AI 编程量身打造的轻量级跨平台IDE 
+  面向 Claude Code 的 AI 编程工作台 · 统一入口 · 两档模型智能分流 · 自我记忆与能力闭环
 </p>
 
-<p align="center">
-  多项目工作区, 快速切换多个项目下的 AI 会话 · 实时终端 · 会话自动发现 · 原生 Git 集成 · Git Worktree 支持 · 轻量级代码编辑器 · Skill 管理 
-</p>
-<p align="center">
-  <a href="https://github.com/hanshuaikang/nezha/actions/workflows/checks.yml"><img alt="Checks" src="https://img.shields.io/github/actions/workflow/status/hanshuaikang/nezha/checks.yml?label=checks"></a>
-  <a href="https://github.com/hanshuaikang/nezha/releases"><img alt="Release" src="https://img.shields.io/github/v/release/hanshuaikang/nezha"></a>
-  <a href="https://github.com/hanshuaikang/nezha/stargazers"><img alt="Stars" src="https://img.shields.io/github/stars/hanshuaikang/nezha"></a>
-</p>
+## 关于这个项目
 
-<div align="center">
-  <table>
-    <tr>
-      <td align="center">
-        <a href="https://www.producthunt.com/products/nezha-2?embed=true&utm_source=badge-featured&utm_medium=badge&utm_campaign=badge-nezha" target="_blank" rel="noopener noreferrer">
-          <img alt="NeZha - Run multiple AI coding agents across projects | Product Hunt" src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1120473&theme=light&t=1775898930608" width="150" height="48" />
-        </a>
-      </td>
-      <td align="center">
-        <a href="https://hellogithub.com/repository/hanshuaikang/nezha" target="_blank" rel="noopener noreferrer">
-          <img src="https://abroad.hellogithub.com/v1/widgets/recommend.svg?rid=4dd4bd67871b461fa8bd3641d803db05&claim_uid=uT2Sc8Xli4PUA76&theme=neutral" alt="Featured｜HelloGitHub" width="155" height="48" />
-        </a>
-      </td>
-    </tr>
-  </table>
-</div>
+「分流」（英文 `Fenliu`）是 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)（哪吒）的个人增强 fork，沿用 GPL-3.0 开源。它在原生 Claude Code 终端之上提供多项目任务管理，并围绕一个理念扩展：**把需求从统一入口放进来，由系统决定交给哪个会话、用哪档模型、挂载哪些能力与规则，并把每次踩坑沉淀成下次可复用的记忆。**
 
-<p align="center">
-  <img src="docs/images/index.gif" alt="Nezha 产品图" width="80%" />
-</p>
+- 品牌名仅改变对外显示名；数据目录仍是 `~/.nezha`，bundle identifier 仍是 `com.hanshutx.nezha`，原有项目、任务、规则与日志完整兼容。
+- 仅支持 macOS（Apple Silicon）桌面端；运行前先安装好 Claude Code。
 
-Nezha 是一款专为 AI 编程打造的跨平台轻量级 IDE。它把多项目管理、任务生命周期追踪、原生终端体验、Skill 管理、Git Worktree、会话回放、代码浏览和完整 Git 工作流整合到同一个界面里，让你不必在终端、编辑器、Git 工具和会话记录之间来回切换。只需要通过鼠标点击，就可以瞬间切换到不同的项目或任务。安装包只有 7M 大小。
+[统一验收与问题清单](./docs/统一验收与问题清单.md) · [**English README**](./README_EN.md) · [工程规范 `AGENTS.md`](./AGENTS.md) · [状态机定义](./docs/状态机.md) · [统一执行计划](./docs/execution-plan.md)
 
+## 核心能力
 
-[**English Documentation**](./README_EN.md)
+### 1. 统一入口（`⌘K`）：说一句话，找到对的会话
+- 在任意界面按 `⌘K` 或点任务侧栏顶部「统一入口」，输入需求即可自动匹配：转入正在活跃会话、唤醒休眠会话、新建会话或 Fork 分叉。
+- 支持显式指令优先：`/new`、`@项目名`、`#会话关键词`、`/fork`、`/fast`（基础/快速）、`/deep`（高级/复杂）、`@model:模型ID`。路由指令在执行前会被剥离，不会误入 Claude TUI 的斜杠命令。
+- 5 分钟短跟进 sticky：紧接着上一句的补充需求优先回到刚才的会话。
+- 自动跳转保护：切任务遵循防抢焦点规则（你手动切走、窗口隐藏或关闭自动跳转时不抢屏），跳转后提供 5 秒「返回」撤销；同一会话 FIFO 排队，`input_required`（等待权限/提问）时绝不代按回车。
 
-## 为什么是 Nezha
+### 2. 两档模型与按难度自动选模型
+- 两档模型分工（可在「设置 → 模型路由」调整模型与阈值）：
+  - **基础 / 快速档**（默认 DeepSeek，经 CC Switch 聚合模型）：日常问答、小修小改、路由、命名、worklog 与复盘。
+  - **高级 / 复杂档**（默认 Kimi）：复杂重构、跨模块改造、Planner / Reviewer 角色。
+- 新建任务按难度 1–5 自动选档（默认阈值 ≤3 走基础/快速，≥4 走高级/复杂），路由异常保守回落标准档（基础模型），显式 `/fast`、`/deep` 永远优先；`resume` 沿用原会话模型不硬切。
+- 手动新建会话也可直接选「自动 / 基础快速 / 高级复杂」并查看「为什么选这档」。
 
-传统的 IDE 和 VS Code 这样的编辑器本质上是以开发者为核心设计的，在古法编程时代，插件系统，重构，变量联想等诸多功能都是为了提升效率而设计的。而现在人写的代码越来越少, AI 写的代码越来越多，写代码本身开始变成一件可以并行的事情，这在以前是不敢想象的事情，但是人的注意力是有限的，如何快速跟踪多个项目的任务，就是哪吒想要解决的事情。
-
-哪吒以 Agent 优先设计，内置终端直接集成原生 Claude Code。并在此之上集成 任务系统，Git, Git Worktree, 终端和代码编辑器。使得对于轻度需求无需打开笨重的 IDE 即可完成任务下发，代码 Review，代码提交等操作的闭环，而且不会打断你在其他项目进行中的工作。
-
-
-## 安装 Nezha
-在使用哪吒之前你需要先安装好 Claude Code, 初次安装会遇到"“NeZha”已损坏，无法打开。 你应该将它移到废纸篓。"。这是由于安装包未签名导致的，执行以下语句即可:
-
-``` bash
-xattr -rd com.apple.quarantine /Applications/nezha.app
-```
-
-## 核心功能
-- 在单个应用内同时管理多个项目下多个 Claude Code 会话, 提升你的 5 倍编程效率，释放你的注意力。
-- 自带通知提醒，当 Claude Code 需要人工介入时, 会自动弹出消息和应用角标提醒。
-- 可视化会话，你可以直接在页面上可视化查看你和 Claude Code 每一次的会话详情，并随时 Resume 任务。
-- 精选打磨的 UI 风格，内置白天, 黑夜 和 护眼模式。
-- 原生集成 Git, 支持 AI 生成 Git Message, 同时底层支持 Git Worktree 的开发方式。
-- 原生集成轻量级代码编辑器和 Markdown编辑器，支持所有常见编程语言代码高亮。
-- 支持 Skill 管理, 你可以通过软链的方式集中管理你的所有本地 Skill
-
-
-## 🌟 功能概览
-
-### 🗂️ 多项目工作区
-
-> **多项目工作区, 右侧侧边栏可以快速在多个项目间切换**
-
-通过左侧的项目侧边栏,  你可以快速在多个工作区之间切换。
+### 3. 多项目工作台与打磨过的终端体验
+- 左侧项目栏支持收起为 48px 图标栏（顶部常驻「分流」品牌图标，展开时显示「分流 Fenliu」品牌字标）、项目自定义头像/颜色/缩写、活跃项目事件上浮与用户拖拽排序；未读与 Dock 角标提醒。
+- 任务列表分组清晰（活跃统一进「活跃」档不按日期乱沉底，已完成按日期分组）；支持 Git Worktree 隔离开发、快捷指令预设与流转（回放、导出 Markdown、Fork、转交）。
+- 原生 xterm.js 终端：IME 中文输入、屏幕回放、字体调节、白天/黑夜/护眼主题；针对 Claude Code TUI 做了**三层防重复渲染治理**（前端 `createFitStabilizer` 尺寸稳定确认 + Rust PTY 300ms resize 合并闸门 + WebGL atlas 两阶段刷新），切任务/缩放窗口不再整屏重画叠帧。
+- `Cmd + ↑/↓` 与按钮快速跳到底部/顶部；文件浏览器、只读代码/Markdown 查看、图片预览。
 
 <p align="center">
-  <img src="docs/images/workspace.png" alt="工作区" width="48%" />
+  <img src="docs/images/workspace.png" alt="多项目工作区" width="48%" />
   <img src="docs/images/switch-project.png" alt="切换项目" width="48%" />
 </p>
 
-### 📊 会话管理
-在之前终端的会话一旦结束就只能 resume 才能看到，而在 Nezha 中, 会话结束之后会自动可视化会话内容, 方便你回顾，你还可以置顶重要的会话
+<p align="center">
+  <img src="docs/images/dark.png" alt="暗色主题" width="30%" />
+  <img src="docs/images/light.png" alt="浅色主题" width="30%" />
+  <img src="docs/images/eyecare.png" alt="护眼主题" width="30%" />
+</p>
+
+### 4. Git 与会话回放
+- 分支切换/创建、暂存/未暂存变更 diff、提交历史与单提交 diff、单文件回滚、推送/拉取；AI 生成 commit message 与任务名（走快速档模型）。
+- 会话结束后可视化回放 JSONL 消息、导出 Markdown、从任意任务 Fork 新会话、在应用内恢复历史会话。
 
 <p align="center">
   <img src="docs/images/task.png" alt="任务视图" width="90%" />
 </p>
 
-
-### 📝 内置代码编辑器与MarkDown编辑器
-
-内置代码编辑器, 支持所有常见编程语言的语法高亮，Markdown 也支持预览。
-
 <p align="center">
+  <img src="docs/images/git.png" alt="Git 变更面板" width="48%" />
   <img src="docs/images/code.png" alt="代码浏览" width="48%" />
-  <img src="docs/images/markdown.png" alt="Markdown 编辑器" width="48%" />
 </p>
 
-### 🌳 Git 集成
+### 5. 自我记忆与规则闭环（右侧工具栏 Brain 图标「自主与记忆」）
+- **Worklog 工作记录**：任务退出、会话结束或 Stop 空闲防抖（新事件自动取消计时）后增量生成结构化总结（Markdown 落盘 `~/.nezha/autonomy/worklog/`，保留历史版本）；极简无改动任务本地短路不调模型。
+- **错误指纹与规则沉淀**：报错归一化为指纹防重复计数；重复 ≥2 次的踩坑与用户纠正自动提炼为规则候选，支持合并、30 天抑制、版本快照与一键回滚；`manual` 手工规则不会被自动候选篡改。
+- **安全注入**：
+  - 支持写入项目 `CLAUDE.md` 的托管区块（纯 `@AGENTS.md` 指针文件 0 字节跳过、手改 hash 冲突停写并可一键选择「以磁盘为准 / 以规则库为准」），与 Hook 动态注入严格互斥不重复。
+  - `UserPromptSubmit` Hook 按当轮输入关键词打分动态检索注入未常驻规则，按内容 hash 去重，相同内容不重复刷 token；7 个 Hook 事件先抢 `wx` 独占锁防止双通道重复触发。
+  - 内置提示注入话术过滤与规则「待确认 / 生效 / 拒绝」生命周期，默认只放行低风险项目规则自动生效。
 
-支持一键创建分支，AI 生成 Git Message, 支持 CodeReview 视图, 应用内直接集成 Git Worktree 的开发方式
+### 6. 能力自给：发现、审计、安装回滚与按需挂载（「自主与记忆 → 能力」Tab）
+- **本机能力目录**：只读扫描本机 Skill、MCP（全局 + 项目 `.mcp.json`，只读 env 键名绝不落 token 值）与已装插件，查看详情与上下文成本。
+- **外部免费源发现**：并发检索官方 MCP Registry、npm registry、GitHub 公开仓库（支持可选 `GITHUB_TOKEN` 提速防限流）与本地 marketplace 缓存（24h 缓存、单源失败不影响其他源）；网页 HTML 搜索源独立开关默认关且永不自动安装。
+- **四道安全闸门**：
+  - **G0 静态审计**：脚本与 Markdown 区分权重、安全警示语境降权；凭据读取+外发组合、删根/家目录脚本、`curl | bash` 等命中硬红线直接 `reject`，**UI 不提供强制安装按钮**。
+  - **G1 独立 Reviewer 模型语义审计**：`reviewer` 角色 `--json-schema` 输出（G0 硬拒绝短路不调模型省钱；失败降级标 `unreviewed` 外部包最高只能到「需人工确认」）。
+  - **G2 沙箱试跑**：只有 G0/G1 干净通过才执行代码探针；`env_clear` 白名单环境变量（占位假密钥，绝不传真实 token）+ 独立 HOME/TMPDIR + 15–20s 超时 + 进程组强杀；stdio MCP 驱动 JSON-RPC `initialize` → `tools/list` 统计工具数。冷下载超时不误杀好包，降为人工确认。
+  - **G3 安装评估卡**：展示来源/信任级/权限/文件预览/findings 后确认。npm MCP 先拉精确版本 tarball 审真实源码，运行与探针均锁定精确版本 `pkg@x.y.z` 防版本漂移；不执行 `npm install` / `postinstall`。
+- **版本安全与回滚**：包存 `~/.nezha/capability/packages/`（TOCTOU 哈希复核，审什么装什么）；保留最近 3 个历史版本目录一键回滚；卸载整体移入 `~/.nezha/trash/` 可恢复；只动 `links.json` 记录的托管软链，绝不覆盖或删除你自己的目录。
+- **AI 生成 Skill 补缺口**：输入目标让模型生成 SKILL.md 与脚本 → G0 审计 → 白名单测试命令沙箱自测（30s 超时）→ 标 `experimental` 经你确认后安装。
+- **Task 级按需挂载**：启动 Claude 任务时按需求关键词从已装受管能力中选 Top 3（低分不挂），Skill 走任务级 `--plugin-dir`（父目录子插件布局），MCP 写任务专属 `mcp.json`（0600、仅声明过的 env 键、缺必需变量跳过并提示），工具子集限制写任务专属 `settings.json` `permissions.deny`。默认**不加** `--strict-mcp-config`（不屏蔽你项目原有 MCP），也绝不写项目 `.mcp.json` 或污染共享 settings；也可手动「固定到项目 `.claude/skills`」。
 
+### 7. 活文档与 Insights 洞察看板
+- **活文档**：只改白名单说明类文档（`README.md` / `README_EN.md` / `CHANGELOG.md` 及你添加的 `docs/*.md`，默认 `autoUpdate` 关闭需手动开启）；硬性禁改 `AGENTS.md`、`CLAUDE.md`、`docs/状态机.md` 等规则/状态权威文件。
+- 只有命中确定性信号（文档引用的代码路径变了、`package.json` 脚本变了、用户明确要求更新文档）才触发；模型给出 `oldString`/`newString` 定向编辑，Rust 校验唯一精确匹配、长度与注入字符，改前备份、保留文件权限、**不自动 commit**，支持一键还原与文档漂移体检（失效路径/过期脚本检测）。
+- **洞察 Tab**：纯本地确定性聚合事件日志展示任务完成率、平均耗时、路由准确率、模型 A/B 成功率、规则命中与能力漏斗、Top 错误指纹与每日趋势（数字与原始事件手算一致）；「生成复盘候选」只把聚合数字摘要发给快速档模型产出建议卡，你点「采纳」也只写入待办/待确认规则候选，绝不自动改代码。支持导出脱敏 JSONL / Markdown 报告。
 
-<p align="center">
-  <img src="docs/images/git.png" alt="Git 集成" width="90%" />
-</p>
+### 8. 有界多模型协同（Plan → Execute → 交叉 Review）
+- 在统一入口点「多模型协同」或输入 `/collab 需求`、`需求 --workflow`，弹出预算确认卡后再启动（绝不后台静默多花预算）。
+- Planner（只读无工具 headless，带项目画像）产结构化计划与验收标准 → Executor（**真实执行任务**，左侧可见可接管）执行 → Reviewer（交叉模型、独立新上下文，只看原文/验收标准/计划/git diff/客观测试证据，不看 Executor 思维链）审查 → 有问题时 Executor 按 findings 修复（默认最多 1 轮）。
+- 有界硬约束：深度 ≤1、子任务 ≤4、修复轮上限可配；时间 / 总 token / 估算成本三维预算任一耗尽即暂停问你（可追加预算继续、保留现场结束或取消）。难度 5 且手动勾选时才启用并行 worktree 子任务，完成后绝不自动 merge（合并由你在任务页确认）。
 
-### 🎨 精心打磨的 UI 风格，支持白天和黑夜模式和护眼模式
+### 9. 飞书远程入口（应用设置 → 飞书远程入口）
+- 飞书自建应用 WebSocket 长连接（无需公网 IP / 内网穿透），复用统一入口路由与前端执行队列。
+- 支持单聊/话题/群内发送者会话绑定（`/bind`、`/unbind`）、`/help`、`/status`、`message_id` 持久幂等去重、入站 `[from: sender]` 归属标记、回执卡显示目标项目/会话、动作、模型档位、置信度与「不是这个/纠正」按钮。
+- 安全边界：默认 fail-closed 用户/群白名单；`input_required` 与权限审批始终回桌面处理，飞书不代批权限；确认按钮使用服务端一次性 token；**只在分流 App 运行期间响应**（窗口最小化/隐藏可后台执行且不跳屏，App 完全退出后暂停响应、不做离线守护）。
 
-<p align="center">
-  <img src="docs/images/dark.png" alt="Dark Theme" width="30%" />
-  <img src="docs/images/light.png" alt="Light Theme" width="30%" />
-  <img src="docs/images/eyecare.png" alt="Eye Care" width="30%" />
-</p>
+---
+
+## 安装与使用
+
+1. 安装并登录 Claude Code。
+2. 从 Release 下载签名 DMG，或按下文自行签名构建。若使用未签名包遇到「“NeZha”已损坏，无法打开。你应该将它移到废纸篓。」提示，执行：
+   ```bash
+   xattr -rd com.apple.quarantine /Applications/NeZha.app
+   ```
+3. 打开应用添加本地项目目录，即可手动新建会话，或按 `⌘K` 使用统一入口；在「设置 → 模型路由」查看或调整两档模型映射（默认对接本机 CC Switch 聚合的 DeepSeek / Kimi）。
+4. 「分流」仅改显示名，老用户的 `~/.nezha` 项目与任务数据直接沿用；安装路径仍为 `/Applications/NeZha.app` 以保护你的 TCC 权限与 Dock 固定项（菜单栏、窗口标题、关于面板显示「分流」，Finder 文件名仍为 `NeZha.app` 属预期）。
 
 ## 开发与构建
 
 本仓库是 macOS（Apple Silicon）优先的个人 fork，上游以 GPL-3.0 分发。Windows、Linux 和移动端支持已移除。`main` 是主线，版本分支按版本号命名，完成后合回 `main`。
 
-当前工程规范见 [`AGENTS.md`](./AGENTS.md)，任务状态见 [`docs/状态机.md`](./docs/状态机.md)，Hook 细节见 [`knowledge/references/agent-hooks-support.md`](./knowledge/references/agent-hooks-support.md)。
+工程规范与架构入口见 [`AGENTS.md`](./AGENTS.md)，任务状态见 [`docs/状态机.md`](./docs/状态机.md)，Hook 细节见 [`knowledge/references/agent-hooks-support.md`](./knowledge/references/agent-hooks-support.md)。
 
-### 分支与发版
+### 常用命令
 
-- 版本号需要同步修改四处：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
+```bash
+pnpm install          # 安装依赖
+pnpm dev              # Vite 开发服务器（端口 1420）
+pnpm build            # tsc + Vite 构建
+pnpm lint             # ESLint（0 warning）
+pnpm test             # Vitest 前端测试
+RUSTFLAGS="-D warnings" cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+pnpm tauri dev        # 完整桌面开发模式
+```
+
+### 版本与发布约定
+
+- 版本号同步修改四处：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
+- 显示名（`productName`）保持 `"分流"`；bundle identifier（`com.hanshutx.nezha`）与数据目录 `~/.nezha` 不改。
 - 发版流程：推送版本分支 → 快进合并 `main` → 创建 annotated tag → 用签名 DMG 执行 `gh release create <tag>`。
-- 发布说明沿用 `v1.1.0` / `v1.2.0` 的格式，不添加“已知限制”段落。
 
-### 签名打包
+### 签名打包（必须带签名配置）
 
-必须带 `FORK-tools/tauri.signing.json` 构建。直接运行 `pnpm tauri build` 会产出 ad-hoc 签名包，cdhash 每次变化，导致完全磁盘访问、屏幕录制等 TCC 授权失效。
+必须带 `FORK-tools/tauri.signing.json` 构建。直接运行裸 `pnpm tauri build` 会产出 ad-hoc 签名包，cdhash 每次变化，导致完全磁盘访问、屏幕录制等 TCC 授权失效。
 
-`dist/assets` 有 1500+ 个文件，标准 `beforeBuildCommand` 可能被批量删除保护拦住。将前端产物构建到临时目录，并合并两个 Tauri 配置：
+`dist/assets` 文件多，标准 `beforeBuildCommand` 清空目录可能触发批量删除保护。将前端产物构建到临时目录，并合并配置（加 `--bundles app` 只打 `.app` 更快、也避免 DMG 挂载残留）：
 
 ```bash
 pnpm exec tsc
 pnpm exec vite build --outDir /tmp/nezha-signed-dist --emptyOutDir
-pnpm tauri build \
+pnpm tauri build --bundles app \
   --config FORK-tools/tauri.signing.json \
   --config '{"build":{"beforeBuildCommand":"","frontendDist":"/tmp/nezha-signed-dist"}}'
 ```
 
-签名配置只保存在本地忽略文件中，不要提交到公开的 `tauri.conf.json`。Tauri 不读取 `.env` 里的 `APPLE_SIGNING_IDENTITY`，显式 `--config` 才是可靠方式。更换签名证书后需要重新授权一次。
+> 若 `productName` 为中文（`"分流"`），`tauri-bundler` 输出的 `.app` 目录名会随配置变化；构建后用 `ls -d src-tauri/target/release/bundle/macos/*.app` 确认实际产物路径，并核对 `Contents/Info.plist` 中的 `CFBundleExecutable` 与 `Contents/MacOS/` 内可执行文件名一致。
+>
+> 签名配置只保存在本地忽略文件中，不要提交到公开的 `tauri.conf.json`。Tauri 不读取 `.env` 里的 `APPLE_SIGNING_IDENTITY`，显式 `--config` 才是可靠方式。更换签名证书后需重新授权一次 TCC。
 
 验证签名：
 
 ```bash
-app=src-tauri/target/release/bundle/macos/NeZha.app
+app=$(ls -dt src-tauri/target/release/bundle/macos/*.app | head -n 1)
 codesign --verify --deep --strict "$app"
 codesign -dv --verbose=4 "$app" 2>&1 | grep -E 'Identifier=|Authority=|TeamIdentifier=|flags='
 codesign -d -r- "$app" 2>&1
-codesign --verify --verbose=2 src-tauri/target/release/bundle/dmg/NeZha_*.dmg
 ```
 
 期望看到 `Apple Development` 证书、对应 Team ID、`flags=0x10000(runtime)`，并且 designated requirement 基于 bundle id + 证书，而不是 cdhash。
 
-替换已安装应用前先退出进程，不要直接 `rm -rf`：
+替换已安装应用：
 
-```bash
-osascript -e 'tell application id "com.hanshutx.nezha" to quit'
-pgrep -fl '^/Applications/NeZha.app/Contents/MacOS/nezha'   # 必须为空
-mv /Applications/NeZha.app /tmp/NeZha-prev.app
-ditto src-tauri/target/release/bundle/macos/NeZha.app /Applications/NeZha.app
-codesign --verify --deep --strict /Applications/NeZha.app
-cmp src-tauri/target/release/bundle/macos/NeZha.app/Contents/MacOS/nezha \
-    /Applications/NeZha.app/Contents/MacOS/nezha
-open -a /Applications/NeZha.app
-```
-
-启动确认正常后，用 `/usr/bin/trash /tmp/NeZha-prev.app` 清理临时副本。
+- **常规方式（推荐先正常退出）**：在 App 内 `⌘Q` 退出后执行 `mv /Applications/NeZha.app /tmp/NeZha-prev.app && ditto "$app" /Applications/NeZha.app`，再 `codesign --verify --deep --strict /Applications/NeZha.app`，确认 `CFBundleExecutable` 对应的二进制 `cmp` 一致。
+- **不中断运行中会话的原子替换（方式 A）**：当旧 App 仍在跑且不想打断子会话时，先 `mktemp -d /tmp/nezha-prev-XXXXXX`，`mv /Applications/NeZha.app <备份目录>/NeZha.app`（同卷原子移动保留 inode，运行中进程继续使用旧二进制句柄），再 `ditto "$app" /Applications/NeZha.app` 并用 `cmp` 比对二进制、`codesign --verify --deep --strict` 验签。**不要强杀旧进程**；手动退出旧 App 重开即生效，确认无误后再清理备份（`/usr/bin/trash <备份目录>`）。
 
 ### 常见构建问题
 
+- **不要使用现成的 `.icns` 放进 `tauri.conf.json`**：项目位于 `~/Downloads` 时，`tauri-bundler` 复制 `.icns` 可能返回 `EPERM`。`tauri.conf.json` 的 `bundle.icon` 保持使用 `icons/icon.png` 等 PNG 列表；更新图标用 `pnpm tauri icon <1024.png> --output <临时目录>` 后把所需尺寸 PNG 拷入 `src-tauri/icons/`。
 - **esbuild 构建脚本未批准**：`pnpm-workspace.yaml` 被有意忽略。新环境需要确认 `allowBuilds.esbuild: true`，否则 `pnpm tauri build` 会在 Rust 编译前退出。
-- **不要使用现成的 `.icns`**：项目位于 `~/Downloads` 时，tauri-bundler 复制 `.icns` 会返回 `EPERM`。`tauri.conf.json` 使用 `icons/icon.png`，保持从 PNG 打包。
-- **DMG 挂载残留**：`bundle_dmg.sh` 失败会留下挂载的临时镜像，后续构建只报无细节的错误。用 `ls /Volumes/ | grep -i dmg` 查找，再 `hdiutil detach` 卸载。
+- **DMG 挂载残留**：`bundle_dmg.sh` 失败会留下挂载的临时镜像。用 `ls /Volumes/ | grep -i dmg` 查找并 `hdiutil detach` 卸载残留镜像（只打 `--bundles app` 可避免）。
 
-### 未完成事项
+### 已知边界与未完成事项
 
-- **公共右键菜单组件（#234）**：任务列表菜单已存在，但增加第三个入口前应先抽出公共组件。
-- **主题导入（#175）**：基于现有 CSS 变量和四套内置主题，支持带校验的 JSON / CSS 主题导入。
-- **Pi 接入**：覆盖启动、权限、会话绑定、恢复、回放、token、图标和各处入口。
-- **自定义动画**：将项目栏写死的挥手 GIF 换成可配置的图片 / 精灵表动画。
-- **模块化**：将快捷指令、流转、屏幕历史等做成设置中可开关、按需加载的模块。
+- 外部能力的**后台静默「缺口识别 → 无人值守下载安装」**未默认串成自动流水线：外部发现、G0–G2 审计、安装/回滚与任务按需挂载均已实现，默认由你在评估卡确认安装（L1 自动安装策略函数已具备，MCP 一律需确认）。
+- AI 自动生成 **MCP**（区别于已实现的 Skill 生成）属于 P2 非目标，未开放。
+- 飞书长连接需你在飞书开放平台创建企业自建应用、开启机器人与相应事件订阅并填入凭证后使用；无真实 App ID/Secret 时只能做协议与本地回环验证。
+- 权限审批永不远程代批；多代理不做自由聊天式无界编排。
+- 历史小项：公共右键菜单组件抽取（#234）、带校验的主题导入（#175）、项目栏自定义动画可配置。
 
-## 🙏 鸣谢
+## 许可证与鸣谢
 
-Nezha 的诞生离不开以下优秀的开源项目，向它们致敬：
+本项目基于上游 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)，以 [GPL-3.0](./LICENSE) 开源分发。「分流 / Fenliu」品牌名与方向 A「汇流分岔」图标设计为本个人 fork 迭代。
 
-- [Tauri](https://github.com/tauri-apps/tauri) - 构建更小、更快、更安全的桌面应用
-- [React](https://github.com/facebook/react) - 构建用户界面的 JavaScript 库
-- [xterm.js](https://github.com/xtermjs/xterm.js) - 强大的 Web 终端组件
-- [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) - 文件浏览器使用的文件与文件夹图标
-
-感谢以下自媒体对本项目的关注和转发(以下排名不分先后), 大家感兴趣的话可以关注下他们 ～
-
-| 平台 | 账号 |
-| --- | --- |
-| 推特 | [@aigclink](https://x.com/aigclink)、[@QingQ77](https://x.com/QingQ77)、[@ilovek8s](https://x.com/ilovek8s) |
-| 公众号 | 码问 |
-
-
-### 👬 友情链接
-<a href="https://linux.do">Linux.do</a>
+感谢上游与以下开源项目：
+- [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) — 原始「哪吒」项目
+- [Tauri](https://github.com/tauri-apps/tauri) — 构建更小、更快、更安全的桌面应用
+- [React](https://github.com/facebook/react) — 用户界面构建库
+- [xterm.js](https://github.com/xtermjs/xterm.js) — Web 终端组件
+- [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) — 文件图标

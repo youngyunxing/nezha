@@ -17,6 +17,8 @@ import type {
 import type { ProjectRenameResult } from "../projectName";
 import { DRAWER_ROW_PADDING_TOP, DRAWER_ROW_STRIDE } from "../styles/rail-drag";
 import { Search, Plus } from "lucide-react";
+import fenliuLogoUrl from "../assets/fenliu-logo.svg";
+import { APP_BRAND_EN, APP_BRAND_ZH } from "../constants/brand";
 import { projectMatchesRailSearch } from "./project-rail/search";
 import {
   EMPTY_PROJECT_ACTIVITY,
@@ -374,6 +376,13 @@ export function ProjectDrawer({
 
   return (
     <div className="rail-drawer" data-collapsed={collapsed ? "true" : undefined}>
+      <div className="rail-brand-header" data-testid="rail-brand-header" title={`${APP_BRAND_ZH}（${APP_BRAND_EN}）`}>
+        <img className="rail-brand-logo" src={fenliuLogoUrl} alt={APP_BRAND_ZH} />
+        <div className="rail-brand-text">
+          <span className="rail-brand-name">{APP_BRAND_ZH}</span>
+          <span className="rail-brand-en">{APP_BRAND_EN}</span>
+        </div>
+      </div>
       <div className="rail-drawer-header">
         <button type="button" className="rail-drawer-add" onClick={onOpen}>
           <Plus size={14} strokeWidth={2.4} />

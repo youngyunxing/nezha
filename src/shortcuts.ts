@@ -78,6 +78,15 @@ export function isHideWindowShortcut(event: PromptKeyEventLike): boolean {
   return event.metaKey && !event.ctrlKey;
 }
 
+/**
+ * 统一入口「总台」开关快捷键：`⌘K`（macOS）/ `Ctrl+K`？仅 ⌘K（Meta 键），避免与终端 Ctrl 控制字符冲突。
+ * 在 window keydown capture 阶段匹配并 preventDefault + stopPropagation，xterm 不会收到该键。
+ */
+export function isDispatcherToggleShortcut(event: PromptKeyEventLike): boolean {
+  if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
+  return typeof event.key === "string" && event.key.toLowerCase() === "k";
+}
+
 export function shouldInsertPromptNewlineKey(
   event: PromptKeyEventLike,
   shortcut: SendShortcut,

@@ -49,3 +49,7 @@ src-tauri/icons/64x64.png
 
 # 扫 CLI 命令表用的小工具（只留本地）
 FORK-tools/
+
+# WorkBuddy agent workspace data & local miora artifacts
+.workbuddy/
+*.miora

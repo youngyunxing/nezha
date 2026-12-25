@@ -15,7 +15,11 @@
 
 ## 项目概述
 
-Nezha 是一款面向 AI 编程智能体（Claude Code）的桌面任务管理器，提供多项目工作区、实时终端输出、会话自动发现、权限感知执行、Git 集成和用量分析等核心功能。
+**分流（Fenliu）**（原名 Nezha / 哪吒的个人 fork，显示名自 Step 15 起改为「分流」，英文副名 `Fenliu`）是一款面向 AI 编程智能体（Claude Code）的桌面工作台与统一入口：所有需求从统一入口（`⌘K`）进来，**按事分流到会话**（新建 / 唤醒 / 续聊 / 分叉），**按难度分流到模型**（默认两档：基础/快速 DeepSeek 与高级/复杂 Kimi），并在会话之上提供自我记忆（worklog、错误指纹、规则沉淀与 Hook 按需注入、`CLAUDE.md` 托管区块）、能力自给（本机/外部 Skill 与 MCP 发现、G0/G1/G2 安全审计、安装回滚、task 级按需挂载与 AI 生成 Skill）、活文档与 Insights 复盘、有界多模型协同（Plan → Execute → 交叉 Review）与飞书长连接远程入口。
+
+**品牌护栏（红线，不可因改名破坏）**：
+- 显示名 = `productName: "分流"` / 窗口标题 `"分流"` / `CFBundleDisplayName` 与 `CFBundleName` `"分流"` / UI 左上角品牌标「分流」；
+- **不改**：数据目录 `~/.nezha`、bundle identifier `com.hanshutx.nezha`（保护 TCC 授权与钥匙串身份）、crate/库名 `nezha` 与 `nezha_lib`、内部标识 `_nezha_managed` 与 hook 事件名；安装路径仍使用 `/Applications/NeZha.app`（保护 Dock 固定项与 TCC 路径授权）。
 
 **技术栈：** React 19 + TypeScript + Vite（前端） · Tauri 2 + Rust（桌面壳） · xterm.js（终端） · Shiki（语法高亮）
 
@@ -44,19 +48,22 @@ Rust 后端位于 `src-tauri/`，修改后需重启 `tauri dev`。
 |------|------|
 | `App.tsx` | 根组件；持有所有状态（projects、tasks、buffers）及 Tauri 事件监听器 |
 | `types.ts` | TypeScript 接口的权威定义——修改数据结构时优先编辑此文件 |
-| `styles/index.ts` + `styles/*` | 模块化 CSS-in-JS 样式入口；按 layout / panels / task / terminal / dialogs / common 拆分 |
+| `styles/index.ts` + `styles/*` | 模块化 CSS-in-JS 样式入口；按 layout / panels / task / terminal / dialogs / common 拆分（新增 CSS 文件如 `dispatcher.css` / `autonomy.css` / `collab.css` 在 `App.css` 顶部 `@import`，组件禁 inline `style={{}}`） |
+| `constants/brand.ts` | 品牌显示名常量（`APP_BRAND_ZH = "分流"`、`APP_BRAND_EN = "Fenliu"`）；项目栏顶部品牌头 `.rail-brand-header`（`ProjectDrawer.tsx` 内，收起态仅显示方向 A 图标 `/fenliu-logo.svg`） |
 | `App.css` | 仅用于暗色/亮色主题的 CSS 自定义属性 |
 | `utils.ts` | UI 工具函数：路径缩短、localStorage 辅助方法 |
 | `projectAvatar.ts` | 项目头像外观解析：16 色预设色板 key、自动缩写 / 配色的同屏去重、用户自定义（颜色 / emoji / 缩写）归一化；`hooks/useProjectAppearance.tsx` 在 App 根部按全量 projects 解析一次供各处 `ProjectAvatar` 读取 |
+| `utils/dispatchExec.ts` + `hooks/useDispatcher.ts` | 统一入口 Dispatcher **前端执行层**（后端 `dispatcher/` 只产 `RouteDecision`）：按 `taskId` FIFO 排队与状态排空（`idle`/`awaiting_review` 可排空，`input_required` 禁写 PTY，`interrupted`+`processAlive` 禁重复 spawn，CAS 复核）、bracketed paste 发送、`resume_task` 独立 `initialPrompt` 唤醒、复用 `App.tsx` `handleSubmitTask`/`invokeResumeTask` 写 `tasks.json` 与拉起 PTY；`navigateToTask` + `userNavEpoch` 防抢焦点（手动切走/窗口隐藏/开关关闭不自动跳）、5s「返回」撤销；通过 `dispatcher_record_execution` / `dispatcher_feedback` 回报事件；Step 14 监听后端 `dispatcher:execute`（飞书预决策）调 `executor.executePrecomputedDecision`（复用同一实例队列/状态门，`channel!=="desktop"` 走 `patchChannel`/`notifyChannel` 不改桌面弹窗状态/不跳屏/不清未读），`recordExecution` 旁路 `feishu_report_execution` 回报飞书回执。**挂在 `App` 根层不随项目切换卸载，草稿保留**；统一入口弹窗组件在 `components/dispatcher/`（样式在 `styles/dispatcher.ts`，key 一律 `dp*` 前缀避免 spread 冲突） |
 
 **组件树（简化版）：**
 ```
 ErrorBoundary  (全局兜底)
 └── App  (+ Toast 全局提示层)
+    ├── DispatcherDialog         — 统一入口「总台」弹窗（⌘K / 左栏「统一入口」按钮；挂在 App 根层不随项目切换卸载）
     └── ProjectPage              — 每个项目一个实例，切项目只切可见性
         ├── ProjectDrawer        — 左侧抽屉（项目切换、重命名、外观、应用设置入口）
-        │   └── AppSettingsDialog
-        ├── TaskPanel            — 任务列表侧边栏
+        │   └── AppSettingsDialog — 含「模型路由」（两档面板）与「自主与记忆」（开关组）面板
+        ├── TaskPanel            — 任务列表侧边栏（顶部「统一入口 ⌘K」按钮 + 新建任务）
         │   ├── BranchBar        — Git 分支切换 / 创建
         │   └── TaskList → TaskListItem
         ├── NewTaskView          — 任务创建视图
@@ -71,12 +78,14 @@ ErrorBoundary  (全局兜底)
         ├── FileViewer           — 主区域的文件内容（每个标签一个；顶部标签条由 MainTabBar 渲染）
         │   └── ImagePreviewPane — 图片/二进制预览
         ├── ShellTerminalPanel   — 嵌入式交互 Shell 终端
-        ├── RightToolbar         — 右侧面板与 Shell 的开关入口
+        ├── RightToolbar         — 右侧面板与 Shell 的开关入口（含 Brain 图标「自主与记忆」）
         └── 右侧面板（同时只有一个处于激活状态，默认展开文件浏览器）：
             ├── FileExplorer     — 文件树（点文件 = 在主区域新开一个标签）
             │   └── FileSearch   — 文件列表上方的「文件名 + 文件类型(多选)」两行搜索
             ├── GitChanges → GitDiffViewer     — 暂存/未暂存变更
-            └── GitHistory → GitDiffViewer     — 提交日志、提交差异查看器
+            ├── GitHistory → GitDiffViewer     — 提交日志、提交差异查看器
+            ├── CollabConfirmDialog / CollabStatusBanner（Step 13 有界多模型协同预算确认卡与底部进度卡，由 `hooks/useCollabWorkflow.ts` + `utils/collabRunner.ts` 驱动；Executor/Worker 走 `App.tsx` 既有 `handleSubmitTask`/`resumeDispatchTask`）
+            └── AutonomyPanel（`components/autonomy/`）— 当前含「规则 / 记录 / 能力 / 洞察 / 审计」Tab（记录 Tab 内含活文档白名单/还原/漂移体检，洞察 Tab 展示确定性聚合指标、复盘提案采纳/忽略与脱敏导出）；能力 Tab（`CapabilityTab.tsx`）扫描本机 Skill/MCP/插件并跑 G0/G1 审计报告展示；样式在 `styles/autonomy.css`（`au-*` 前缀类，无 inline `style={{}}`）；Markdown 预览统一走 `utils/markdownSafe.ts`（Marked + DOMPurify）+ `MarkdownPreviewContent`
 ```
 
 > **参考资料**：`knowledge/references/agent-hooks-support.md` 记录了 Claude Code 的 hook 事件、payload 字段与配置方式，改 hook 链路前先读它。分支、签名打包与发版约定见 `README.md` 的「开发与构建」。
@@ -108,20 +117,25 @@ ErrorBoundary  (全局兜底)
 
 | 模块 | 职责 |
 |--------|---------------|
-| `pty.rs` | 任务 / Shell 的 PTY 创建/读写、生命周期（`run_task` / `resume_task` / `cancel_task` / `complete_task` / `send_input` / `resize_pty` / `open_shell` / `kill_shell` / `reset_task_process` / `get_active_task_ids`） |
-| `session.rs` | Claude 的会话文件监听；终端输出兜底提取；`read_session_messages` / `export_session_markdown` |
+| `pty.rs` | 任务 / Shell 的 PTY 创建/读写、生命周期（`run_task` / `resume_task` / `cancel_task` / `complete_task` / `send_input` / `resize_pty` / `open_shell` / `kill_shell` / `reset_task_process` / `get_active_task_ids`）；可选 `model_id`（基础 `ModelProfile.id`）经 `model_provider` 解析后传 `--model`（含 `oneM` 的 `[1m]`）与策略子代理 `CLAUDE_CODE_SUBAGENT_MODEL` 进程 env；`resume_task` 独立可选 `initial_prompt` 作为位置 prompt 追加到 `--resume` 后（旧 `_prompt` 参数不使用、不动，手动恢复行为不变）；Claude 任务启动/恢复前经 `capability::bindings` 按需追加可选参数 `--mcp-config`（默认不加 `--strict-mcp-config`）、task 级 `--plugin-dir`（父目录布局）与含工具子集 `permissions.deny` 的 per-task `--settings`（仅追加可选 CLI 参数，不改输出/尺寸/退出逻辑） |
+| `session.rs` | Claude 的会话文件监听；终端输出兜底提取；`read_session_messages` / `export_session_markdown`；`extract_task_facts`（流式抽取任务事实供 telemetry / worklog / SessionCard） |
 | `storage.rs` | 基于文件的持久化（`load_projects` / `save_projects` / `load_project_tasks` / `save_project_tasks`） |
 | `fs.rs` | 文件系统命令（`read_dir_entries` / `read_file_content` / `read_image_preview` / `write_file_content` / `create_file` / `create_directory` / `delete_path` / `list_project_files` / `search_project_files` / `open_in_system_file_manager`），gitignore 标灰走进程内 `ignore` crate 匹配 |
 | `fs_watcher.rs` | 文件树的 fs 事件监听（`watch_dir` / `unwatch_dir`）：按「项目根 + 可见展开目录」挂**非递归** watch，防抖合并后按目录 emit `fs-changed`；watcher 不可用时前端回退固定间隔轮询。**禁止改成对项目根递归 watch**——Linux inotify 会给 node_modules 数万子目录各挂一个 watch 撞 `max_user_watches` 上限 |
 | `git.rs` | Git 集成：状态 / 分支 / 日志 / 差异 / 暂存 / 单文件回滚 / 推送 / 拉取，以及 worktree 系列（`create_task_worktree` / `merge_task_worktree` / `remove_task_worktree` / `worktree_diff_stats`）。**没有提交与「回滚全部变更」命令**——UI 侧已移除 |
 | `analytics.rs` | 解析会话 JSONL 获取 token / 工具调用指标（`read_session_metrics`，供 RunningView 轮询） |
 | `config.rs` | 智能体本地配置文件读写（`read_agent_config_file` / `write_agent_config_file` / `get_agent_config_file_path`），供应用设置里的「智能体配置」用。**项目级 `.nezha/config.toml` 已废弃** |
-| `app_settings.rs` | 应用级智能体路径、版本、UI 偏好（`load_app_settings` / `save_app_settings` / `save_agent_paths` / `save_send_shortcut` / `save_shift_enter_newline` / `save_claude_force_default_tui` / `save_terminal_scrollback` / `detect_agent_paths` / `detect_agent_versions_for_settings` / `get_system_fonts`） |
-| `hooks.rs` + `nezha-hook.mjs` | Claude Code 的 hook 集成（能力探测、注入、事件回传、`regenerate_claude_settings`） |
-| `event_watcher.rs` | 监听 `.nezha/events/<taskId>/events.jsonl`，把 hook 事件回投到前端 |
-| `agent_assist.rs` | 智能体辅助调用：headless 命令生成任务名、commit message 等 |
-| `subprocess.rs` | 子进程通用封装（带超时 / kill_on_drop） |
-| `skills.rs` | Skill 注册表读取（`~/.claude/skills/` 等） |
+| `app_settings.rs` | 应用级智能体路径、版本、UI 偏好与遥测开关（`load_app_settings` / `save_agent_paths` / `save_send_shortcut` / `save_shift_enter_newline` / `save_claude_force_default_tui` / `save_terminal_scrollback` / `save_terminal_copy_on_select` / `save_autonomy_settings`（白名单 patch 读改写保存） / `detect_agent_paths` / `detect_agent_versions_for_settings` / `get_system_fonts`） |
+| `hooks.rs` + `nezha-hook.mjs` | Claude Code 的 hook 集成（能力探测、`--settings` 注入、`claude_global_hooks` 开关控制全局 `_nezha_managed` 注入/卸载、`regenerate_claude_settings`；订阅 7 事件含 `SessionEnd`）。mjs 先抢 `wx` 独占锁去重双通道（`EEXIST` 静默退出，其他锁 IO 错误降级只写事件不输出 stdout），`UserPromptSubmit` 按 `cwd` 最长前缀匹配项目索引打分 + `inject-state.json` 最近 20 hash 去重后输出单行 `additionalContext` 并写 `inject-log.jsonl`；`NEZHA_DATA_DIR` 仅供测试隔离数据根 |
+| `event_watcher.rs` | 监听 `~/.nezha/events/<taskId>/`，对 `events.jsonl` 与 `inject-log.jsonl` **各自独立 byte offset** 增量消费（目录无 `events.jsonl` 也不跳过）：前者驱动 `task-status`/会话/遥测，后者转写 `rule.injected` 并累加规则 `stats.hits`；`SessionEnd` 旁路入队 worklog 不改状态映射 |
+| `dispatcher/` | 统一入口 Dispatcher **纯决策层**（`types` / `explicit` 显式指令 / `sticky` 5 分钟短跟进 / `index` SessionCard 与召回 / `router` LLM 路由 + `--json-schema` / `policy` 置信门控与状态映射 / `audit` `recent.json` 与 `routing.*` 事件）。**只产出 `RouteDecision` 绝不执行 PTY 动作、绝不写 `tasks.json`**；执行由前端 `useDispatcher` 复用手动路径（见 `docs/dispatcher-prd.md` §8）。命令 `dispatcher_decide` / `dispatcher_recent` / `dispatcher_feedback` / `dispatcher_record_execution` |
+| `feishu/` | 飞书 WebSocket 远程入口 Adapter（Step 14）：官方 `pbbp2` 最小 protobuf wire（`pb`，黄金 hex 比对）、endpoint 握手与长连接单写者/立即 ACK（<3s）/ping-pong/分片合并/断线退避重连（`ws`）、事件与卡片 JSON 2.0（按钮 `behaviors` `card.action.trigger`）解析与卡片构造（`model`/`cards`）、白名单 fail-closed/`message_id` 持久去重/绑定 key 隔离/凭证 0600 私有存储（`config`）。消息经 `dispatcher_decide` 决策后 emit `dispatcher:execute` 由前端同一 `DispatchExecutor` 单例执行（非 desktop 通道不跳屏不改桌面弹窗状态），结果回执走 `feishu_report_execution`；**App 完全退出后不响应（B5）**。详见 `docs/dispatcher-prd.md` §9.1 |
+| `collab/` | 有界多模型协同后端（Step 13，Planner→Executor→交叉 Reviewer）：`planner`/`reviewer` 经 `run_headless_assist` 只读无工具 headless 执行（Reviewer 只收原文/验收标准/计划/git diff/命令与错误事实，可选用户授权验证命令直接 exec 无 shell 60s 进程组 kill，绝不读 Executor 思维链，交叉模型 `resolve_profile_for_role`）；`policy` 预算/子任务/深度/并行阈值纯函数；`store` `~/.nezha/collab/runs/*.json` 落盘。Executor 真实任务由前端 `useCollabWorkflow` 调 `App.tsx` `handleSubmitTask`/`resumeDispatchTask` 执行，不在后端建 PTY |
+| `model_provider.rs` | 按任务选模型与 CC Switch 对接（`ModelProfile`/`ModelPolicy` 存 `~/.nezha/models.json`；`model_cli_arg` 按 `oneM` 拼 `[1m]` 后缀；手动 + `settings.json` env 白名单 + `live-state.json` `stack.keys` 与 `sqlite3 -readonly -json`（SQL `json_extract` 只取 `stackModels`/`apiFormat`，不拉整段 meta）导入聚合候选；本地代理 TCP 健康探测；命令 `models_get_state` / `models_save` / `models_add_manual` / `models_remove_manual` / `models_probe_model`）。绝不读 token/`settings_config`，绝不改 `~/.claude/settings.json` |
+| `agent_assist.rs` | 智能体辅助调用：headless 命令生成任务名、commit message、会话压缩；通用 `run_headless_assist`（可选 `--model`、`--json-schema` → `structured_output` 解析降级、`--max-budget-usd`），命名/压缩默认取 `fast` 档 |
+| `autonomy/` | 自主能力与自我迭代后端（详见 `docs/autonomy-architecture.md`）：`store`（0700/0600 权限、原子 JSON/文本写、sha256/hash16、截断、id 校验）；`jobs`（只对 `pending`/`running` 在途去重 + `rerunRequested` 补跑、退避重试、重启恢复、单消费者线程 + handler 注册表）；`worklog`（游标 dirty 判定、极简短路不调模型、`errorIndex` 防幻觉 schema + 降级解析、`history` 备份与 `index.jsonl` upsert、退出/Stop 空闲防抖/`SessionEnd` 触发）；`error_sig`（`es_<sha256:16>` 错误指纹 + 已知踩坑摘要）；`rules`（注入话术过滤、Jaccard 合并、Q6 生效策略、30 天抑制、版本历史/回滚）；`claude_md_sync`（纯 `@指针` 跳过与手改 hash 冲突两条护栏 + 以磁盘实际区块 ruleId 判定 `nativeSynced` 严格互斥）；`inject`（≤20KB 索引构建与紧凑原子写，`nativeSynced` 排除）；`docs`（活文档白名单硬禁改校验、路径/脚本/显式指令确定性触发、模型 `oldString` 唯一匹配与非重叠批量校验、改前备份与一键还原、drift 体检与 `doc_update` 作业） |
+| `telemetry/` | 全系统结构化事件日志与需求挖掘底座（`emit` 仅读内存开关 + `try_send` 零磁盘 I/O，后台 mpsc 写线程做日切 / 20MB 轮转 / 保留期清理与 flush；脱敏、单事件 ≤8KB 截断、幂等日聚合 `rollups`；`insights`（Step 12 流式原始事件确定性聚合 `telemetry_get_insights`、只喂聚合摘要的 `telemetry_run_review` 复盘候选、提案采纳/忽略状态与 `action-backlog`、JSONL/MD 导出、每周复盘节流）；规范见 `docs/observability-log.md`） |
+| `capability/` | 能力与 Skill/MCP 自给闭环（与 `src-tauri/capabilities/` Tauri ACL 目录无关；详见 `docs/autonomy-architecture.md` §6）：`catalog` 本机 Skill/MCP/插件扫描（只读 env 键名、不落 token 值，URL 去 query/userinfo）与注册表；`g0_rules` + `audit` G0 静态规则（脚本/Markdown B4 降权与安全警示语境识别、凭据+外发组合等硬拒绝、package.json 生命周期钩子、二进制/零宽字符检测）与 G1 headless Reviewer（`reviewer` 档 `--json-schema`，G0 `reject` 短路不调，失败 `unreviewed` 外部来源最高 `needs-confirmation`）；`discover` 免费外部源（GitHub/MCP Registry/npm/marketplace）检索缓存；`sandbox` G2 临时 HOME/环境白名单隔离试跑（非内核隔离）；`install` 包落盘/回滚/卸载/升级（不跑 install/postinstall 脚本；npm stdio MCP 先拉精确 tarball 审真实源码，运行与 G2 用锁定精确版本 `pkg@ver` 防漂移，G2 区分冷下载超时（降 G3 确认）与协议损坏（reject））；`generate` AI 生成 Skill（G0 + 白名单 testCommand 沙箱试跑后仍走 G3 确认卡）；`bindings` 任务级按需挂载（`--mcp-config` 默认不加 `--strict-mcp-config` 且后随 `--settings` 截止可变参数、父目录布局 task 级 `--plugin-dir`、task 专属 `--settings`）。落盘统一在 `~/.nezha/capability/` |
 | `platform/` | 平台相关辅助（macOS 全屏退出、Windows hook 兼容等） |
 
 核心结构体：`TaskManager` 由 Tauri 托管状态持有，内部使用 `parking_lot::Mutex` 管理 PTY 主端、写入器、子进程句柄、会话映射及已认领的会话路径。

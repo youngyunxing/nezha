@@ -734,6 +734,367 @@ pub(crate) fn validate_session_path(
     }
 }
 
+// ── 任务事实抽取（供 telemetry / worklog / SessionCard 复用） ──────────────────
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ToolCallFact {
+    pub id: String,
+    pub name: String,
+    pub target: String,
+    pub is_error: bool,
+    pub error_excerpt: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskFacts {
+    pub tool_calls: Vec<ToolCallFact>,
+    pub user_messages: Vec<String>,
+    pub user_turn_count: usize,
+    pub commands: Vec<String>,
+    pub error_excerpts: Vec<String>,
+    pub error_count: usize,
+    pub final_assistant_text: String,
+    pub had_file_writes: bool,
+    pub models: Vec<String>,
+    pub first_event_ts_ms: i64,
+    pub last_event_ts_ms: i64,
+    pub turn_count: usize,
+}
+
+fn is_local_command_echo(s: &str) -> bool {
+    let t = s.trim_start();
+    t.starts_with("<local-command") || t.starts_with("<command-name>")
+}
+
+fn tool_target_from_input(input: Option<&serde_json::Value>) -> String {
+    match input {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Object(obj)) => {
+            for key in ["command", "file_path", "path", "pattern"] {
+                if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+                    return s.to_string();
+                }
+            }
+            serde_json::to_string(obj).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
+}
+
+fn tool_result_text(content: Option<&serde_json::Value>) -> String {
+    match content {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+/// 流式从 Claude 会话 JSONL 抽取任务事实（不 `read_to_string` 全量载入）。
+/// 过滤规则按 S0 G0.5 实测契约：`isMeta`、`isSidechain`、`<local-command*` / `<command-name>` 本地回显、
+/// `tool_result` 数组不当作真实用户 prompt；`tool_result` 的错误标志在 block 的 `is_error`。
+pub(crate) fn extract_task_facts(session_path: &str) -> Result<TaskFacts, String> {
+    let file = File::open(session_path).map_err(|e| format!("open session jsonl {session_path}: {e}"))?;
+    Ok(extract_task_facts_from_reader(BufReader::new(file)))
+}
+
+fn extract_task_facts_from_reader<R: BufRead>(reader: R) -> TaskFacts {
+    use std::collections::{HashMap, HashSet};
+
+    use crate::autonomy::store::truncate_chars;
+    use crate::telemetry::redact::redact_text;
+
+    let mut facts = TaskFacts::default();
+    let mut seen_cmd: HashSet<String> = HashSet::new();
+    let mut seen_model: HashSet<String> = HashSet::new();
+    let mut seen_turn_msg: HashSet<String> = HashSet::new();
+    let mut tool_index_by_id: HashMap<String, usize> = HashMap::new();
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else { break };
+        if line.trim().is_empty() || line.len() > 4_000_000 {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+
+        if let Some(ts_str) = value.get("timestamp").and_then(serde_json::Value::as_str) {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts_str) {
+                let ms = dt.timestamp_millis();
+                if facts.first_event_ts_ms == 0 || ms < facts.first_event_ts_ms {
+                    facts.first_event_ts_ms = ms;
+                }
+                if ms > facts.last_event_ts_ms {
+                    facts.last_event_ts_ms = ms;
+                }
+            }
+        }
+
+        let is_sidechain = value
+            .get("isSidechain")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let is_meta = value
+            .get("isMeta")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        match value.get("type").and_then(serde_json::Value::as_str).unwrap_or("") {
+            "user" if !is_sidechain => {
+                let Some(content) = value.get("message").and_then(|m| m.get("content")) else {
+                    continue;
+                };
+                match content {
+                    serde_json::Value::String(s) => {
+                        if is_meta || is_local_command_echo(s) {
+                            continue;
+                        }
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        facts.user_turn_count += 1;
+                        let (short, _) = truncate_chars(&redact_text(trimmed), 500);
+                        facts.user_messages.push(short);
+                        if facts.user_messages.len() > 20 {
+                            facts.user_messages.remove(0);
+                        }
+                    }
+                    serde_json::Value::Array(blocks) => {
+                        for block in blocks {
+                            if block.get("type").and_then(serde_json::Value::as_str)
+                                != Some("tool_result")
+                            {
+                                continue;
+                            }
+                            if block.get("is_error").and_then(serde_json::Value::as_bool) != Some(true) {
+                                continue;
+                            }
+                            let raw_err = tool_result_text(block.get("content"));
+                            let (excerpt, _) = truncate_chars(&redact_text(&raw_err), 400);
+                            facts.error_count += 1;
+                            facts.error_excerpts.push(excerpt.clone());
+                            if facts.error_excerpts.len() > 30 {
+                                facts.error_excerpts.remove(0);
+                            }
+                            if let Some(tuid) =
+                                block.get("tool_use_id").and_then(serde_json::Value::as_str)
+                            {
+                                if let Some(idx) = tool_index_by_id.get(tuid).copied() {
+                                    if let Some(tc) = facts.tool_calls.get_mut(idx) {
+                                        tc.is_error = true;
+                                        if tc.error_excerpt.is_empty() {
+                                            tc.error_excerpt = excerpt;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                let Some(msg) = value.get("message") else { continue };
+                if let Some(m) = msg
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if seen_model.insert(m.to_string()) {
+                        facts.models.push(m.to_string());
+                    }
+                }
+                if is_sidechain {
+                    continue;
+                }
+                if let Some(mid) = msg.get("id").and_then(serde_json::Value::as_str) {
+                    if seen_turn_msg.insert(mid.to_string()) {
+                        facts.turn_count += 1;
+                    }
+                }
+                let Some(blocks) = msg.get("content").and_then(serde_json::Value::as_array) else {
+                    continue;
+                };
+                for block in blocks {
+                    match block.get("type").and_then(serde_json::Value::as_str) {
+                        Some("text") => {
+                            if let Some(text) = block
+                                .get("text")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|t| !t.trim().is_empty())
+                            {
+                                let (short, _) = truncate_chars(&redact_text(text), 4000);
+                                facts.final_assistant_text = short;
+                            }
+                        }
+                        Some("tool_use") => {
+                            let name = block
+                                .get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let id = block
+                                .get("id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let target_raw = tool_target_from_input(block.get("input"));
+                            let lname = name.to_ascii_lowercase();
+                            if matches!(
+                                lname.as_str(),
+                                "write" | "edit" | "multiedit" | "notebookedit"
+                            ) {
+                                facts.had_file_writes = true;
+                            }
+                            let (target_clean, _) = truncate_chars(&redact_text(&target_raw), 300);
+                            if lname == "bash"
+                                && !target_clean.is_empty()
+                                && seen_cmd.insert(target_clean.clone())
+                            {
+                                facts.commands.push(target_clean.clone());
+                            }
+                            if facts.tool_calls.len() < 500 {
+                                if !id.is_empty() {
+                                    tool_index_by_id.entry(id.clone()).or_insert(facts.tool_calls.len());
+                                }
+                                facts.tool_calls.push(ToolCallFact {
+                                    id,
+                                    name,
+                                    target: target_clean,
+                                    is_error: false,
+                                    error_excerpt: String::new(),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    facts
+}
+
+#[cfg(test)]
+mod task_facts_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn jsonl_lines(values: &[Value]) -> String {
+        let mut s = values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+        s.push('\n');
+        s
+    }
+
+    #[test]
+    fn filters_meta_caveat_local_command_and_tool_result_from_user_messages() {
+        let raw = jsonl_lines(&[
+            json!({"type":"user","message":{"role":"user","content":"真正改登录 bug"}}),
+            json!({"type":"user","isMeta":false,"message":{"role":"user","content":"<local-command-caveat>Caveat: ignore</local-command-caveat>"}}),
+            json!({"type":"user","message":{"role":"user","content":"<command-name>/exit</command-name>"}}),
+            json!({"type":"user","isMeta":true,"message":{"role":"user","content":"meta 注入说明"}}),
+            json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","is_error":false,"content":"ok"}]}}),
+            json!({"type":"user","message":{"role":"user","content":"  第二条真实输入  "}}),
+            json!({"type":"user","isSidechain":true,"message":{"role":"user","content":"子代理内部 prompt"}}),
+        ]);
+        let facts = extract_task_facts_from_reader(raw.as_bytes());
+        assert_eq!(facts.user_messages, vec!["真正改登录 bug", "第二条真实输入"]);
+        assert_eq!(facts.user_turn_count, 2);
+    }
+
+    #[test]
+    fn extracts_tool_use_object_input_and_tool_result_block_error() {
+        let raw = jsonl_lines(&[
+            json!({"type":"assistant","isSidechain":false,"message":{"id":"m1","model":"m-base","content":[
+                {"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"cargo test","description":"run"}},
+                {"type":"tool_use","id":"tu2","name":"Read","input":{"file_path":"/tmp/a.rs"}}
+            ]}}),
+            json!({"type":"assistant","isSidechain":false,"message":{"id":"m2","model":"m-base","content":[
+                {"type":"tool_use","id":"tu3","name":"Bash","input":"git status --short"}
+            ]}}),
+            json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"tu1","is_error":true,"content":"error[E0599]: method missing at line 42"},
+                {"type":"tool_result","tool_use_id":"tu2","is_error":false,"content":"file content"}
+            ]}}),
+        ]);
+        let facts = extract_task_facts_from_reader(raw.as_bytes());
+        assert_eq!(facts.tool_calls.len(), 3);
+        assert_eq!(facts.turn_count, 2, "multiple blocks with same message.id count as 1 turn");
+        let tu1 = facts.tool_calls.iter().find(|t| t.id == "tu1").unwrap();
+        assert!(tu1.is_error);
+        assert!(tu1.error_excerpt.contains("E0599"));
+        assert_eq!(tu1.target, "cargo test");
+        let tu2 = facts.tool_calls.iter().find(|t| t.id == "tu2").unwrap();
+        assert!(!tu2.is_error);
+        assert_eq!(tu2.target, "/tmp/a.rs");
+        let tu3 = facts.tool_calls.iter().find(|t| t.id == "tu3").unwrap();
+        assert_eq!(tu3.target, "git status --short");
+        assert_eq!(facts.commands, vec!["cargo test", "git status --short"]);
+        assert_eq!(facts.error_count, 1);
+        assert_eq!(facts.error_excerpts.len(), 1);
+    }
+
+    #[test]
+    fn skips_sidechain_assistant_text_and_collects_models() {
+        let raw = jsonl_lines(&[
+            json!({"type":"assistant","isSidechain":false,"message":{"id":"a1","model":"ccs-claude-ollama--deepseek-v4.1-flash[1m]","content":[{"type":"text","text":"主回答第一段"}]}}),
+            json!({"type":"assistant","isSidechain":false,"message":{"id":"a1","model":"ccs-claude-ollama--deepseek-v4.1-flash[1m]","content":[{"type":"text","text":"主回答最终段"}]}}),
+            json!({"type":"assistant","isSidechain":true,"message":{"id":"sub1","model":"side-model","content":[{"type":"text","text":"子代理回答不应进主摘要"}]}}),
+        ]);
+        let facts = extract_task_facts_from_reader(raw.as_bytes());
+        assert_eq!(facts.final_assistant_text, "主回答最终段");
+        assert_eq!(facts.turn_count, 1, "same message.id with 2 blocks counts once");
+        assert_eq!(
+            facts.models,
+            vec![
+                "ccs-claude-ollama--deepseek-v4.1-flash[1m]".to_string(),
+                "side-model".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn handles_truncated_last_line_and_large_file_streaming() {
+        let tmp = crate::autonomy::store::test_support::temp_dir("task-facts-large");
+        let file_path = tmp.path.join("session.jsonl");
+        let mut content = String::new();
+        for i in 0..3000 {
+            content.push_str(
+                &json!({"type":"user","timestamp":"2026-12-24T10:00:00.000Z","message":{"role":"user","content": format!("第 {i} 条消息 {}","padding-填充文本".repeat(30))}}).to_string(),
+            );
+            content.push('\n');
+        }
+        content.push_str("{\"type\":\"user\",\"message\":{");
+        assert!(content.len() > 2_000_000, "fixture > 2MB");
+        fs::write(&file_path, content).unwrap();
+        let facts = extract_task_facts(file_path.to_str().unwrap()).unwrap();
+        assert_eq!(facts.user_turn_count, 3000, "valid lines counted, broken tail skipped");
+    }
+
+    #[test]
+    fn computes_file_write_flag_and_event_timestamps() {
+        let raw = jsonl_lines(&[
+            json!({"type":"user","timestamp":"2026-12-24T10:00:00.000Z","message":{"role":"user","content":"改文件"}}),
+            json!({"type":"assistant","timestamp":"2026-12-24T10:02:00.000Z","message":{"id":"w1","model":"m","content":[{"type":"tool_use","id":"t-w","name":"Write","input":{"file_path":"/x/a.ts","content":"hi"}}]}}),
+        ]);
+        let facts = extract_task_facts_from_reader(raw.as_bytes());
+        assert!(facts.had_file_writes);
+        let expected_first = chrono::DateTime::parse_from_rfc3339("2026-12-24T10:00:00.000Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(facts.first_event_ts_ms, expected_first);
+        assert_eq!(facts.last_event_ts_ms - facts.first_event_ts_ms, 120_000);
+    }
+}
+
 /// 读取并解析会话 JSONL，输出一段紧凑的纯文本摘要供 LLM 二次处理。
 /// 超出 `budget_bytes` 时按"头 + 中间省略 + 尾"裁剪。
 /// 当文件超过 `MAX_SESSION_BYTES_FOR_SUMMARY` 时返回 `None`，由调用方回退到仅 prompt 模式。

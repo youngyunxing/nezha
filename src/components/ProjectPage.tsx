@@ -1,5 +1,6 @@
 import { lazy, Suspense, useMemo, useState, useCallback, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { AutonomyPanel } from "./autonomy/AutonomyPanel";
 import type {
   Project,
   ProjectAvatarStyle,
@@ -116,6 +117,8 @@ export function ProjectPage({
   onUiFontFamilyChange,
   monoFontFamily,
   onMonoFontFamilyChange,
+  onOpenDispatcher,
+  onUserNavigate,
 }: {
   project: Project;
   visible?: boolean;
@@ -150,6 +153,9 @@ export function ProjectPage({
     name?: string;
     /** 纯终端任务要执行的命令（快捷按钮带来）；留空 = 交互式终端 */
     command?: string;
+    /** 基础模型 id（不含 [1m]），仅 Claude 任务生效 */
+    modelId?: string;
+    modelTier?: "fast" | "standard" | "deep";
   }) => void;
   onResumeTask: (id: string) => void;
   onForkTask: (id: string, name: string) => void;
@@ -202,6 +208,8 @@ export function ProjectPage({
   onUiFontFamilyChange: (family: FontFamily) => void;
   monoFontFamily: FontFamily;
   onMonoFontFamilyChange: (family: FontFamily) => void;
+  onOpenDispatcher?: () => void;
+  onUserNavigate?: () => void;
 }) {
   // 会话标签的配色键：按任务 / 本地会话记（见 mainTabs.ts）
   const sessionColorKey = selectedTaskId
@@ -319,18 +327,30 @@ export function ProjectPage({
   const handleSelectTask = useCallback(
     (id: string) => {
       showSessionView();
+      onUserNavigate?.();
       onSelectTask(id);
     },
-    [onSelectTask, showSessionView],
+    [onSelectTask, onUserNavigate, showSessionView],
   );
+
+  // Dispatcher 自动跳转（或总台「前往」）时切回会话主舞台，不留在打开的文件 / diff 标签上。
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<{ projectId?: string }>).detail;
+      if (detail?.projectId === project.id) showSessionView();
+    };
+    window.addEventListener("nezha:navigate-to-task", handler);
+    return () => window.removeEventListener("nezha:navigate-to-task", handler);
+  }, [project.id, showSessionView]);
 
   // 「新建任务」不再切走视图，而是弹窗——原来切到新建任务页会把当前会话顶掉。
   const [showNewTaskDialog, setShowNewTaskDialog] = useState(false);
 
   const handleNewTask = useCallback(() => {
+    onUserNavigate?.();
     showSessionView();
     setShowNewTaskDialog(true);
-  }, [showSessionView]);
+  }, [onUserNavigate, showSessionView]);
 
   const currentTaskCreatedAt = selectedTask?.createdAt ?? null;
 
@@ -416,6 +436,7 @@ export function ProjectPage({
         onRenamingTaskIdChange={setRenamingTaskId}
         taskDisplayWindow={taskDisplayWindow}
         onTaskDisplayWindowChange={onTaskDisplayWindowChange}
+        onOpenDispatcher={onOpenDispatcher}
       />
       <div style={s.mainContent}>
         {(sessionTabLabel !== null || openFiles.length > 0 || openDiff) && (
@@ -625,6 +646,16 @@ export function ProjectPage({
                     />
                   </>
                 }
+              />
+            </ErrorBoundary>
+          )}
+          {rightPanel === "autonomy" && (
+            <ErrorBoundary label="自主与记忆">
+              <AutonomyPanel
+                projectId={project.id}
+                selectedTaskId={selectedTaskId}
+                width={rightPanelWidth}
+                onJumpToTask={(id) => handleSelectTask(id)}
               />
             </ErrorBoundary>
           )}

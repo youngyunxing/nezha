@@ -99,6 +99,61 @@ fn exit_status(exit_ok: bool, had_session: bool, was_working: bool) -> &'static 
     }
 }
 
+/// 只读旁路打模型选择与回退事件（不阻塞、不抛错）。
+fn emit_task_model_events(
+    res: &crate::model_provider::LaunchModelResolution,
+    task_id: &str,
+    project_id: Option<&str>,
+    requested_model_id: Option<&str>,
+) {
+    if let Some(base) = &res.base_model_id {
+        crate::telemetry::emit(
+            "model.routed",
+            Some(task_id),
+            project_id,
+            None,
+            "host",
+            serde_json::json!({
+                "modelId": base,
+                "cliModelArg": res.cli_model_arg,
+                "reason": "explicit",
+            }),
+        );
+    } else if res.invalid_requested_model {
+        crate::telemetry::emit(
+            "model.fallback",
+            Some(task_id),
+            project_id,
+            None,
+            "host",
+            serde_json::json!({
+                "fromModel": requested_model_id.unwrap_or("unknown"),
+                "toModel": "(default)",
+                "reason": "invalid_model_arg",
+            }),
+        );
+    }
+}
+
+/// 只读查询任务工作目录对应的项目 id（worktree 目录按最长路径前缀匹配回主项目）。
+/// 仅在后台线程调用（读 projects.json / meta.json）。
+fn telemetry_project_id(project_path: &str) -> Option<String> {
+    if let Ok(Some(id)) = crate::storage::find_project_id_by_path(project_path.to_string()) {
+        return Some(id);
+    }
+    crate::storage::load_projects().ok().and_then(|projects| {
+        projects
+            .into_iter()
+            .filter(|p| {
+                !p.path.is_empty()
+                    && (project_path == p.path
+                        || project_path.starts_with(&format!("{}/", p.path)))
+            })
+            .max_by_key(|p| p.path.len())
+            .map(|p| p.id)
+    })
+}
+
 fn finalize_task_exit(
     app: &AppHandle,
     task_id: &str,
@@ -113,6 +168,7 @@ fn finalize_task_exit(
         .remove(task_id);
 
     let had_agent_session;
+    let facts_session_path;
     {
         let tm = app.state::<TaskManager>();
         tm.remove_pty_handles(task_id);
@@ -124,11 +180,18 @@ fn finalize_task_exit(
             .as_ref()
             .map(|info| !info.is_placeholder)
             .unwrap_or(false);
+        facts_session_path = claude_info
+            .as_ref()
+            .filter(|info| !info.is_placeholder)
+            .map(|info| info.session_path.clone())
+            .filter(|p| !p.is_empty());
         let mut claimed = tm.claimed_session_paths.lock();
         if let Some(path) = claude_path {
             claimed.remove(&path);
         }
     }
+
+    crate::capability::bindings::cleanup_task_mount_production(task_id);
 
     if is_cancelled {
         let _ = fs::remove_dir_all(task_attachments_dir(project_path, task_id));
@@ -158,9 +221,76 @@ fn finalize_task_exit(
     } else {
         serde_json::json!({ "task_id": task_id, "status": status })
     };
-    let _ = app.emit("task-status", payload);
+    let _ = app.emit("task-status", payload.clone());
+
+    // 只读旁路：先记录终态状态迁移（供 status_changed），再发 task.finished（带真实会话统计）。
+    crate::event_watcher::note_status(task_id, status);
+    let project_id = telemetry_project_id(project_path);
+    let mut data = serde_json::json!({ "status": status });
+    if let Some(reason) = payload.get("failure_reason").and_then(|v| v.as_str()) {
+        data["failureReason"] = serde_json::json!(reason);
+    }
+    let mut actual_model_event: Option<serde_json::Value> = None;
+    if let Some(path) = facts_session_path.as_deref() {
+        if let Ok(facts) = crate::session::extract_task_facts(path) {
+            data["errorCount"] = serde_json::json!(facts.error_count);
+            if facts.turn_count > 0 {
+                data["turns"] = serde_json::json!(facts.turn_count);
+            }
+            if !facts.models.is_empty() {
+                let switched = crate::model_provider::has_model_switch(&facts.models);
+                let base_models: Vec<String> = facts
+                    .models
+                    .iter()
+                    .map(|m| m.strip_suffix("[1m]").unwrap_or(m).to_string())
+                    .collect();
+                let mut uniq_base: Vec<&String> = Vec::new();
+                for b in &base_models {
+                    if !uniq_base.contains(&b) {
+                        uniq_base.push(b);
+                    }
+                }
+                data["modelIds"] = serde_json::json!(&facts.models);
+                data["baseModelIds"] = serde_json::json!(base_models);
+                actual_model_event = Some(serde_json::json!({
+                    "modelIds": facts.models,
+                    "baseModelIds": uniq_base,
+                    "switchedInSession": switched,
+                }));
+            }
+            if facts.first_event_ts_ms > 0 && facts.last_event_ts_ms > facts.first_event_ts_ms {
+                data["durationMs"] = serde_json::json!(facts.last_event_ts_ms - facts.first_event_ts_ms);
+            }
+        }
+    }
+    crate::telemetry::emit(
+        crate::telemetry::catalog::kind::TASK_FINISHED,
+        Some(task_id),
+        project_id.as_deref(),
+        None,
+        "host",
+        data,
+    );
+    if let Some(actual) = actual_model_event {
+        crate::telemetry::emit(
+            "model.actual_used",
+            Some(task_id),
+            project_id.as_deref(),
+            None,
+            "host",
+            actual,
+        );
+    }
 
     let _ = fs::remove_dir_all(task_attachments_dir(project_path, task_id));
+    // 旁路触发 worklog（done/failed 且有真实会话 JSONL；cancelled 已在上面早退，绝不触发）：
+    // 先保留 inject-state 快照，再入队在途去重队列，不阻塞退出收尾。
+    crate::autonomy::worklog::on_task_exit(
+        task_id,
+        project_id.as_deref(),
+        facts_session_path.is_some(),
+        status,
+    );
     crate::event_watcher::cleanup_task_events(task_id);
 }
 
@@ -527,8 +657,119 @@ fn spawn_exit_monitor(app: AppHandle, task_id: String, project_path: String) {
     });
 }
 
-/// 为 Claude 命令构建 CommandBuilder，并添加权限标志。
-fn build_claude_cmd(agent_bin: &str, permission_mode: &str) -> CommandBuilder {
+/// 为 Claude 命令构建 CommandBuilder，并添加权限标志与可选 `--model` 参数。
+/// `model` 传入前须已解析为最终 CLI 字符串（含 `oneM` 的 `[1m]`），仅接受安全非 flag 值。
+#[derive(Default, Debug, Clone, PartialEq)]
+pub(crate) struct CapabilityPtySelection {
+    pub mcp_config: Option<String>,
+    pub plugin_dir: Option<String>,
+    pub task_settings: Option<String>,
+    pub strict_mcp: bool,
+}
+
+/// 校验 task 能力参数路径 canonicalize 后必须落在 `capability/tasks/<task_id>/` 内（拒绝越界与 symlink 逃逸）。
+pub(crate) fn resolve_capability_paths_in(
+    cap_base: &std::path::Path,
+    task_id: &str,
+    mcp_config_path: Option<&str>,
+    plugin_dir: Option<&str>,
+    task_settings_path: Option<&str>,
+    strict_mcp: bool,
+) -> CapabilityPtySelection {
+    if crate::autonomy::store::validate_id_component(task_id).is_err() {
+        return CapabilityPtySelection::default();
+    }
+    let Ok(task_dir_canon) = cap_base.join("tasks").join(task_id).canonicalize() else {
+        return CapabilityPtySelection::default();
+    };
+    let inside_file = |p: Option<&str>| -> Option<String> {
+        let raw = p.map(str::trim).filter(|s| !s.is_empty())?;
+        let canon = std::fs::canonicalize(raw).ok()?;
+        if canon.starts_with(&task_dir_canon) && canon.is_file() { Some(canon.to_string_lossy().into_owned()) } else { None }
+    };
+    let inside_dir = |p: Option<&str>| -> Option<String> {
+        let raw = p.map(str::trim).filter(|s| !s.is_empty())?;
+        let canon = std::fs::canonicalize(raw).ok()?;
+        if canon.starts_with(&task_dir_canon) && canon.is_dir() { Some(canon.to_string_lossy().into_owned()) } else { None }
+    };
+    let mcp = inside_file(mcp_config_path);
+    let strict = strict_mcp && mcp.is_some();
+    CapabilityPtySelection {
+        mcp_config: mcp,
+        plugin_dir: inside_dir(plugin_dir),
+        task_settings: inside_file(task_settings_path),
+        strict_mcp: strict,
+    }
+}
+
+/// 构造 `--mcp-config` / `--plugin-dir` / 单次 `--settings` 参数序列（纯函数）。
+/// `--mcp-config` 是 commander 可变参数，因此其后**永远紧跟 `--plugin-dir` 或 `--settings` 旗标**（绝不紧跟位置 prompt）。
+pub(crate) fn build_capability_cli_args(sel: &CapabilityPtySelection, default_settings_file: Option<&str>, use_default_settings: bool) -> Vec<String> {
+    if sel.mcp_config.is_none() && sel.plugin_dir.is_none() && sel.task_settings.is_none() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    if let Some(m) = &sel.mcp_config {
+        out.push("--mcp-config".into());
+        out.push(m.clone());
+        if sel.strict_mcp {
+            out.push("--strict-mcp-config".into());
+        }
+    }
+    if let Some(p) = &sel.plugin_dir {
+        out.push("--plugin-dir".into());
+        out.push(p.clone());
+    }
+    out.push("--settings".into());
+    if let Some(ts) = &sel.task_settings {
+        out.push(ts.clone());
+    } else if use_default_settings {
+        if let Some(df) = default_settings_file {
+            if std::path::Path::new(df).is_file() {
+                out.push(df.to_string());
+            } else {
+                out.push("{}".to_string());
+            }
+        } else {
+            out.push("{}".to_string());
+        }
+    } else {
+        out.push("{}".to_string());
+    }
+    out
+}
+
+fn capability_cli_args_for_task(
+    task_id: &str,
+    mcp_config_path: Option<&str>,
+    plugin_dir: Option<&str>,
+    task_settings_path: Option<&str>,
+    strict_mcp: Option<bool>,
+    use_default_settings: bool,
+) -> Vec<String> {
+    let sel = crate::capability::capability_root()
+        .ok()
+        .map(|base| {
+            resolve_capability_paths_in(
+                &base,
+                task_id,
+                mcp_config_path,
+                plugin_dir,
+                task_settings_path,
+                strict_mcp.unwrap_or(false),
+            )
+        })
+        .unwrap_or_default();
+    let default_file = crate::hooks::nezha_claude_settings_path().ok().map(|p| p.to_string_lossy().into_owned());
+    build_capability_cli_args(&sel, default_file.as_deref(), use_default_settings)
+}
+
+fn build_claude_cmd(
+    agent_bin: &str,
+    permission_mode: &str,
+    model: Option<&str>,
+    subagent_model: Option<&str>,
+) -> CommandBuilder {
     let mut c = CommandBuilder::new(agent_bin);
     // Claude Code v2.1.150+ 默认开 xterm 鼠标上报(mode 1002),会吞掉 xterm.js 的
     // 原生拖动框选;关掉后滚轮回退到 xterm scrollback。
@@ -547,7 +788,40 @@ fn build_claude_cmd(agent_bin: &str, permission_mode: &str) -> CommandBuilder {
         }
         _ => {}
     }
+    for arg in crate::model_provider::model_args(model) {
+        c.arg(arg);
+    }
+    if let Some(sub) = subagent_model.filter(|s| crate::model_provider::is_safe_model_arg(s)) {
+        c.env("CLAUDE_CODE_SUBAGENT_MODEL", sub);
+    }
     c
+}
+
+/// 清洗 `resume_task` 的独立 `initial_prompt`：
+/// - 去掉 `\r`/ESC/NUL 等控制字符（保留 `\n`/`\t`），去首尾空白；
+/// - 长度上限 32,000 字符（防超 ARG_MAX）；
+/// - 若以 `-` 开头则前置一个空格，避免被 clap 当成选项旗标解析（用户写 `- 修改...` 列表很常见）。
+pub(crate) fn normalize_initial_prompt_arg(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (short, _) = crate::autonomy::store::truncate_chars(trimmed, 32_000);
+    if short.starts_with('-') {
+        Some(format!(" {short}"))
+    } else {
+        Some(short)
+    }
+}
+
+pub(crate) fn append_initial_prompt_arg(cmd: &mut CommandBuilder, initial_prompt: Option<&str>) {
+    if let Some(clean) = initial_prompt.and_then(normalize_initial_prompt_arg) {
+        cmd.arg(clean);
+    }
 }
 
 fn append_fork_session_args(command: &mut CommandBuilder, source_session_id: &str) {
@@ -574,6 +848,8 @@ fn spawn_fork_task_process(
     permission_mode: &str,
     cols: u16,
     rows: u16,
+    cli_model_arg: Option<String>,
+    subagent_env: Option<String>,
 ) -> Result<SpawnedForkTask, String> {
     validate_task_project_path(project_path)?;
 
@@ -592,7 +868,12 @@ fn spawn_fork_task_process(
             && crate::app_settings::claude_version_gte(crate::hooks::CLAUDE_TUI_MIN_VERSION)
     };
 
-    let mut command = build_claude_cmd(&agent_bin, permission_mode);
+    let mut command = build_claude_cmd(
+        &agent_bin,
+        permission_mode,
+        cli_model_arg.as_deref(),
+        subagent_env.as_deref(),
+    );
     append_fork_session_args(&mut command, source_session_id);
     if claude_pass_settings {
         if let Ok(path) = crate::hooks::nezha_claude_settings_path() {
@@ -653,6 +934,47 @@ fn spawn_fork_task_process(
 mod fork_command_tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn resume_initial_prompt_appends_clean_positional_arg_without_touching_flags() {
+        let mut c = CommandBuilder::new("claude");
+        c.arg("--resume");
+        c.arg("sess-123");
+        c.arg("--settings");
+        c.arg("/tmp/claude-settings.json");
+        append_initial_prompt_arg(&mut c, Some("第一行：补单测\n第二行：跑 cargo test"));
+        let argv: Vec<String> = c
+            .get_argv()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            argv,
+            vec![
+                "claude",
+                "--resume",
+                "sess-123",
+                "--settings",
+                "/tmp/claude-settings.json",
+                "第一行：补单测\n第二行：跑 cargo test"
+            ]
+        );
+    }
+
+    #[test]
+    fn resume_initial_prompt_skips_empty_and_neutralizes_dash_prefix_and_controls() {
+        let mut c1 = CommandBuilder::new("claude");
+        append_initial_prompt_arg(&mut c1, Some("  \n\t  "));
+        append_initial_prompt_arg(&mut c1, None);
+        assert_eq!(c1.get_argv().len(), 1, "blank initial prompt never appended");
+
+        // ESC 控制字节被剥掉后，残留参数 `[2J` 只是普通可见文本、不再是终端转义序列。
+        let cleaned = normalize_initial_prompt_arg("--dangerously-skip-permissions\r\n执行\x1b[2J").unwrap();
+        assert_eq!(cleaned.as_str(), " --dangerously-skip-permissions\n执行[2J");
+        assert!(!cleaned.contains('\x1b') && !cleaned.contains('\r'));
+        let long = "很".repeat(40_000);
+        assert_eq!(normalize_initial_prompt_arg(&long).unwrap().chars().count(), 32_000);
+    }
 
     #[test]
     fn strips_session_scoped_env_leaked_from_the_app_process() {
@@ -765,7 +1087,18 @@ pub async fn run_task(
     cols: Option<u16>,
     rows: Option<u16>,
     on_output: Channel<String>,
+    model_id: Option<String>,
+    mcp_config_path: Option<String>,
+    plugin_dir: Option<String>,
+    task_settings_path: Option<String>,
+    strict_mcp: Option<bool>,
 ) -> Result<(), String> {
+    let telemetry_agent = agent.clone();
+    let telemetry_perm = permission_mode.clone();
+    let telemetry_prompt_excerpt: String = prompt.chars().take(1000).collect();
+    let telemetry_has_attachments =
+        images.as_ref().map(|v| !v.is_empty()).unwrap_or(false)
+            || texts.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
     task_manager.cancelled_tasks.lock().remove(&task_id);
 
     let size = PtySize {
@@ -856,6 +1189,16 @@ pub async fn run_task(
 
     // 「终端」不是 agent：直接起用户的登录 shell（与内嵌 shell 面板同一条路径）——
     // 不注入 hook、不预置 session id、prompt 也不写进去。
+    let model_res = if agent == "claude" {
+        tokio::task::spawn_blocking({
+            let m = model_id.clone();
+            move || crate::model_provider::resolve_for_task_launch(m.as_deref())
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        crate::model_provider::LaunchModelResolution::default()
+    };
     let mut cmd = if agent == "shell" {
         let shell = crate::platform::default_shell_command();
         let mut c = CommandBuilder::new(&shell.program);
@@ -870,17 +1213,33 @@ pub async fn run_task(
         }
         c
     } else {
-        let mut c = build_claude_cmd(&agent_bin, &permission_mode);
+        let mut c = build_claude_cmd(
+            &agent_bin,
+            &permission_mode,
+            model_res.cli_model_arg.as_deref(),
+            model_res.subagent_env.as_deref(),
+        );
         // Claude >= 2.1.87：通过 --session-id 指定会话，跳过 /status 发现
         if let Some(ref sid) = pre_session_id {
             c.arg("--session-id");
             c.arg(sid);
         }
-        // Claude:通过 `--settings <Nezha 自有文件>` 一并注入 hooks(可信时)与
-        // tui:"default"(force_default_tui 开启时)。用户 ~/.claude/settings.json 中
-        // 未提及的 key 保留;`tui` 是有意覆盖,见 build_claude_settings_value 注释。
-        // 守卫文件存在性:防御上游 save_* 漏调 regenerate 导致路径过时的边角场景。
-        if claude_pass_settings {
+        // 任务级按需挂载参数（--mcp-config / --plugin-dir / 单次 --settings）：
+        // 统一放在 --session-id 与位置 prompt 之前，确保 --mcp-config 可变参数后紧跟 --flag。
+        let cap_args = capability_cli_args_for_task(
+            &task_id,
+            mcp_config_path.as_deref(),
+            plugin_dir.as_deref(),
+            task_settings_path.as_deref(),
+            strict_mcp,
+            claude_pass_settings,
+        );
+        if !cap_args.is_empty() {
+            for a in cap_args {
+                c.arg(a);
+            }
+        } else if claude_pass_settings {
+            // Claude:通过 `--settings <Nezha 自有文件>` 一并注入 hooks(可信时)与 tui:"default"。
             if let Ok(p) = crate::hooks::nezha_claude_settings_path() {
                 if p.exists() {
                     c.arg("--settings");
@@ -948,6 +1307,33 @@ pub async fn run_task(
         session_tx,
         None,
     );
+    let telemetry_project_id_val = tokio::task::spawn_blocking({
+        let p = project_path.clone();
+        move || telemetry_project_id(&p)
+    })
+    .await
+    .ok()
+    .flatten();
+    crate::telemetry::emit(
+        crate::telemetry::catalog::kind::TASK_CREATED,
+        Some(&task_id),
+        telemetry_project_id_val.as_deref(),
+        None,
+        "host",
+        serde_json::json!({
+            "source": "manual",
+            "agent": telemetry_agent,
+            "permissionMode": telemetry_perm,
+            "promptExcerpt": telemetry_prompt_excerpt,
+            "hasAttachments": telemetry_has_attachments,
+        }),
+    );
+    emit_task_model_events(
+        &model_res,
+        &task_id,
+        telemetry_project_id_val.as_deref(),
+        model_id.as_deref(),
+    );
     spawn_exit_monitor(app, task_id, project_path);
 
     Ok(())
@@ -963,6 +1349,7 @@ pub async fn cancel_task(
     task_manager.cancelled_tasks.lock().insert(task_id.clone());
 
     let child_arc = task_manager.child_handles.lock().get(&task_id).cloned();
+    let had_live_child = child_arc.is_some();
     if let Some(arc) = child_arc {
         let _ = arc.lock().unwrap().kill();
     } else {
@@ -977,6 +1364,23 @@ pub async fn cancel_task(
     let _ = app.emit(
         "task-status",
         serde_json::json!({ "task_id": task_id, "status": "cancelled" }),
+    );
+    let cancelled_project_id = tokio::task::spawn_blocking({
+        let p = project_path.clone();
+        move || telemetry_project_id(&p)
+    })
+    .await
+    .ok()
+    .flatten();
+    crate::telemetry::emit(
+        crate::telemetry::catalog::kind::TASK_CANCELLED,
+        Some(&task_id),
+        cancelled_project_id.as_deref(),
+        None,
+        "host",
+        serde_json::json!({
+            "stage": if had_live_child { "running" } else { "orphaned" },
+        }),
     );
 
     // 清理任务附件
@@ -1030,7 +1434,16 @@ pub async fn resume_task(
     cols: Option<u16>,
     rows: Option<u16>,
     on_output: Channel<String>,
+    model_id: Option<String>,
+    initial_prompt: Option<String>,
+    mcp_config_path: Option<String>,
+    plugin_dir: Option<String>,
+    task_settings_path: Option<String>,
+    strict_mcp: Option<bool>,
 ) -> Result<(), String> {
+    let telemetry_agent = agent.clone();
+    let telemetry_perm = permission_mode.clone();
+    let telemetry_session_id = session_id.clone();
     task_manager.cancelled_tasks.lock().remove(&task_id);
 
     let size = PtySize {
@@ -1062,8 +1475,23 @@ pub async fn resume_task(
         .await
         .unwrap_or(false);
 
+    let model_res = if agent == "claude" {
+        tokio::task::spawn_blocking({
+            let m = model_id.clone();
+            move || crate::model_provider::resolve_for_task_launch(m.as_deref())
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        crate::model_provider::LaunchModelResolution::default()
+    };
     let mut cmd = {
-        let mut c = build_claude_cmd(&agent_bin, &permission_mode);
+        let mut c = build_claude_cmd(
+            &agent_bin,
+            &permission_mode,
+            model_res.cli_model_arg.as_deref(),
+            model_res.subagent_env.as_deref(),
+        );
         // 会话文件不存在、或者存在但是空的（任务刚建好就被崩溃/强退带走，CLI 一次都没落过盘）：
         // --resume 会直接 `No conversation found with session ID` 退出 1，任务被标成「失败」。
         // 这种情况改用 --session-id 拿同一个 id 重开一段新对话——任务记录里的 id 和路径不变，
@@ -1089,8 +1517,20 @@ pub async fn resume_task(
             c.arg("--session-id");
             c.arg(&session_id);
         }
-        // 同 run_task:hooks + force_default_tui 共用 --settings 通道。
-        if claude_pass_settings {
+        // 任务级按需挂载参数同样放在 --resume/--session-id 与位置 prompt 之前。
+        let cap_args = capability_cli_args_for_task(
+            &task_id,
+            mcp_config_path.as_deref(),
+            plugin_dir.as_deref(),
+            task_settings_path.as_deref(),
+            strict_mcp,
+            claude_pass_settings,
+        );
+        if !cap_args.is_empty() {
+            for a in cap_args {
+                c.arg(a);
+            }
+        } else if claude_pass_settings {
             if let Ok(p) = crate::hooks::nezha_claude_settings_path() {
                 if p.exists() {
                     c.arg("--settings");
@@ -1098,6 +1538,9 @@ pub async fn resume_task(
                 }
             }
         }
+        // Dispatcher resume_inactive 的新需求作为位置参数追加在所有选项之后；
+        // 直接 exec（不经 shell），多行中文天然保留（S0 G0.9 已实测）。
+        append_initial_prompt_arg(&mut c, initial_prompt.as_deref());
         c
     };
     cmd.cwd(&project_path);
@@ -1144,6 +1587,32 @@ pub async fn resume_task(
         None,
         None,
     );
+    let telemetry_project_id_val = tokio::task::spawn_blocking({
+        let p = project_path.clone();
+        move || telemetry_project_id(&p)
+    })
+    .await
+    .ok()
+    .flatten();
+    crate::telemetry::emit(
+        crate::telemetry::catalog::kind::TASK_RESUMED,
+        Some(&task_id),
+        telemetry_project_id_val.as_deref(),
+        Some(&telemetry_session_id),
+        "host",
+        serde_json::json!({
+            "source": "resume",
+            "fromSessionId": telemetry_session_id,
+            "agent": telemetry_agent,
+            "permissionMode": telemetry_perm,
+        }),
+    );
+    emit_task_model_events(
+        &model_res,
+        &task_id,
+        telemetry_project_id_val.as_deref(),
+        model_id.as_deref(),
+    );
     spawn_exit_monitor(app, task_id, project_path);
 
     Ok(())
@@ -1161,10 +1630,26 @@ pub async fn fork_task(
     cols: Option<u16>,
     rows: Option<u16>,
     on_output: Channel<String>,
+    model_id: Option<String>,
 ) -> Result<(), String> {
+    let telemetry_source_session = source_session_id.clone();
+    let telemetry_agent = agent.clone();
+    let telemetry_perm = permission_mode.clone();
     let launch_project_path = project_path.clone();
     let launch_task_id = task_id.clone();
     let launch_agent = agent.clone();
+    let model_res = if agent == "claude" {
+        tokio::task::spawn_blocking({
+            let m = model_id.clone();
+            move || crate::model_provider::resolve_for_task_launch(m.as_deref())
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        crate::model_provider::LaunchModelResolution::default()
+    };
+    let fork_cli_model = model_res.cli_model_arg.clone();
+    let fork_subagent_env = model_res.subagent_env.clone();
     let size = PtySize {
         rows: rows.unwrap_or(50),
         cols: cols.unwrap_or(220),
@@ -1180,6 +1665,8 @@ pub async fn fork_task(
             &permission_mode,
             size.cols,
             size.rows,
+            fork_cli_model,
+            fork_subagent_env,
         )
     })
     .await
@@ -1228,6 +1715,32 @@ pub async fn fork_task(
         reader,
         session_tx,
         None,
+    );
+    let telemetry_project_id_val = tokio::task::spawn_blocking({
+        let p = project_path.clone();
+        move || telemetry_project_id(&p)
+    })
+    .await
+    .ok()
+    .flatten();
+    crate::telemetry::emit(
+        crate::telemetry::catalog::kind::TASK_FORKED,
+        Some(&task_id),
+        telemetry_project_id_val.as_deref(),
+        None,
+        "host",
+        serde_json::json!({
+            "source": "fork",
+            "sourceSessionId": telemetry_source_session,
+            "agent": telemetry_agent,
+            "permissionMode": telemetry_perm,
+        }),
+    );
+    emit_task_model_events(
+        &model_res,
+        &task_id,
+        telemetry_project_id_val.as_deref(),
+        model_id.as_deref(),
     );
     spawn_exit_monitor(app, task_id, project_path);
 
@@ -1594,5 +2107,77 @@ mod exit_status_tests {
     fn clean_exit_is_done() {
         assert_eq!(exit_status(true, true, false), "done");
         assert_eq!(exit_status(true, false, false), "done");
+    }
+}
+
+#[cfg(test)]
+mod capability_pty_args_tests {
+    use super::*;
+    use crate::autonomy::store::test_support::temp_dir;
+
+    #[test]
+    fn capability_paths_must_stay_inside_task_dir() {
+        let tmp = temp_dir("pty-cap-paths");
+        let task_dir = tmp.path.join("tasks").join("task_ok");
+        std::fs::create_dir_all(task_dir.join("plugin")).unwrap();
+        std::fs::write(task_dir.join("mcp.json"), "{}").unwrap();
+        let outside = tmp.path.join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+
+        let sel = resolve_capability_paths_in(
+            &tmp.path,
+            "task_ok",
+            Some(task_dir.join("mcp.json").to_str().unwrap()),
+            Some(task_dir.join("plugin").to_str().unwrap()),
+            Some(outside.to_str().unwrap()),
+            true,
+        );
+        assert!(sel.mcp_config.is_some());
+        assert!(sel.plugin_dir.is_some());
+        assert!(sel.task_settings.is_none(), "outside path rejected");
+        assert!(sel.strict_mcp);
+
+        // strict_mcp 无 mcp.json 时强制 false
+        let sel2 = resolve_capability_paths_in(&tmp.path, "task_ok", None, Some(task_dir.join("plugin").to_str().unwrap()), None, true);
+        assert!(!sel2.strict_mcp);
+        assert!(resolve_capability_paths_in(&tmp.path, "../evil", None, None, None, false).mcp_config.is_none());
+    }
+
+    #[test]
+    fn mcp_config_variadic_always_followed_by_flag_never_prompt() {
+        let sel = CapabilityPtySelection {
+            mcp_config: Some("/cap/tasks/t1/mcp.json".into()),
+            plugin_dir: None,
+            task_settings: None,
+            strict_mcp: true,
+        };
+        let args = build_capability_cli_args(&sel, None, false);
+        // --mcp-config <path> [--strict-mcp-config] ... 每个 --mcp-config 值之后直到下一个 --flag 之间只能有一个非 flag 值（仅 path 一个）
+        let pos = args.iter().position(|a| a == "--mcp-config").unwrap();
+        assert_eq!(args[pos + 1], "/cap/tasks/t1/mcp.json");
+        assert_eq!(args[pos + 2], "--strict-mcp-config");
+        assert_eq!(args[pos + 3], "--settings");
+        assert_eq!(args[pos + 4], "{}");
+        // 模拟追加 --session-id sid 与位置 prompt 后，mcp-config 消费段内只有 path 一个值，下一个就是 --strict-mcp-config 旗标
+        let mut full = args.clone();
+        full.extend(["--session-id".into(), "sid".into(), "帮我处理 PDF".into()]);
+        let sid_pos = full.iter().position(|a| a == "--session-id").unwrap();
+        assert_eq!(&full[pos..sid_pos], &["--mcp-config", "/cap/tasks/t1/mcp.json", "--strict-mcp-config", "--settings", "{}"]);
+        assert_eq!(full.last().unwrap(), "帮我处理 PDF");
+
+        // 无任务 settings 但有默认 settings 文件路径时使用默认文件（保留 hooks）
+        let tmp = temp_dir("pty-cap-defsettings");
+        let def = tmp.path.join("claude-settings.json");
+        std::fs::write(&def, "{\"hooks\":{}}").unwrap();
+        let args2 = build_capability_cli_args(&sel, Some(def.to_str().unwrap()), true);
+        assert_eq!(args2.last().unwrap(), &def.to_string_lossy().to_string());
+
+        // task settings 优先于默认 settings
+        let sel3 = CapabilityPtySelection { task_settings: Some("/cap/tasks/t1/settings.json".into()), ..sel };
+        let args3 = build_capability_cli_args(&sel3, Some(def.to_str().unwrap()), true);
+        assert_eq!(args3.last().unwrap(), "/cap/tasks/t1/settings.json");
+
+        // 全部为空 → 返回空 vec 不改变原行为
+        assert!(build_capability_cli_args(&CapabilityPtySelection::default(), Some("/x"), true).is_empty());
     }
 }

@@ -5,8 +5,14 @@ import * as Select from "@radix-ui/react-select";
 import { Check, ChevronDown, Plus, Terminal, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import s from "../../styles";
-import type { AgentType } from "../../types";
+import type { AgentType, ModelPolicy, ModelProfile, ModelTier } from "../../types";
 import { defaultTaskName } from "../../types";
+import {
+  buildModelOptions,
+  MODEL_AUTO_VALUE,
+  resolveModelSelection,
+  type ModelSelection,
+} from "../../utils/modelSelection";
 import claudeLogo from "../../assets/claude.svg";
 
 
@@ -96,19 +102,36 @@ export function NewTaskDialog({
     agent: AgentType;
     launchMode: "local" | "worktree";
     baseBranch: string;
+    modelId?: string;
+    modelTier?: ModelTier;
   }) => void;
 }) {
   const { t } = useI18n();
-  // 任务名的默认值就是 task-<id>（与创建任务时的占位名同一格式）。先生成一份做灰色
-  // 占位提示——用户不填，创建出来的名字就是它。
-  // 名字留空时的默认值按 agent 区分：claude-xxx / terminal-xxx。
-  // 先生成一份 id 做灰色占位提示——用户不填，创建出来的名字就是它。
   const [nameId] = useState(() => `${Date.now()}`);
   const [name, setName] = useState("");
   const [agent, setAgent] = useState<AgentType>("claude");
   const [isolated, setIsolated] = useState(false);
   const [branches, setBranches] = useState<GitBranchInfo[]>([]);
   const [baseBranch, setBaseBranch] = useState("");
+  const [modelChoice, setModelChoice] = useState<string>(MODEL_AUTO_VALUE);
+  const [modelData, setModelData] = useState<{
+    profiles: ModelProfile[];
+    policy: ModelPolicy;
+  } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<{ profiles: ModelProfile[]; policy: ModelPolicy }>("models_get_state")
+      .then((s) => {
+        if (!cancelled) setModelData({ profiles: s.profiles, policy: s.policy });
+      })
+      .catch(() => {
+        if (!cancelled) setModelData(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // 打开「独立副本」时才去拉分支：默认选当前分支，省掉一次选择。
   useEffect(() => {
@@ -133,11 +156,14 @@ export function NewTaskDialog({
 
   function submit() {
     if (!canSubmit) return;
+    const selection: ModelSelection =
+      agent === "claude" ? resolveModelSelection(modelChoice, modelData?.policy) : {};
     onCreate({
       name: name.trim() || defaultName,
       agent,
       launchMode: isolated ? "worktree" : "local",
       baseBranch: isolated ? baseBranch : "",
+      ...selection,
     });
   }
 
@@ -200,6 +226,22 @@ export function NewTaskDialog({
                 onChange={(value) => setAgent(value as AgentType)}
               />
             </div>
+
+            {agent === "claude" && (
+              <div style={s.newTaskDialogField}>
+                <label style={s.forkDialogLabel}>{t("newTask.modelLabel")}</label>
+                <SelectField
+                  value={modelChoice}
+                  label={t("newTask.modelLabel")}
+                  options={buildModelOptions(
+                    modelData?.profiles ?? [],
+                    modelData?.policy,
+                    t("newTask.modelAuto"),
+                  )}
+                  onChange={setModelChoice}
+                />
+              </div>
+            )}
 
             <button
               type="button"

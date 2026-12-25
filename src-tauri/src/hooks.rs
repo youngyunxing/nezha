@@ -40,6 +40,8 @@ const CLAUDE_EVENTS: &[&str] = &[
     "PostToolUse",
     "Stop",
     "SubagentStop",
+    // SessionEnd:会话真正结束旁路触发 worklog 入队（不改现有状态映射）。
+    "SessionEnd",
 ];
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -406,20 +408,26 @@ pub fn ensure_installed() -> HookInstallStatus {
         Ok(_) => status.claude_installed = true,
         Err(e) => status.error = format!("claude settings: {}", e),
     }
-    // 全局 claude settings：注入带 marker 的 hook 块 —— 这样**手动**在 Nezha 终端里起的
-    // claude 也上报（命令行 `--settings` 只覆盖 Nezha 自己起的任务）。用户文件解析不了就
-    // 不动它（inject_claude_settings_at 里会拒绝），宁可没 hook 也不写坏配置。
-    // 注意：任务那边仍然走 `--settings`，于是任务的 hook 会触发两次 —— 下游
-    // （handle_session_start 的 already 判断、note_status 的去重）本来就会吃重，不影响。
+    // 全局 claude settings：当 `claude_global_hooks=true`（默认）时注入带 marker 的 hook 块 ——
+    // 这样手动在 Nezha 终端里起的 claude 也能上报并走 cwd 匹配注入规则。为 false 时精确 uninject
+    // 全局 marker 项，只保留 `--settings` 通道。
+    // 双通道同时开启时同一事件会并发触发两次 hook 进程，`nezha-hook.mjs` 的 `wx` 独占锁保证只有一个赢家
+    // 写 events.jsonl / 输出 additionalContext，输家立即静默 exit 0（A3 去重）。
     if let Ok(p) = claude_settings_path() {
-        match inject_claude_settings_at(&p, &script) {
-            Ok(_) => status.claude_installed = true,
-            Err(e) => {
-                if status.error.is_empty() {
-                    status.error = format!("claude global settings: {}", e);
-                } else {
-                    status.error = format!("{}; claude global settings: {}", status.error, e);
+        if crate::app_settings::load_settings_internal().claude_global_hooks {
+            match inject_claude_settings_at(&p, &script) {
+                Ok(_) => status.claude_installed = true,
+                Err(e) => {
+                    if status.error.is_empty() {
+                        status.error = format!("claude global settings: {}", e);
+                    } else {
+                        status.error = format!("{}; claude global settings: {}", status.error, e);
+                    }
                 }
+            }
+        } else if let Err(e) = uninject_claude_settings_at(&p) {
+            if status.error.is_empty() {
+                status.error = format!("claude global uninject: {e}");
             }
         }
     }
@@ -614,6 +622,15 @@ mod tests {
         let restored = uninject_claude_value(user_only.clone());
         assert_eq!(restored, user_only);
     }
+
+    #[test]
+    fn claude_events_subscribes_seven_including_session_end() {
+        assert_eq!(CLAUDE_EVENTS.len(), 7);
+        assert!(CLAUDE_EVENTS.contains(&"SessionEnd"));
+        assert!(CLAUDE_EVENTS.contains(&"UserPromptSubmit"));
+        let v = build_claude_settings_value("/node", "/script.mjs", true, false);
+        assert!(v["hooks"].get("SessionEnd").is_some());
+    }
 }
 
 #[cfg(test)]
@@ -630,6 +647,7 @@ mod hook_script_tests {
         dir: PathBuf,
         script: PathBuf,
         events: PathBuf,
+        data_dir: PathBuf,
     }
 
     impl Fixture {
@@ -644,19 +662,29 @@ mod hook_script_tests {
             let script = dir.join("nezha-hook.mjs");
             fs::write(&script, HOOK_SCRIPT).unwrap();
             let events = dir.join("events").join("events.jsonl");
+            let data_dir = dir.join("nezha-data");
+            fs::create_dir_all(data_dir.join("autonomy").join("inject-index")).unwrap();
             Self {
                 dir,
                 script,
                 events,
+                data_dir,
             }
         }
 
-        fn run(&self, owner: &str, payload: Value) {
-            let mut child = Command::new("node")
-                .arg(&self.script)
+        fn base_command(&self, owner: &str) -> Command {
+            let mut cmd = Command::new("node");
+            cmd.arg(&self.script)
                 .env("NEZHA_TASK_ID", "task-1")
                 .env("NEZHA_EVENT_DIR", self.events.parent().unwrap())
                 .env("NEZHA_AGENT", owner)
+                .env("NEZHA_DATA_DIR", &self.data_dir);
+            cmd
+        }
+
+        fn run(&self, owner: &str, payload: Value) {
+            let mut child = self
+                .base_command(owner)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .spawn()
@@ -670,12 +698,52 @@ mod hook_script_tests {
             assert!(child.wait().unwrap().success());
         }
 
+        fn run_capture(&self, owner: &str, payload: Value) -> String {
+            let mut child = self
+                .base_command(owner)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        }
+
         fn events(&self) -> Vec<Value> {
             fs::read_to_string(&self.events)
                 .unwrap()
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect()
+        }
+
+        fn write_rule_index(&self, project_id: &str, index_json: Value) {
+            let p = self
+                .data_dir
+                .join("autonomy")
+                .join("inject-index")
+                .join(format!("{project_id}.json"));
+            fs::write(p, index_json.to_string()).unwrap();
+        }
+
+        fn setup_project_cwd(&self) -> String {
+            let work = self.dir.join("work");
+            fs::create_dir_all(work.join("sub")).unwrap();
+            fs::write(
+                self.data_dir.join("projects.json"),
+                serde_json::json!([{ "id": "projA", "name": "A", "path": work.to_string_lossy() }])
+                    .to_string(),
+            )
+            .unwrap();
+            work.join("sub").to_string_lossy().into_owned()
         }
     }
 
@@ -730,5 +798,217 @@ mod hook_script_tests {
         let events = fixture.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["agent"], "claude");
+    }
+
+    #[test]
+    fn user_prompt_submit_records_codepoint_chars_without_text() {
+        let fixture = Fixture::new("prompt-chars");
+        let prompt = "中文ab😀";
+        fixture.run(
+            "claude",
+            json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "sess-chars",
+                "prompt": prompt,
+                "cwd": "/tmp"
+            }),
+        );
+        let events = fixture.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0]["prompt_chars"].as_u64(),
+            Some(prompt.chars().count() as u64)
+        );
+        assert_eq!(events[0]["prompt_chars"].as_u64(), Some(5));
+        assert!(events[0].get("prompt").is_none(), "hook must never log prompt body");
+    }
+
+    #[test]
+    fn user_prompt_injects_matching_rule_dedups_hash_and_reinjects_changed_content() {
+        let fixture = Fixture::new("ups-inject");
+        let cwd = fixture.setup_project_cwd();
+        fixture.write_rule_index(
+            "projA",
+            json!({
+                "v": 1, "projectId": "projA", "updatedAt": 1,
+                "rules": [
+                    { "id": "r_pnpm", "statement": "构建必须用临时 outDir", "scope": "project", "origin": "auto", "keywords": ["pnpm", "outdir"] },
+                    { "id": "r_gbk", "statement": "GBK 文件按原编码保存", "scope": "project", "origin": "auto", "keywords": ["gbk"] }
+                ],
+                "pitfalls": []
+            }),
+        );
+
+        // 第 1 次命中 pnpm → 输出 additionalContext 并记 inject-log
+        let out1 = fixture.run_capture(
+            "claude",
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt_id": "p1", "cwd": cwd, "prompt": "pnpm 构建报错怎么办" }),
+        );
+        let v1: Value = serde_json::from_str(&out1).expect("stdout is a single JSON object");
+        let ctx1 = v1["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert_eq!(v1["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
+        assert!(ctx1.contains("r_pnpm") && ctx1.contains("构建必须用临时 outDir"));
+        assert!(!ctx1.contains("r_gbk"), "unrelated keyword rule not injected");
+        assert_eq!(fixture.events().len(), 1);
+
+        let inject_log = fixture.events.parent().unwrap().join("inject-log.jsonl");
+        assert_eq!(fs::read_to_string(&inject_log).unwrap().lines().count(), 1);
+
+        // 同话题不同 prompt_id → 渲染内容 hash 未变 → 不重复输出 stdout，但事件照常落盘
+        let out2 = fixture.run_capture(
+            "claude",
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt_id": "p2", "cwd": cwd, "prompt": "pnpm 构建还是报错" }),
+        );
+        assert!(out2.trim().is_empty(), "same topic same session never re-injects identical hash");
+        assert_eq!(fixture.events().len(), 2, "events.jsonl still records UserPromptSubmit for status tracking");
+        assert_eq!(fs::read_to_string(&inject_log).unwrap().lines().count(), 1);
+
+        // 换话题命中另一条规则 → hash 变化 → 当轮自动注入新规则（无需重启会话）
+        let out3 = fixture.run_capture(
+            "claude",
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt_id": "p3", "cwd": cwd, "prompt": "gbk 文件预览乱码" }),
+        );
+        assert!(out3.contains("r_gbk") && !out3.contains("r_pnpm"));
+        assert_eq!(fs::read_to_string(&inject_log).unwrap().lines().count(), 2);
+
+        // 无匹配输入不输出 stdout
+        let out4 = fixture.run_capture(
+            "claude",
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt_id": "p4", "cwd": cwd, "prompt": "今天天气真不错" }),
+        );
+        assert!(out4.trim().is_empty());
+    }
+
+    #[test]
+    fn wx_lock_dedups_eight_concurrent_hooks_to_single_winner() {
+        let fixture = Fixture::new("wx-concurrency");
+        let cwd = fixture.setup_project_cwd();
+        fixture.write_rule_index(
+            "projA",
+            json!({
+                "v": 1, "projectId": "projA", "updatedAt": 1,
+                "rules": [{ "id": "r_c", "statement": "构建必须用临时目录", "scope": "project", "origin": "auto", "keywords": ["pnpm"] }],
+                "pitfalls": []
+            }),
+        );
+        let payload = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "s-conc",
+            "prompt_id": "same-prompt-id",
+            "cwd": cwd,
+            "prompt": "pnpm build"
+        })
+        .to_string();
+
+        let mut children = Vec::new();
+        for _ in 0..8 {
+            let mut child = fixture
+                .base_command("claude")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.as_bytes())
+                .unwrap();
+            children.push(child);
+        }
+        let mut non_empty_stdout = 0usize;
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "every concurrent hook exits 0");
+            if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+                non_empty_stdout += 1;
+            }
+        }
+        assert_eq!(non_empty_stdout, 1, "wx lock allows exactly one stdout injection");
+        assert_eq!(fixture.events().len(), 1, "wx lock writes events.jsonl exactly once");
+    }
+
+    #[test]
+    fn non_contention_lock_io_error_degrades_to_events_without_stdout() {
+        let fixture = Fixture::new("lock-degrade");
+        let cwd = fixture.setup_project_cwd();
+        fixture.write_rule_index(
+            "projA",
+            json!({
+                "v": 1, "projectId": "projA", "updatedAt": 1,
+                "rules": [{ "id": "r_d", "statement": "pnpm 规则", "scope": "project", "origin": "auto", "keywords": ["pnpm"] }],
+                "pitfalls": []
+            }),
+        );
+        // 把 .locks 预建为普通文件 → mkdirSync 失败（非锁文件 EEXIST 竞争）→ 降级写 events、不输出 stdout
+        let event_parent = fixture.events.parent().unwrap();
+        fs::create_dir_all(event_parent).unwrap();
+        fs::write(event_parent.join(".locks"), b"not a directory").unwrap();
+
+        let out = fixture.run_capture(
+            "claude",
+            json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s-d", "prompt_id": "pd", "cwd": cwd, "prompt": "pnpm test" }),
+        );
+        assert!(out.trim().is_empty(), "degraded lock must not emit stdout injection");
+        assert_eq!(fixture.events().len(), 1, "events.jsonl still written when lock infra broken");
+    }
+
+    #[test]
+    fn session_end_is_recorded_in_events_jsonl_once() {
+        let fixture = Fixture::new("session-end");
+        fixture.run(
+            "claude",
+            json!({ "hook_event_name": "SessionEnd", "session_id": "sess-end-1", "transcript_path": "/tmp/s.jsonl" }),
+        );
+        let ev = fixture.events();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0]["event"], "SessionEnd");
+    }
+
+    #[test]
+    fn pure_select_context_export_scoring_weights_budget_and_pitfalls() {
+        let fixture = Fixture::new("select-pure");
+        // 通过 node ESM import 直接单测导出的 selectContext 纯函数（NEZHA_HOOK_LIB_ONLY=1 不监听 stdin）
+        let js = format!(
+            "import {{ selectContext }} from '{}';\n\
+             const index = {{\n\
+               rules: [\n\
+                 {{ id: 'r_global', statement: '全局规则', scope: 'global', origin: 'auto', keywords: ['cargo'] }},\n\
+                 {{ id: 'r_manual', statement: '手动规则 <!-- 注释剥离 -->', scope: 'project', origin: 'manual', keywords: ['cargo'] }},\n\
+                 {{ id: 'r_auto', statement: '自动规则', scope: 'project', origin: 'auto', keywords: ['cargo', 'build'] }}\n\
+               ],\n\
+               pitfalls: [\n\
+                 {{ sig: 'es_1', pattern: 'E0599 method missing', fix: 'import trait', count: 3, keys: ['e0599'] }},\n\
+                 {{ sig: 'es_2', pattern: 'unrelated pit', fix: 'f2', count: 4, keys: [] }}\n\
+               ]\n\
+             }};\n\
+             const hit = selectContext(index, 'cargo build 遇到 e0599');\n\
+             const miss = selectContext({{ rules: index.rules, pitfalls: [] }}, 'completely unrelated topic');\n\
+             const fallbackOnly = selectContext({{ rules: [], pitfalls: [index.pitfalls[1]] }}, '今天天气不错');\n\
+             const singleGlobal = selectContext({{ rules: [index.rules[0]], pitfalls: [] }}, 'cargo');\n\
+             console.log(JSON.stringify({{ hit, miss, fallbackOnly, singleGlobal }}));",
+            fixture.script.display()
+        );
+        let out = Command::new("node")
+            .arg("--input-type=module")
+            .arg("-e")
+            .arg(&js)
+            .env("NEZHA_HOOK_LIB_ONLY", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "node stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let parsed: Value = serde_json::from_str(&String::from_utf8(out.stdout).unwrap()).unwrap();
+        assert!(parsed["miss"].is_null(), "unmatched prompt with no pitfalls returns null");
+        assert!(parsed["fallbackOnly"]["content"].as_str().unwrap().contains("unrelated pit"), "count>=2 with fix pitfall fallback per spec");
+        assert!(parsed["singleGlobal"].is_object(), "global 1 keyword score 5*0.8=4.0 >= 4 passes");
+
+        let ctx = parsed["hit"]["content"].as_str().unwrap();
+        let ids = parsed["hit"]["ruleIds"].as_array().unwrap();
+        assert_eq!(ids[0], "r_auto", "multi keyword auto (score 10) beats single manual (5*1.2=6)");
+        assert_eq!(ids[1], "r_manual", "manual bonus 6 > global 4");
+        assert_eq!(ids[2], "r_global");
+        assert!(!ctx.contains("注释剥离") && !ctx.contains("<!--"), "HTML comments stripped");
+        assert!(ctx.contains("已知踩坑") && ctx.contains("E0599") && ctx.contains("import trait"));
     }
 }

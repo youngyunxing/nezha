@@ -1,0 +1,45 @@
+.cl-banner {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  width: min(380px, calc(100vw - 40px));
+  max-height: 72vh;
+  overflow-y: auto;
+  z-index: 1240;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-medium);
+  border-radius: 12px;
+  box-shadow: var(--shadow-popover);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cl-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cl-banner-title .au-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cl-banner-objective {
+  font-weight: 600;
+  color: var(--text-primary);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cl-task-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}

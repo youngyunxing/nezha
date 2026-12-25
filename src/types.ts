@@ -213,6 +213,761 @@ export interface Task {
   additions?: number;
   /** 任务完成时计算的相对 baseBranch merge-base 的累计删除行数（仅 worktree 任务） */
   deletions?: number;
+  /** 指定的基础模型 id（ModelProfile.id，不含 [1m] 后缀）；缺省/空表示自动（不传 --model） */
+  modelId?: string;
+  /** 所属模型档位（fast/standard/deep），具体选模型时可不填 */
+  modelTier?: ModelTier;
+}
+
+export type ModelTier = "fast" | "standard" | "deep";
+
+/** 与 src-tauri/src/model_provider.rs 对齐（Rust 端 serde camelCase）。 */
+export interface ModelProfile {
+  /** 基础模型 id（不含 [1m]），如 "ccs-claude-kimi--k3.2-flash" */
+  id: string;
+  label: string;
+  provider: string;
+  /** 是否 1M 上下文模型（传参时由后端 model_cli_arg 拼 [1m]） */
+  oneM?: boolean;
+  contextWindow?: number;
+  supportsTools?: boolean;
+  supportsVision?: boolean;
+  costTier?: "low" | "mid" | "high";
+  source: string;
+  verifiedAt?: number;
+  lastProbeError?: string;
+}
+
+export interface ModelPolicy {
+  tiers: { fast: string; standard: string; deep: string };
+  roles: {
+    router?: string;
+    planner?: string;
+    reviewer?: string;
+    subagent?: string;
+  };
+  fallbacks?: Record<string, string>;
+  thresholds: { fastUpToDifficulty: number; deepAtDifficulty: number };
+  reviewCrossModel: boolean;
+  dailyDeepLimit?: number;
+  maxDelegationDepth: number;
+  maxSubtasks: number;
+  maxTaskCostUsd?: number;
+}
+
+export interface ModelsState {
+  profiles: ModelProfile[];
+  policy: ModelPolicy;
+  proxyHealthy: boolean;
+  stackModeActive: boolean;
+  baseUrl: string;
+  ccSwitchAutoImportError: string | null;
+}
+
+export interface ModelProbeResult {
+  modelId: string;
+  ok: boolean;
+  latencyMs: number;
+  error: string | null;
+}
+
+/** Dispatcher 路由请求（与 src-tauri/src/dispatcher/types.rs 对齐，camelCase）。 */
+export interface DispatchRequest {
+  requestId?: string;
+  prompt: string;
+  /** 入口所在项目上下文提示（可选） */
+  projectIdHint?: string;
+}
+
+export interface RouteCandidate {
+  taskId?: string;
+  projectId?: string;
+  score: number;
+  reason?: string;
+}
+
+/** 路由动作：continue_active（转入活会话）/ resume_inactive（唤醒休眠）/ fork / create_new / clarify。 */
+export type RouteAction =
+  | "continue_active"
+  | "resume_inactive"
+  | "fork"
+  | "create_new"
+  | "clarify";
+
+export interface RouteDecision {
+  requestId: string;
+  action: RouteAction;
+  taskId?: string;
+  projectId?: string;
+  confidence: number;
+  reason: string;
+  candidates: RouteCandidate[];
+  taskName?: string;
+  modelTier?: ModelTier;
+  /** 基础 ModelProfile.id（不含 [1m]），仅来自显式指令或策略 */
+  modelId?: string;
+  difficulty?: number;
+  risk?: string;
+  /** true = 前端可直接执行；false = 前端必须展示确认/候选卡（clarify 恒 false） */
+  autoExecute: boolean;
+  blockReason?: string;
+  /** 剥离 `/new`、`/fast`、`@项目`、`#会话` 等路由指令后的干净需求文本 */
+  cleanPrompt?: string;
+}
+
+/** `dispatcher_recent` 返回的最近派发记录（对应后端 audit.rs `RecentDispatch`） */
+export interface RecentDispatch {
+  requestId: string;
+  ts: number;
+  promptExcerpt: string;
+  action: string;
+  targetTaskId?: string;
+  targetProjectId?: string;
+  status: string;
+  reason: string;
+}
+
+/** `dispatcher_record_execution` 输入（对应后端 `RecordExecutionInput`） */
+export interface RecordExecutionInput {
+  requestId: string;
+  action: RouteAction;
+  result: string;
+  targetTaskId?: string | null;
+  targetProjectId?: string | null;
+  durationMs?: number | null;
+  queuePosition?: number | null;
+  error?: string | null;
+  navigated?: boolean | null;
+  blockedReason?: string | null;
+  elapsedMs?: number | null;
+}
+
+// ── 自主与记忆（Step 6–8，camelCase 与 src-tauri/src/autonomy/ 对齐） ──────────
+
+export type RuleStatus = "proposed" | "active" | "superseded" | "deprecated" | "archived" | "rejected";
+export type RuleKind = "preference" | "pitfall" | "fact" | "decision" | "process" | "safety";
+export type RuleScope = "task" | "project" | "global";
+
+export interface RuleTrigger {
+  kind: "keyword" | "path" | "command" | "error_signature";
+  value: string;
+}
+
+export interface RuleEvidence {
+  worklogIds: string[];
+  errorSignatures?: string[] | null;
+  sessionIds?: string[] | null;
+  userQuote?: string | null;
+  commit?: string | null;
+}
+
+export interface RuleStats {
+  hits: number;
+  goodHits: number;
+  violations: number;
+  lastHitAt?: number | null;
+}
+
+export interface Rule {
+  id: string;
+  title: string;
+  statement: string;
+  kind: RuleKind;
+  triggers: RuleTrigger[];
+  scope: RuleScope;
+  projectId?: string | null;
+  rationale: string;
+  evidence: RuleEvidence;
+  version: number;
+  status: RuleStatus;
+  origin: "auto" | "manual" | "imported" | string;
+  confidence: number;
+  stats: RuleStats;
+  createdAt: number;
+  updatedAt: number;
+  activatedAt?: number | null;
+  activatedBy?: string | null;
+  risk?: string | null;
+  conflictsWith?: string[];
+}
+
+export interface RuleCandidateInput {
+  title?: string | null;
+  statement: string;
+  kind: string;
+  triggers: RuleTrigger[];
+  scope?: string | null;
+  projectId?: string | null;
+  rationale: string;
+  risk?: string | null;
+  evidence?: RuleEvidence | null;
+  confidence?: number | null;
+  conflictsWith?: string[] | null;
+}
+
+export interface AutonomyOverview {
+  projectId: string;
+  activeRules: number;
+  proposedRules: number;
+  totalRules: number;
+  globalActiveRules: number;
+  worklogCount: number;
+  errorCount: number;
+  conflict: boolean;
+}
+
+export interface WorklogIndexRow {
+  taskId: string;
+  projectId: string;
+  title: string;
+  status: string;
+  version: number;
+  startedAt: number;
+  endedAt: number;
+  updatedAt: number;
+  fileCount: number;
+  errorCount: number;
+  openItemsCount: number;
+  model?: string | null;
+  modelUsed: boolean;
+}
+
+export interface WorklogDetail {
+  taskId: string;
+  projectId: string;
+  markdown: string;
+}
+
+export interface ErrorSignatureRecord {
+  signature: string;
+  pattern: string;
+  sample: string;
+  count: number;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  rootCause?: string | null;
+  fix?: string | null;
+  ruleId?: string | null;
+  worklogIds: string[];
+  status: string;
+}
+
+export interface PitfallSummary {
+  sig: string;
+  pattern: string;
+  fix?: string | null;
+  count: number;
+  keys: string[];
+}
+
+export interface ErrorLibraryView {
+  records: ErrorSignatureRecord[];
+  pitfalls: PitfallSummary[];
+}
+
+export interface AutonomyJob {
+  id: string;
+  kind: string;
+  projectId: string;
+  taskId?: string | null;
+  payload: Record<string, unknown>;
+  state: string;
+  attempts: number;
+  error?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+// ── 能力目录与安全审计（Step 10–11，camelCase 与 src-tauri/src/capability/ 对齐） ──
+
+export interface LocalCapabilityItem {
+  key: string;
+  kind: string;
+  name: string;
+  description: string;
+  version?: string | null;
+  scope: string;
+  projectId?: string | null;
+  source: string;
+  path?: string | null;
+  transport?: string | null;
+  program?: string | null;
+  argCount: number;
+  envKeys: string[];
+  urlHost?: string | null;
+  needsAuth: boolean;
+  state: string;
+  managedByNezha: boolean;
+  contextChars: number;
+}
+
+export interface LocalCatalogSummary {
+  total: number;
+  skills: number;
+  mcp: number;
+  plugins: number;
+  needsAuth: number;
+  managed: number;
+}
+
+export interface LocalCatalogView {
+  items: LocalCapabilityItem[];
+  summary: LocalCatalogSummary;
+}
+
+export interface AuditFinding {
+  ruleId: string;
+  severity: string;
+  category: string;
+  file: string;
+  line?: number | null;
+  snippet?: string | null;
+  rationale: string;
+}
+
+export interface AuditRestrictions {
+  toolsAllow?: string[] | null;
+  network?: boolean | null;
+  shell?: boolean | null;
+}
+
+export interface AuditGates {
+  g0: string;
+  g1: string;
+  g2: string;
+}
+
+export interface AuditReport {
+  candidateKey: string;
+  contentHash: string;
+  verdict: string;
+  gates: AuditGates;
+  findings: AuditFinding[];
+  restrictions?: AuditRestrictions | null;
+  reviewedAt: number;
+  reviewerModel?: string | null;
+  unreviewed: boolean;
+  kind: string;
+  name: string;
+  version: string;
+  fileCount: number;
+  binaryFileCount: number;
+  contextChars: number;
+  hardReject: boolean;
+}
+
+// ── Step 11：外部发现 / 安装评估卡 / 受管包 / task 级按需挂载 ──
+
+export interface CapabilityCandidate {
+  source: string;
+  sourceUrl: string;
+  name: string;
+  sourceRef: string;
+  version?: string | null;
+  branch?: string | null;
+  commit?: string | null;
+  description: string;
+  trustTier: number;
+  license?: string | null;
+  stars?: number | null;
+  updatedAt?: number | null;
+  kindHint: string;
+  installable: boolean;
+  packageSpec?: string | null;
+  repository?: string | null;
+  localPath?: string | null;
+  mcpCommand?: string | null;
+  mcpArgs: string[];
+  mcpUrl?: string | null;
+  mcpTransport?: string | null;
+  mcpEnvVars: string[];
+  mcpRequiredEnvVars: string[];
+  mcpHeaderNames: string[];
+  preferredSubdir?: string | null;
+}
+
+export interface DiscoverOutcome {
+  candidates: CapabilityCandidate[];
+  warnings: string[];
+  fromCache: boolean;
+}
+
+export interface CapabilityPermissions {
+  fsRead: string[];
+  fsWrite: string[];
+  network: string[];
+  env: string[];
+  shell: boolean;
+}
+
+export interface McpManifestSpec {
+  command?: string | null;
+  args: string[];
+  envVars: string[];
+  requiredEnvVars: string[];
+  transport?: string | null;
+  url?: string | null;
+  entryScriptRel?: string | null;
+}
+
+export interface CapabilityManifest {
+  name: string;
+  kind: string;
+  version: string;
+  source: string;
+  description: string;
+  sourceKind: string;
+  sourceRef?: string | null;
+  branch?: string | null;
+  commit?: string | null;
+  contentHash: string;
+  permissions: CapabilityPermissions;
+  tools: string[];
+  entrypoint?: string | null;
+  testCommand?: string | null;
+  healthcheck?: string | null;
+  contextChars: number;
+  toolsSchemaChars: number;
+  mcp?: McpManifestSpec | null;
+  tags: string[];
+}
+
+export interface CapabilityEntry {
+  key: string;
+  kind: string;
+  name: string;
+  version: string;
+  installedPath: string;
+  manifest: CapabilityManifest;
+  state: string;
+  scope: string;
+  projectId?: string | null;
+  auditKey: string;
+  installedAt: number;
+  healthCheckedAt?: number | null;
+  historyVersions: string[];
+  source: string;
+  trustTier: number;
+}
+
+export interface CapabilityInstallCard {
+  stagedToken: string;
+  candidate: CapabilityCandidate;
+  kind: string;
+  manifest: CapabilityManifest;
+  audit: AuditReport;
+  auditKey: string;
+  canAutoInstall: boolean;
+  canInstall: boolean;
+  requiresConfirmation: boolean;
+  reasonNotes: string[];
+  filesPreview: string[];
+  installedEntry?: CapabilityEntry | null;
+}
+
+export interface UpgradeCheckResult {
+  upgraded: boolean;
+  needsConfirmation: boolean;
+  reason: string;
+  card?: CapabilityInstallCard | null;
+  entry?: CapabilityEntry | null;
+}
+
+export interface MountedCapabilityInfo {
+  key: string;
+  kind: string;
+  name: string;
+  version: string;
+  toolsCount: number;
+}
+
+export interface TaskCapabilityLaunch {
+  mcpConfigPath?: string | null;
+  pluginDir?: string | null;
+  taskSettingsPath?: string | null;
+  strictMcp: boolean;
+  mounted: MountedCapabilityInfo[];
+  skipped: string[];
+}
+
+
+// ── Step 12：活文档与 Insights ──
+
+export interface DocTargetView {
+  path: string;
+  role: string;
+  autoUpdate: boolean;
+  configured: boolean;
+  exists: boolean;
+  allowed: boolean;
+}
+
+export interface DocBackupFileEntry {
+  path: string;
+  bytes: number;
+  mode: number;
+}
+
+export interface DocBackupBatch {
+  backupId: string;
+  createdAt: number;
+  projectId: string;
+  projectRoot: string;
+  reason: string;
+  files: DocBackupFileEntry[];
+}
+
+export interface DriftIssue {
+  file: string;
+  issue: string;
+  detail: string;
+}
+
+export interface ModelPerf {
+  modelId: string;
+  routed: number;
+  done: number;
+  failed: number;
+}
+
+export interface InsightErrorCount {
+  signature: string;
+  count: number;
+}
+
+export interface DailyPoint {
+  date: string;
+  created: number;
+  done: number;
+  failed: number;
+}
+
+export interface InsightsSummary {
+  days: number;
+  projectId?: string | null;
+  dateFrom: string;
+  dateTo: string;
+  eventsScanned: number;
+  tasksCreated: number;
+  tasksDone: number;
+  tasksFailed: number;
+  tasksCancelled: number;
+  completionRate: number;
+  avgDurationMs: number;
+  avgTurns: number;
+  promptSubmissions: number;
+  corrections: number;
+  reasks: number;
+  thumbsUp: number;
+  thumbsDown: number;
+  routeDecisions: number;
+  routeAuto: number;
+  routeConfirm: number;
+  routeCorrections: number;
+  routeAccuracyRate: number;
+  models: ModelPerf[];
+  byTierRouted: Record<string, number>;
+  rulesProposed: number;
+  rulesActivated: number;
+  rulesInjected: number;
+  rulesDeprecated: number;
+  rulesRolledBack: number;
+  capGaps: number;
+  capSearched: number;
+  capAudited: number;
+  capRejected: number;
+  capInstalled: number;
+  capGenerated: number;
+  docsUpdatedFiles: number;
+  docSuggestions: number;
+  driftFound: number;
+  topErrors: InsightErrorCount[];
+  daily: DailyPoint[];
+}
+
+export interface InsightProposal {
+  id: string;
+  createdAt: number;
+  updatedAt: number;
+  projectId?: string | null;
+  days: number;
+  title: string;
+  evidence: string;
+  hypothesis: string;
+  actionType: string;
+  priority: string;
+  effort: string;
+  suggestion: string;
+  status: string;
+  statusNote: string;
+}
+
+// ── Step 14：飞书远程入口（与 Rust `feishu/model.rs` 对齐） ──
+
+export interface FeishuStatusView {
+  state: string;
+  detail: string;
+  connectedAt?: number | null;
+  lastInboundAt?: number | null;
+  lastError?: string | null;
+  receivedCount: number;
+  sentCount: number;
+  dedupedCount: number;
+  skippedOfflineCount: number;
+  reconnectCount: number;
+  inflightCount: number;
+}
+
+export interface FeishuConfigView {
+  appId: string;
+  hasAppSecret: boolean;
+  appSecretMasked: string;
+  domain: string;
+  enabled: boolean;
+  allowAllUsersInDm: boolean;
+  allowedUserOpenIds: string[];
+  allowedChatIds: string[];
+  status: FeishuStatusView;
+}
+
+export interface FeishuSaveInputPayload {
+  appId: string;
+  appSecret?: string | null;
+  clearAppSecret?: boolean | null;
+  domain?: string | null;
+  enabled: boolean;
+  allowAllUsersInDm: boolean;
+  allowedUserOpenIds: string[];
+  allowedChatIds: string[];
+}
+
+export interface FeishuBindingRecord {
+  bindingKey: string;
+  taskId: string;
+  projectId: string;
+  label: string;
+  chatId: string;
+  updatedAt: number;
+}
+
+export interface FeishuActivityItem {
+  ts: number;
+  kind: string;
+  summary: string;
+}
+
+// ── Step 13：有界多模型协同（与 Rust `src-tauri/src/collab/mod.rs` camelCase 对齐） ──
+
+export interface CollabPlanItem {
+  title: string;
+  detail: string;
+  filesHint: string;
+}
+
+export interface CollabSubtaskPlan {
+  title: string;
+  prompt: string;
+  filesHint: string;
+}
+
+export interface CollabPlan {
+  goal: string;
+  acceptanceCriteria: string[];
+  steps: CollabPlanItem[];
+  suggestedSubtasks: CollabSubtaskPlan[];
+  risks: string[];
+  modelLabel?: string | null;
+}
+
+export interface CollabReviewFinding {
+  severity: string;
+  file?: string | null;
+  issue: string;
+  suggestion?: string | null;
+}
+
+export interface CollabCriterionCheck {
+  criterion: string;
+  passed: boolean;
+}
+
+export interface CollabReview {
+  verdict: string;
+  effectivePass: boolean;
+  summary: string;
+  findings: CollabReviewFinding[];
+  checkedCriteria: CollabCriterionCheck[];
+  modelLabel?: string | null;
+  reviewerModelId?: string | null;
+  crossModelApplied?: boolean | null;
+  verifyOutput?: string | null;
+  round: number;
+  durationMs: number;
+}
+
+export interface CollabRunLimits {
+  maxSubtasks: number;
+  maxFixRounds: number;
+  maxDurationMinutes: number;
+  maxTotalTokens: number;
+  maxEstimatedCostUsd: number;
+}
+
+export type CollabStage =
+  | "planning"
+  | "executing"
+  | "fixing"
+  | "reviewing"
+  | "paused_budget"
+  | "done"
+  | "cancelled"
+  | "failed";
+
+export type CollabActiveStage = "planning" | "executing" | "fixing" | "reviewing";
+
+export interface CollabRunRecord {
+  runId: string;
+  projectId: string;
+  objective: string;
+  originalPrompt: string;
+  difficulty?: number | null;
+  stage: string;
+  statusNote: string;
+  limits: CollabRunLimits;
+  parallelWorkers: boolean;
+  verifyCommand?: string | null;
+  allowVerify: boolean;
+  permissionMode: string;
+  modelId?: string | null;
+  plan?: CollabPlan | null;
+  executorTaskId?: string | null;
+  workerTaskIds: string[];
+  fixRoundsCompleted: number;
+  reviews: CollabReview[];
+  startedAt: number;
+  updatedAt: number;
+  stageStartedAt: number;
+  executorStartedAt: number;
+  budgetWindowStartedAt: number;
+  budgetPauseReason?: string | null;
+  pausedFromStage?: string | null;
+  error?: string | null;
+  usedTotalTokens: number;
+}
+
+export interface CollabConfigView {
+  maxSubtasks: number;
+  maxDepth: number;
+  defaultMaxFixRounds: number;
+  defaultMaxDurationMinutes: number;
+  defaultMaxTotalTokens: number;
+  defaultMaxEstimatedCostUsd: number;
+}
+
+export interface SessionUsage {
+  totalTokens: number;
+  contextTokens: number;
+  durationSecs: number;
 }
 
 const PERM_LABELS: Record<PermissionMode, string> = {

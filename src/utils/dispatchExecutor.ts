@@ -1,0 +1,640 @@
+import type {
+  DispatchRequest,
+  LocalClaudeSession,
+  ModelPolicy,
+  ModelTier,
+  Project,
+  RecordExecutionInput,
+  RouteCandidate,
+  RouteDecision,
+  Task,
+} from "../types";
+import {
+  buildBracketedPaste,
+  classifyTargetForContinue,
+  describeBlockReason,
+  DRAIN_LATCH_TIMEOUT_MS,
+  evaluateAutoJump,
+  isValidModelTier,
+  PASTE_ENTER_DELAY_MS,
+  QUEUE_MAX_AGE_MS,
+  resolveModelIdForDispatch,
+} from "./dispatchExec";
+
+export interface ViewSnapshot {
+  projectId: string | null;
+  selectedTaskId: string | null;
+  isNewTask: boolean;
+  localSession: LocalClaudeSession | null;
+}
+
+export interface DispatchCreateTaskInput {
+  projectId: string;
+  prompt: string;
+  name?: string;
+  modelId?: string;
+  modelTier?: ModelTier;
+}
+
+export interface QueuedDispatchItem {
+  id: string;
+  requestId: string;
+  prompt: string;
+  taskId: string;
+  projectId: string;
+  queuedAt: number;
+  label: string;
+  /** 派发来源通道（默认 desktop；feishu 排队排空也不清未读/不弹桌面提示） */
+  channel?: string;
+}
+
+export type DispatcherBanner =
+  | { kind: "jumped"; requestId: string; projectId: string; taskId: string; title: string; prevView: ViewSnapshot }
+  | { kind: "goTo"; requestId: string; projectId: string; taskId: string; title: string; note?: string };
+
+export interface DispatchSnapshot {
+  phase: "idle" | "routing" | "confirm" | "executing" | "done" | "error";
+  decision: RouteDecision | null;
+  lastSubmittedPrompt: string;
+  lastMessage: string;
+  lastTone: "info" | "success" | "warning" | "error";
+  queue: QueuedDispatchItem[];
+  queueNote: string | null;
+  banner: DispatcherBanner | null;
+  executionCount: number;
+}
+
+export interface DispatchTiming {
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+  schedule: (fn: () => void, ms: number) => unknown;
+  cancelScheduled: (id: unknown) => void;
+}
+
+export interface DispatcherDeps {
+  getTasks: () => Task[];
+  getProjects: () => Project[];
+  getModelPolicy: () => ModelPolicy | null;
+  isAutoJumpEnabled: () => boolean;
+  getUserNavEpoch: () => number;
+  isWindowVisible: () => boolean;
+  getCurrentView: () => ViewSnapshot;
+  navigateToTask: (projectId: string, taskId: string) => void;
+  restoreView: (snap: ViewSnapshot) => void;
+  markTaskRead: (taskId: string) => void;
+  sendInput: (taskId: string, data: string) => Promise<boolean>;
+  resumeWithPrompt: (task: Task, initialPrompt: string, modelId?: string, channel?: string) => Promise<boolean>;
+  createTask: (input: DispatchCreateTaskInput) => Promise<string | null>;
+  forkTask: (sourceTaskId: string, name: string) => Promise<string | null> | string | null;
+  decide: (req: DispatchRequest) => Promise<RouteDecision>;
+  recordExecution: (input: RecordExecutionInput) => Promise<unknown>;
+  sendFeedback: (requestId: string, correction: string) => Promise<unknown>;
+  notify: (message: string, tone: "success" | "warning" | "error" | "info") => void;
+}
+
+const DEFAULT_TIMING: DispatchTiming = {
+  now: () => Date.now(),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  schedule: (fn, ms) => setTimeout(fn, ms),
+  cancelScheduled: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
+};
+
+function uid(): string {
+  const c = globalThis.crypto as Crypto | undefined;
+  return c?.randomUUID ? c.randomUUID() : `dp-${Math.random().toString(36).slice(2)}-${Date.now()}`;
+}
+
+export class DispatchExecutor {
+  private deps: DispatcherDeps;
+  private timing: DispatchTiming;
+  private snap: DispatchSnapshot = {
+    phase: "idle",
+    decision: null,
+    lastSubmittedPrompt: "",
+    lastMessage: "",
+    lastTone: "info",
+    queue: [],
+    queueNote: null,
+    banner: null,
+    executionCount: 0,
+  };
+  private listeners = new Set<() => void>();
+  private submitSeq = 0;
+  private itemSeq = 0;
+  private taskChains = new Map<string, Promise<unknown>>();
+  private draining = new Set<string>();
+  private latches = new Map<string, number>();
+  private latchTimers = new Map<string, unknown>();
+  private bannerTimer: unknown = null;
+  private disposed = false;
+
+  constructor(deps: DispatcherDeps, timing: Partial<DispatchTiming> = {}) {
+    this.deps = deps;
+    this.timing = { ...DEFAULT_TIMING, ...timing };
+  }
+
+  subscribe = (fn: () => void): (() => void) => {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  };
+
+  getSnapshot = (): DispatchSnapshot => this.snap;
+
+  dispose() {
+    this.disposed = true;
+    this.listeners.clear();
+    if (this.bannerTimer !== null) this.timing.cancelScheduled(this.bannerTimer);
+    for (const id of this.latchTimers.values()) this.timing.cancelScheduled(id);
+    this.latchTimers.clear();
+  }
+
+  private patch(partial: Partial<DispatchSnapshot>) {
+    if (this.disposed) return;
+    this.snap = { ...this.snap, ...partial };
+    for (const fn of this.listeners) fn();
+  }
+
+  clearBanner() {
+    if (this.bannerTimer !== null) this.timing.cancelScheduled(this.bannerTimer);
+    this.bannerTimer = null;
+    if (this.snap.banner) this.patch({ banner: null });
+  }
+
+  private showBanner(banner: DispatcherBanner, ttlMs = 5000) {
+    if (this.bannerTimer !== null) this.timing.cancelScheduled(this.bannerTimer);
+    this.patch({ banner });
+    this.bannerTimer = this.timing.schedule(() => {
+      this.bannerTimer = null;
+      if (this.snap.banner === banner) this.patch({ banner: null });
+    }, ttlMs);
+  }
+
+  dismissConfirm() {
+    this.patch({ phase: "idle", decision: null });
+  }
+
+  private async safeRecord(input: RecordExecutionInput) {
+    try {
+      await this.deps.recordExecution(input);
+    } catch {
+      /* telemetry 写失败绝不影响任务执行 */
+    }
+    this.patch({ executionCount: this.snap.executionCount + 1 });
+  }
+
+  private taskLabel(taskId: string): string {
+    const t = this.deps.getTasks().find((x) => x.id === taskId);
+    if (!t) return "目标会话";
+    const p = this.deps.getProjects().find((x) => x.id === t.projectId);
+    return `${p ? `${p.name} · ` : ""}${t.name || t.prompt.slice(0, 24) || "未命名会话"}`;
+  }
+
+  private runOnTaskChain<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.taskChains.get(taskId) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+    this.taskChains.set(
+      taskId,
+      next.then(() => undefined, () => undefined),
+    );
+    return next;
+  }
+
+  async submitPrompt(rawPrompt: string, projectIdHint?: string | null, channel = "desktop"): Promise<void> {
+    const prompt = rawPrompt.trim();
+    if (!prompt) {
+      this.patch({ phase: "confirm", decision: null, lastSubmittedPrompt: "", lastMessage: "请先输入你的需求", lastTone: "warning" });
+      return;
+    }
+    if (this.snap.phase === "routing") return;
+    const seq = ++this.submitSeq;
+    const requestId = uid();
+    const startEpoch = this.deps.getUserNavEpoch();
+    const prevView = this.deps.getCurrentView();
+    this.patch({ phase: "routing", decision: null, lastSubmittedPrompt: rawPrompt, lastMessage: "", lastTone: "info" });
+    try {
+      const d = await this.deps.decide({ requestId, prompt, projectIdHint: projectIdHint ?? undefined });
+      if (seq !== this.submitSeq || this.disposed) return;
+      if (!d.autoExecute) {
+        this.patch({ phase: "confirm", decision: d });
+        return;
+      }
+      this.patch({ phase: "executing", decision: d });
+      await this.runRoute(d, prompt, { startEpoch, prevView, userConfirmed: false, channel });
+    } catch (err) {
+      if (seq !== this.submitSeq || this.disposed) return;
+      this.patch({ phase: "error", lastMessage: err instanceof Error ? err.message : String(err), lastTone: "error" });
+    }
+  }
+
+  /**
+   * 外部通道（如飞书）执行后端已决策并经确认/高置信放行的 `RouteDecision`：
+   * 不重复调 `decide`（避免二次 LLM 路由），直接进入同一实例的 `runRoute`（共享任务串行链/FIFO/状态门）。
+   */
+  async executePrecomputedDecision(d: RouteDecision, rawPrompt: string, channel = "feishu"): Promise<void> {
+    if (this.disposed || !d?.requestId) return;
+    const clean = (d.cleanPrompt ?? "").trim() || rawPrompt.trim();
+    if (!clean) {
+      await this.safeRecord({ requestId: d.requestId, action: d.action, result: "failed", targetTaskId: d.taskId ?? undefined, targetProjectId: d.projectId ?? undefined, error: "空需求文本" });
+      return;
+    }
+    await this.runRoute(d, rawPrompt || clean, {
+      startEpoch: this.deps.getUserNavEpoch(),
+      prevView: this.deps.getCurrentView(),
+      userConfirmed: true,
+      channel,
+    });
+  }
+
+  async confirmAction(opts: {
+    mode: "target" | "new" | "fork";
+    targetTaskId?: string;
+    targetProjectId?: string;
+    candidate?: RouteCandidate;
+  }): Promise<void> {
+    const base = this.snap.decision;
+    if (!base) return;
+    let d: RouteDecision;
+    if (opts.mode === "new") {
+      d = { ...base, action: "create_new", taskId: undefined, projectId: opts.targetProjectId ?? base.projectId, autoExecute: true };
+    } else if (opts.mode === "fork") {
+      d = { ...base, action: "fork", taskId: opts.targetTaskId ?? base.taskId, projectId: opts.targetProjectId ?? base.projectId, autoExecute: true };
+    } else {
+      const tid = opts.targetTaskId ?? opts.candidate?.taskId ?? base.taskId;
+      const t = this.deps.getTasks().find((x) => x.id === tid);
+      const kind = classifyTargetForContinue(t);
+      const action = kind === "resume" ? "resume_inactive" : "continue_active";
+      d = { ...base, action, taskId: tid, projectId: t?.projectId ?? opts.candidate?.projectId ?? base.projectId, autoExecute: true };
+    }
+    const ctx = {
+      startEpoch: this.deps.getUserNavEpoch(),
+      prevView: this.deps.getCurrentView(),
+      userConfirmed: true,
+      channel: "desktop",
+    };
+    this.patch({ phase: "executing", decision: d });
+    await this.runRoute(d, this.snap.lastSubmittedPrompt, ctx);
+  }
+
+  jumpToTaskOnly(projectId: string, taskId: string) {
+    this.deps.navigateToTask(projectId, taskId);
+  }
+
+  async sendFeedback(correction: "reassign" | "new_session" | "edit_prompt" | "revert_jump"): Promise<void> {
+    const banner = this.snap.banner;
+    const reqId = this.snap.decision?.requestId ?? banner?.requestId ?? null;
+    if (correction === "revert_jump" && banner && banner.kind === "jumped") {
+      this.deps.restoreView(banner.prevView);
+      this.clearBanner();
+    }
+    if (reqId) {
+      try {
+        await this.deps.sendFeedback(reqId, correction);
+      } catch {
+        /* ignore */
+      }
+    }
+    if (correction !== "revert_jump") {
+      this.patch({ phase: "idle", decision: null });
+    }
+  }
+
+  cancelQueued(itemId: string) {
+    const next = this.snap.queue.filter((q) => q.id !== itemId);
+    if (next.length !== this.snap.queue.length) this.patch({ queue: next });
+  }
+
+  private patchChannel(ctx: { channel: string }, value: Partial<DispatchSnapshot>) {
+    if (ctx.channel === "desktop") this.patch(value);
+  }
+
+  private notifyChannel(ctx: { channel: string }, message: string, tone: "success" | "warning" | "error" | "info") {
+    if (ctx.channel === "desktop") this.deps.notify(message, tone);
+  }
+
+  private async runRoute(
+    d: RouteDecision,
+    rawPrompt: string,
+    ctx: { startEpoch: number; prevView: ViewSnapshot; userConfirmed: boolean; channel: string },
+  ): Promise<void> {
+    const clean = (d.cleanPrompt ?? "").trim() || rawPrompt.trim();
+    if (!clean) {
+      this.patchChannel(ctx, { phase: "confirm", lastMessage: "请输入具体的需求内容（不能只写指令前缀）。", lastTone: "warning" });
+      return;
+    }
+    if (d.action === "create_new") {
+      await this.execCreateNew(d, clean, ctx);
+      return;
+    }
+    if (d.action === "fork") {
+      await this.execFork(d, clean, ctx);
+      return;
+    }
+    const tid = d.taskId;
+    if (!tid) {
+      this.patchChannel(ctx, { phase: "confirm", decision: { ...d, action: "clarify", autoExecute: false, blockReason: "target_missing" } });
+      return;
+    }
+    await this.runOnTaskChain(tid, () => this.execTarget(tid, d, clean, ctx));
+  }
+
+  private async execCreateNew(
+    d: RouteDecision,
+    clean: string,
+    ctx: { startEpoch: number; prevView: ViewSnapshot; userConfirmed: boolean; channel: string },
+  ) {
+    const startedAt = this.timing.now();
+    const pid = d.projectId && this.deps.getProjects().some((p) => p.id === d.projectId) ? d.projectId : null;
+    if (!pid) {
+      this.patchChannel(ctx, { phase: "confirm", decision: { ...d, action: "clarify", autoExecute: false, blockReason: "project_unresolved" } });
+      return;
+    }
+    const modelId = resolveModelIdForDispatch(d, this.deps.getModelPolicy());
+    let newTaskId: string | null = null;
+    let errorMsg: string | undefined;
+    try {
+      newTaskId = await this.deps.createTask({
+        projectId: pid,
+        prompt: clean,
+        name: d.taskName,
+        modelId,
+        modelTier: isValidModelTier(d.modelTier) ? d.modelTier : undefined,
+      });
+    } catch (err) {
+      errorMsg = String(err).slice(0, 200);
+    }
+    if (!newTaskId) {
+      await this.safeRecord({ requestId: d.requestId, action: "create_new", result: "failed", targetProjectId: pid, durationMs: this.timing.now() - startedAt, error: errorMsg ?? "创建任务失败" });
+      this.patchChannel(ctx, { phase: "error", lastMessage: "新建会话失败，请检查项目目录或权限设置。", lastTone: "error" });
+      this.notifyChannel(ctx, "新建会话失败，请检查项目目录或权限设置。", "error");
+      return;
+    }
+    this.afterSuccess({ requestId: d.requestId, action: "create_new", result: "created", durationMs: this.timing.now() - startedAt, projectId: pid, taskId: newTaskId, ctx });
+  }
+
+  private async execFork(
+    d: RouteDecision,
+    clean: string,
+    ctx: { startEpoch: number; prevView: ViewSnapshot; userConfirmed: boolean; channel: string },
+  ) {
+    const tid = d.taskId;
+    if (!tid || !this.deps.getTasks().some((t) => t.id === tid && !t.deleted)) {
+      this.patchChannel(ctx, { phase: "confirm", decision: { ...d, action: "clarify", autoExecute: false, blockReason: "target_missing" } });
+      return;
+    }
+    const name = d.taskName || `${clean.slice(0, 24)}（分叉）`;
+    let forkedId: string | null;
+    try {
+      forkedId = await this.deps.forkTask(tid, name);
+    } catch (err) {
+      this.patchChannel(ctx, { phase: "error", lastMessage: String(err), lastTone: "error" });
+      return;
+    }
+    if (!forkedId) {
+      this.patchChannel(ctx, { phase: "error", lastMessage: "分叉会话失败（worktree 或无会话 id 的任务不支持直接分叉）。", lastTone: "error" });
+      return;
+    }
+    this.afterSuccess({ requestId: d.requestId, action: "fork", result: "created", projectId: d.projectId ?? "", taskId: forkedId, ctx });
+    if (clean) {
+      const pid = d.projectId ?? this.deps.getProjects()[0]?.id ?? "";
+      this.enqueueItem({ requestId: d.requestId, prompt: clean, taskId: forkedId, projectId: pid, channel: ctx.channel });
+      this.notifyChannel(ctx, "已分叉新会话，需求将在会话就绪后自动发送。", "info");
+    }
+  }
+
+  private async execTarget(
+    tid: string,
+    d: RouteDecision,
+    clean: string,
+    ctx: { startEpoch: number; prevView: ViewSnapshot; userConfirmed: boolean; channel: string },
+  ): Promise<void> {
+    const startedAt = this.timing.now();
+    const fresh = this.deps.getTasks().find((t) => t.id === tid);
+    const kind = classifyTargetForContinue(fresh);
+
+    if (kind === "resume") {
+      if (!fresh) return;
+      const modelId = resolveModelIdForDispatch(d, this.deps.getModelPolicy());
+      let ok: boolean;
+      try {
+        ok = await this.deps.resumeWithPrompt(fresh, clean, modelId, ctx.channel);
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        await this.safeRecord({ requestId: d.requestId, action: "resume_inactive", result: "failed", targetTaskId: tid, targetProjectId: fresh.projectId, durationMs: this.timing.now() - startedAt, error: "恢复会话失败" });
+        this.patchChannel(ctx, { phase: "error", lastMessage: "唤醒会话失败，请打开该会话后手动点「恢复」。", lastTone: "error" });
+        this.notifyChannel(ctx, "唤醒会话失败，请手动恢复重试。", "error");
+        return;
+      }
+      this.afterSuccess({ requestId: d.requestId, action: "resume_inactive", result: "resumed_with_prompt", durationMs: this.timing.now() - startedAt, projectId: fresh.projectId, taskId: tid, ctx });
+      return;
+    }
+
+    if (kind === "send") {
+      const r = await this.deliverPasteNow(fresh!, clean, ctx.channel);
+      if (r.result !== "sent") {
+        await this.safeRecord({ requestId: d.requestId, action: "continue_active", result: r.result, targetTaskId: tid, targetProjectId: fresh!.projectId, durationMs: this.timing.now() - startedAt });
+        this.patchChannel(ctx, {
+          phase: "confirm",
+          decision: { ...d, action: "continue_active", taskId: tid, autoExecute: false, blockReason: "target_input_required" },
+          lastMessage: describeBlockReason("target_input_required"),
+          lastTone: "warning",
+        });
+        this.notifyChannel(ctx, "目标会话正在等待权限确认，未自动提交。", "warning");
+        return;
+      }
+      this.afterSuccess({ requestId: d.requestId, action: "continue_active", result: "sent", durationMs: this.timing.now() - startedAt, projectId: fresh!.projectId, taskId: tid, ctx });
+      return;
+    }
+
+    if (kind === "queue") {
+      const pos = this.enqueueItem({ requestId: d.requestId, prompt: clean, taskId: tid, projectId: fresh!.projectId, channel: ctx.channel });
+      await this.safeRecord({ requestId: d.requestId, action: "continue_active", result: "queued", targetTaskId: tid, targetProjectId: fresh!.projectId, queuePosition: pos, durationMs: this.timing.now() - startedAt });
+      const title = this.taskLabel(tid);
+      this.patchChannel(ctx, { phase: "done", lastMessage: `已加入排队（第 ${pos} 位），目标会话空闲后自动发送。`, lastTone: "info" });
+      this.showBanner({ kind: "goTo", requestId: d.requestId, projectId: fresh!.projectId, taskId: tid, title, note: `已排队（第 ${pos} 位）` }, 8000);
+      this.notifyChannel(ctx, `已加入排队（第 ${pos} 位），会话空闲后自动发送。`, "info");
+      return;
+    }
+
+    if (kind === "input_required" || kind === "need_reconnect") {
+      const result = kind === "input_required" ? "blocked_input_required" : "need_reconnect";
+      const block = kind === "input_required" ? "target_input_required" : "process_alive";
+      await this.safeRecord({ requestId: d.requestId, action: "continue_active", result, targetTaskId: tid, targetProjectId: fresh?.projectId });
+      this.patchChannel(ctx, {
+        phase: "confirm",
+        decision: { ...d, action: "continue_active", taskId: tid, autoExecute: false, blockReason: block },
+        lastMessage: describeBlockReason(block),
+        lastTone: "warning",
+      });
+      this.notifyChannel(ctx, describeBlockReason(block), "warning");
+      return;
+    }
+
+    await this.safeRecord({ requestId: d.requestId, action: "continue_active", result: "failed", targetTaskId: tid, error: "目标会话不存在或已取消" });
+    this.patchChannel(ctx, { phase: "confirm", decision: { ...d, action: "clarify", autoExecute: false, blockReason: "target_missing" }, lastMessage: "目标会话不存在或已取消。", lastTone: "warning" });
+  }
+
+  private async deliverPasteNow(task: Task, clean: string, channel = "desktop"): Promise<{ result: "sent" | "blocked_input_required" }> {
+    const okPaste = await this.deps.sendInput(task.id, buildBracketedPaste(clean));
+    if (!okPaste) return { result: "blocked_input_required" };
+    await this.timing.sleep(PASTE_ENTER_DELAY_MS);
+    const nowTask = this.deps.getTasks().find((t) => t.id === task.id);
+    if (!nowTask || nowTask.status === "input_required") {
+      // 粘贴与回车之间目标弹出权限确认：绝不代按回车！
+      return { result: "blocked_input_required" };
+    }
+    await this.deps.sendInput(task.id, "\r");
+    if (channel === "desktop" && task.status === "awaiting_review") this.deps.markTaskRead(task.id);
+    return { result: "sent" };
+  }
+
+  private afterSuccess(opts: {
+    requestId: string;
+    action: RouteDecision["action"];
+    result: string;
+    durationMs?: number;
+    projectId: string;
+    taskId: string;
+    ctx: { startEpoch: number; prevView: ViewSnapshot; userConfirmed: boolean; channel: string };
+  }) {
+    const { ctx, projectId, taskId } = opts;
+    const gate = ctx.userConfirmed
+      ? { jump: ctx.channel === "desktop", blockedReason: ctx.channel === "desktop" ? undefined : "auto_jump_disabled" as const }
+      : evaluateAutoJump({
+          enabled: this.deps.isAutoJumpEnabled(),
+          startUserEpoch: ctx.startEpoch,
+          currentUserEpoch: this.deps.getUserNavEpoch(),
+          windowVisible: this.deps.isWindowVisible(),
+          channel: ctx.channel,
+        });
+    void this.safeRecord({
+      requestId: opts.requestId,
+      action: opts.action,
+      result: opts.result,
+      targetTaskId: taskId,
+      targetProjectId: projectId,
+      durationMs: opts.durationMs,
+      navigated: gate.jump,
+      ...(gate.jump ? {} : { blockedReason: gate.blockedReason ?? "auto_jump_disabled" }),
+    });
+    if (ctx.channel !== "desktop") {
+      // 非桌面通道（如飞书）：不跳屏、不 restoreView、不弹 goTo banner、不改桌面弹窗状态
+      return;
+    }
+    const title = this.taskLabel(taskId);
+    if (gate.jump) {
+      this.deps.navigateToTask(projectId, taskId);
+      this.patchChannel(ctx, { phase: "done", lastMessage: `已跳转到「${title}」` });
+      this.showBanner({ kind: "jumped", requestId: opts.requestId, projectId, taskId, title, prevView: ctx.prevView });
+    } else {
+      this.deps.restoreView(ctx.prevView);
+      this.patchChannel(ctx, { phase: "done", lastMessage: `已派发到「${title}」（未自动跳转，点下方「前往」查看）` });
+      this.showBanner({ kind: "goTo", requestId: opts.requestId, projectId, taskId, title }, 8000);
+    }
+  }
+
+  private enqueueItem(input: { requestId: string; prompt: string; taskId: string; projectId: string; channel?: string }): number {
+    this.itemSeq += 1;
+    const item: QueuedDispatchItem = {
+      id: `q-${this.timing.now()}-${this.itemSeq}`,
+      requestId: input.requestId,
+      prompt: input.prompt,
+      taskId: input.taskId,
+      projectId: input.projectId,
+      queuedAt: this.timing.now(),
+      label: this.taskLabel(input.taskId),
+      channel: input.channel ?? "desktop",
+    };
+    this.patch({ queue: [...this.snap.queue, item] });
+    return this.snap.queue.filter((q) => q.taskId === input.taskId).length;
+  }
+
+  onTasksChanged(tasks: Task[]) {
+    if (this.disposed) return;
+    const now = this.timing.now();
+    const expired = new Set(this.snap.queue.filter((q) => now - q.queuedAt > QUEUE_MAX_AGE_MS).map((q) => q.id));
+    const deadTaskIds = new Set<string>();
+    for (const item of this.snap.queue) {
+      if (expired.has(item.id)) continue;
+      const t = tasks.find((x) => x.id === item.taskId);
+      if (!t || t.deleted || t.status === "cancelled" || t.status === "done" || t.status === "failed" || (t.status === "interrupted" && !t.processAlive)) {
+        deadTaskIds.add(item.taskId);
+      }
+    }
+    if (expired.size || deadTaskIds.size) {
+      const removed = this.snap.queue.filter((q) => expired.has(q.id) || deadTaskIds.has(q.taskId));
+      for (const item of removed) {
+        void this.safeRecord({ requestId: item.requestId, action: "continue_active", result: "failed", targetTaskId: item.taskId, targetProjectId: item.projectId, error: expired.has(item.id) ? "排队超时未执行" : "排队目标会话已结束或退出" });
+      }
+      this.patch({ queue: this.snap.queue.filter((q) => !expired.has(q.id) && !deadTaskIds.has(q.taskId)), queueNote: "部分排队消息因目标会话结束或超时已取消。" });
+      this.deps.notify("部分排队消息因目标会话结束或超时未能发送。", "warning");
+    }
+
+    const taskIds = [...new Set(this.snap.queue.map((q) => q.taskId))];
+    for (const tid of taskIds) {
+      const t = tasks.find((x) => x.id === tid);
+      if (!t) continue;
+      if (t.status === "input_required") {
+        if (this.snap.queueNote !== "目标会话正在等待权限/提问确认，排队已暂停，处理后会继续。") {
+          this.patch({ queueNote: "目标会话正在等待权限/提问确认，排队已暂停，处理后会继续。" });
+        }
+        continue;
+      }
+      if (t.status === "interrupted" && t.processAlive) continue;
+      const latchAt = this.latches.get(tid);
+      if (latchAt !== undefined) {
+        const sawBusy = t.status === "running" || t.status === "pending";
+        if (sawBusy || now - latchAt > DRAIN_LATCH_TIMEOUT_MS) {
+          this.releaseLatch(tid);
+        } else {
+          continue;
+        }
+      }
+      if (this.draining.has(tid)) continue;
+      if (t.status !== "idle" && t.status !== "awaiting_review") continue;
+      this.startDrainOne(tid);
+    }
+    if (taskIds.length === 0 && this.snap.queueNote && this.snap.queue.length === 0) {
+      this.patch({ queueNote: null });
+    }
+  }
+
+  private releaseLatch(tid: string) {
+    this.latches.delete(tid);
+    const timer = this.latchTimers.get(tid);
+    if (timer !== undefined) {
+      this.timing.cancelScheduled(timer);
+      this.latchTimers.delete(tid);
+    }
+  }
+
+  private startDrainOne(tid: string) {
+    this.draining.add(tid);
+    void (async () => {
+      try {
+        await this.runOnTaskChain(tid, async () => {
+          const current = this.deps.getTasks().find((t) => t.id === tid);
+          if (!current || classifyTargetForContinue(current) !== "send") return;
+          const item = this.snap.queue.find((q) => q.taskId === tid);
+          if (!item) return;
+          this.patch({ queue: this.snap.queue.filter((q) => q.id !== item.id) });
+          const startedAt = this.timing.now();
+          const r = await this.deliverPasteNow(current, item.prompt, item.channel ?? "desktop");
+          this.latches.set(tid, this.timing.now());
+          const timer = this.timing.schedule(() => {
+            this.latchTimers.delete(tid);
+            this.latches.delete(tid);
+            this.onTasksChanged(this.deps.getTasks());
+          }, DRAIN_LATCH_TIMEOUT_MS);
+          this.latchTimers.set(tid, timer);
+          await this.safeRecord({ requestId: item.requestId, action: "continue_active", result: r.result, targetTaskId: tid, targetProjectId: item.projectId, durationMs: this.timing.now() - startedAt });
+          // 排队排空不自动跳屏（避免几分钟后用户看别的东西时被拽走），只温和提示。
+          if ((item.channel ?? "desktop") === "desktop") this.deps.notify(`排队消息已发送到「${item.label}」`, r.result === "sent" ? "success" : "warning");
+        });
+      } finally {
+        this.draining.delete(tid);
+      }
+    })();
+  }
+}

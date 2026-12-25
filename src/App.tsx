@@ -1,6 +1,11 @@
 import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from "react";
 import { open as openDialog, confirm } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
+import {
+  capabilityLaunchInvokeArgs,
+  formatMountedCapabilitiesToast,
+  prepareTaskCapabilityLaunch,
+} from "./utils/capabilityLaunch";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
@@ -43,6 +48,13 @@ import { isHideWindowShortcut } from "./shortcuts";
 import { ProjectAppearanceProvider } from "./hooks/useProjectAppearance";
 import { normalizeProjectAvatar } from "./projectAvatar";
 import { useTerminalManager } from "./hooks/useTerminalManager";
+import { useDispatcher } from "./hooks/useDispatcher";
+import { useCollabWorkflow } from "./hooks/useCollabWorkflow";
+import { CollabConfirmDialog } from "./components/collab/CollabConfirmDialog";
+import { CollabStatusBanner } from "./components/collab/CollabStatusBanner";
+import type { DispatchCreateTaskInput, ViewSnapshot } from "./utils/dispatchExecutor";
+import { DispatcherDialog } from "./components/dispatcher/DispatcherDialog";
+import { DispatcherBanner } from "./components/dispatcher/DispatcherBanner";
 import { shouldFinishTaskOnEscape } from "./taskEscape";
 import { loadAttentionSeen, saveAttentionSeen, type AttentionSeenMap } from "./attentionSeen";
 import {
@@ -328,6 +340,8 @@ function App() {
     });
   }
   const [projectViews, setProjectViews] = useState<Record<string, ProjectViewState>>({});
+  /** 用户手动切项目/任务/会话的代次：路由途中用户切走过则自动跳转不抢屏。 */
+  const userNavEpochRef = useRef(0);
   const [mountedProjectIds, setMountedProjectIds] = useState<string[]>([]);
   const [taskRunCounts, setTaskRunCounts] = useState<Record<string, number>>({});
 
@@ -964,6 +978,7 @@ function App() {
   }
 
   function handleProjectClick(project: Project) {
+    userNavEpochRef.current += 1;
     const updated = { ...project, lastOpenedAt: Date.now() };
     setProjects((prev) => {
       const next = prev.map((p) => (p.id === project.id ? updated : p));
@@ -986,6 +1001,7 @@ function App() {
   ) {
     // 先等面板量出真实尺寸，别让 CLI 按默认 220 列画第一帧
     await tm.waitForMeasuredSize(task.id);
+    const capLaunch = await prepareTaskCapabilityLaunch(task.id, task.prompt, task.projectId, task.agent);
     try {
       await invoke("run_task", {
         taskId: task.id,
@@ -996,9 +1012,13 @@ function App() {
         images,
         texts,
         command: task.command ?? null,
+        modelId: task.modelId ?? null,
+        ...capabilityLaunchInvokeArgs(capLaunch),
         ...tm.getSpawnSize(task.id),
         onOutput: tm.createOutputChannel(task.id),
       });
+      const mountMsg = formatMountedCapabilitiesToast(capLaunch);
+      if (mountMsg) showToast(mountMsg, "success");
       tm.reapplyTerminalSize(task.id);
       return true;
     } catch (err: unknown) {
@@ -1022,6 +1042,8 @@ function App() {
       repoPath,
       name,
       command,
+      modelId,
+      modelTier,
     }: {
       prompt: string;
       agent: AgentType;
@@ -1037,6 +1059,9 @@ function App() {
       name?: string;
       /** 纯终端任务要执行的命令（快捷按钮带来）；留空 = 交互式终端 */
       command?: string;
+      /** 基础 ModelProfile.id（不含 [1m]）；仅 Claude 任务生效 */
+      modelId?: string;
+      modelTier?: "fast" | "standard" | "deep";
     },
   ) {
     const effectiveRepoPath = repoPath ?? project.path;
@@ -1051,7 +1076,7 @@ function App() {
       baseBranch = list.find((b) => b.current)?.name ?? "";
       if (!baseBranch) {
         showToast(t("toast.worktreeBaseRequired"), "warning");
-        return;
+        return null;
       }
     }
 
@@ -1069,6 +1094,8 @@ function App() {
       createdAt: now,
       updatedAt: now,
       command: agent === "shell" ? command : undefined,
+      modelId: agent === "claude" ? modelId : undefined,
+      modelTier: agent === "claude" ? modelTier : undefined,
     };
     setTasks((prev) => {
       const next = [baseTask, ...prev];
@@ -1131,14 +1158,14 @@ function App() {
           return next;
         });
         tm.removeTaskBuffers([taskId]);
-        return;
+        return null;
       }
     }
 
     // Agent cwd 恒为 project.path（workspace 根）——多 repo 项目下 agent 才能同时看到所有 sub-repo。
     // sub-repo picker（effectiveRepoPath）只用于 git 面板 / branch bar / worktree 落地位置，
     // 不参与 agent 启动路径；worktree 模式仍以 worktree 路径为 cwd（隔离语义生效）。
-    invokeRunTask(
+    const started = await invokeRunTask(
       {
         ...baseTask,
         worktreePath,
@@ -1150,6 +1177,7 @@ function App() {
       images,
       texts,
     );
+    return started ? taskId : null;
   }
 
   function markTaskWorktreeDiscarded(taskId: string) {
@@ -1220,8 +1248,15 @@ function App() {
     }
   }
 
-  async function invokeResumeTask(task: Task, project: Project, sessionId: string) {
+  async function invokeResumeTask(
+    task: Task,
+    project: Project,
+    sessionId: string,
+    initialPrompt?: string,
+  ) {
     await tm.waitForMeasuredSize(task.id);
+    const mountPrompt = [initialPrompt?.trim(), task.prompt?.trim()].filter(Boolean).join("\n");
+    const capLaunch = await prepareTaskCapabilityLaunch(task.id, mountPrompt, task.projectId, task.agent);
     try {
       await invoke("resume_task", {
         taskId: task.id,
@@ -1230,9 +1265,17 @@ function App() {
         sessionId,
         prompt: task.prompt,
         permissionMode: task.permissionMode,
+        modelId: task.modelId ?? null,
+        initialPrompt: initialPrompt ?? null,
+        ...capabilityLaunchInvokeArgs(capLaunch),
         ...tm.getSpawnSize(task.id),
         onOutput: tm.createOutputChannel(task.id),
       });
+      // 仅在带新需求的恢复（如 Dispatcher 唤醒续跑）提示挂载结果；启动自动恢复不弹 toast 防刷屏
+      if (initialPrompt?.trim()) {
+        const mountMsg = formatMountedCapabilitiesToast(capLaunch);
+        if (mountMsg) showToast(mountMsg, "success");
+      }
       tm.reapplyTerminalSize(task.id);
       return true;
     } catch (err: unknown) {
@@ -1362,6 +1405,7 @@ function App() {
 
   /** 选中一条本地会话：主舞台切到它的消息回放（只读）。 */
   function handleSelectLocalSession(project: Project, session: LocalClaudeSession) {
+    userNavEpochRef.current += 1;
     setActiveProject(project);
     mountProject(project.id);
     updateProjectView(project.id, {
@@ -1450,6 +1494,7 @@ function App() {
       agent: task.agent,
       sourceSessionId,
       permissionMode: task.permissionMode,
+      modelId: task.modelId ?? null,
       ...tm.getSpawnSize(task.id),
       onOutput: tm.createOutputChannel(task.id),
     })
@@ -1461,23 +1506,23 @@ function App() {
       });
   }
 
-  function handleForkTask(sourceTaskId: string, requestedName: string) {
+  function handleForkTask(sourceTaskId: string, requestedName: string): string | null {
     const sourceTask = tasks.find((task) => task.id === sourceTaskId);
-    if (!sourceTask) return;
+    if (!sourceTask) return null;
     if (sourceTask.worktreePath) {
       showToast(t("running.forkWorktreeUnsupported"), "warning");
-      return;
+      return null;
     }
 
     const sourceSessionId = sourceTask.claudeSessionId;
     if (!sourceSessionId) {
       showToast(t("running.forkUnavailable"), "warning");
-      return;
+      return null;
     }
     const name = requestedName.trim();
-    if (!name) return;
+    if (!name) return null;
     const project = projects.find((candidate) => candidate.id === sourceTask.projectId);
-    if (!project) return;
+    if (!project) return null;
 
     const now = Date.now();
     const forkedTask: Task = {
@@ -1491,6 +1536,8 @@ function App() {
       createdAt: now,
       updatedAt: now,
       forkedFromSessionId: sourceSessionId,
+      modelId: sourceTask.modelId,
+      modelTier: sourceTask.modelTier,
     };
 
     setTasks((prev) => {
@@ -1507,6 +1554,7 @@ function App() {
     });
     tm.resetTaskTerminal(forkedTask.id);
     invokeForkTask(forkedTask, project, sourceSessionId);
+    return forkedTask.id;
   }
 
   async function handleReconnectTask(taskId: string) {
@@ -1923,6 +1971,203 @@ function App() {
     [mountedProjectIds, projects],
   );
 
+  // —— Dispatcher 前端执行层（挂在 App 根层，切项目不卸载、草稿保留） ——
+  const projectsRefForDispatch = useRef(projects);
+  projectsRefForDispatch.current = projects;
+  const activeProjectRefForDispatch = useRef(activeProject);
+  activeProjectRefForDispatch.current = activeProject;
+  const projectViewsRefForDispatch = useRef(projectViews);
+  projectViewsRefForDispatch.current = projectViews;
+
+  const notifyUserNavigate = useCallback(() => {
+    userNavEpochRef.current += 1;
+  }, []);
+
+  const getDispatchCurrentView = useCallback((): ViewSnapshot => {
+    const pid = activeProjectRefForDispatch.current?.id ?? null;
+    const pv = pid ? projectViewsRefForDispatch.current[pid] : undefined;
+    return {
+      projectId: pid,
+      selectedTaskId: pv?.selectedTaskId ?? null,
+      isNewTask: pv?.isNewTask ?? true,
+      localSession: pv?.localSession ?? null,
+    };
+  }, []);
+
+  const navigateToDispatchTask = useCallback(
+    (projectId: string, taskId: string) => {
+      const project = projectsRefForDispatch.current.find((p) => p.id === projectId);
+      if (project) setActiveProject(project);
+      mountProject(projectId);
+      updateProjectView(projectId, { selectedTaskId: taskId, isNewTask: false, localSession: null });
+      window.dispatchEvent(
+        new CustomEvent("nezha:navigate-to-task", { detail: { projectId, taskId } }),
+      );
+    },
+    [mountProject, updateProjectView],
+  );
+
+  const restoreDispatchView = useCallback(
+    (snap: ViewSnapshot) => {
+      if (snap.projectId) {
+        const project = projectsRefForDispatch.current.find((p) => p.id === snap.projectId);
+        if (project) setActiveProject(project);
+        mountProject(snap.projectId);
+        updateProjectView(snap.projectId, {
+          selectedTaskId: snap.selectedTaskId,
+          isNewTask: snap.isNewTask,
+          localSession: snap.localSession,
+        });
+        window.dispatchEvent(
+          new CustomEvent("nezha:navigate-to-task", { detail: { projectId: snap.projectId } }),
+        );
+      }
+    },
+    [mountProject, updateProjectView],
+  );
+
+  function resumeDispatchTask(
+    task: Task,
+    initialPrompt: string,
+    modelIdOverride?: string,
+    allowHiddenWindow = false,
+  ): Promise<boolean> {
+      const project = projectsRefForDispatch.current.find((p) => p.id === task.projectId);
+      if (!project) return Promise.resolve(false);
+      // 默认（桌面与协同）：窗口隐藏时不自动唤醒；飞书远程明确要求时（allowHiddenWindow=true）允许后台唤醒但仍绝不跳屏
+      if (!allowHiddenWindow && document.visibilityState === "hidden") {
+        showToast("窗口在后台隐藏，已跳过自动唤醒；请打开窗口后重试。", "warning");
+        return Promise.resolve(false);
+      }
+      const isShell = task.agent === "shell";
+      const sessionId = taskSessionId(task);
+      const canResumeSession = !isShell && Boolean(sessionId);
+      const overrideModelId = modelIdOverride ?? task.modelId;
+      const nextTask: Task = {
+        ...task,
+        status: "pending",
+        processAlive: undefined,
+        updatedAt: Date.now(),
+        attentionRequestedAt: undefined,
+        failureReason: undefined,
+        prompt: canResumeSession ? task.prompt : initialPrompt,
+        modelId: overrideModelId,
+        modelTier: overrideModelId === task.modelId ? task.modelTier : undefined,
+      };
+      tm.resetTaskTerminal(task.id);
+      if (isShell) void seedScreenBeforeRestore(task);
+      return new Promise<boolean>((resolve) => {
+        let settled = false;
+        const finish = (ok: boolean) => {
+          if (!settled) {
+            settled = true;
+            resolve(ok);
+          }
+        };
+        // 必须先注册 pendingResumeStarts 再改 state，保证 handleTerminalReady 一定拿到它。
+        pendingResumeStartsRef.current[task.id] = () => {
+          void (async () => {
+            const ok = canResumeSession
+              ? await invokeResumeTask(nextTask, project, sessionId!, initialPrompt)
+              : await invokeRunTask(
+                  { ...nextTask, prompt: initialPrompt },
+                  task.worktreePath ?? project.path,
+                  [],
+                );
+            finish(ok);
+          })();
+        };
+        setTasks((prev) => {
+          const next = prev.map((t) => (t.id === task.id ? nextTask : t));
+          persistProjectTasks(task.projectId, next, showToast, formatSaveTasksError);
+          return next;
+        });
+        setTaskRunCounts((prev) => ({ ...prev, [task.id]: (prev[task.id] ?? 0) + 1 }));
+        mountProject(project.id);
+        updateProjectView(project.id, {
+          selectedTaskId: task.id,
+          isNewTask: false,
+          localSession: null,
+        });
+        setTimeout(() => {
+          if (!settled) {
+            if (pendingResumeStartsRef.current[task.id]) {
+              delete pendingResumeStartsRef.current[task.id];
+            }
+            finish(false);
+          }
+        }, 15_000);
+      });
+  }
+
+  async function createDispatchTask(input: DispatchCreateTaskInput): Promise<string | null> {
+    const project = projectsRefForDispatch.current.find((p) => p.id === input.projectId);
+    if (!project) return null;
+    return handleSubmitTask(project, {
+      prompt: input.prompt,
+      agent: "claude",
+      permissionMode: "full_access",
+      images: [],
+      texts: [],
+      launchMode: "local",
+      baseBranch: "",
+      name: input.name,
+      modelId: input.modelId,
+      modelTier: input.modelTier,
+    });
+  }
+
+  async function forkDispatchTask(sourceTaskId: string, name: string): Promise<string | null> {
+    return handleForkTask(sourceTaskId, name);
+  }
+
+  const notifyDispatch = useCallback(
+    (message: string, tone: "success" | "warning" | "error" | "info") => {
+      showToast(message, tone === "info" ? "success" : tone);
+    },
+    [showToast],
+  );
+
+  const dispatcher = useDispatcher({
+    tasks,
+    projects,
+    activeProjectId: activeProject?.id ?? null,
+    userNavEpochRef,
+    getCurrentView: getDispatchCurrentView,
+    navigateToTask: navigateToDispatchTask,
+    restoreView: restoreDispatchView,
+    markTaskRead,
+    resumeWithPrompt: resumeDispatchTask,
+    createTask: createDispatchTask,
+    forkTask: forkDispatchTask,
+    notify: notifyDispatch,
+  });
+
+  // Step 13：多模型协同编排（Executor/Worker 复用 handleSubmitTask / resumeDispatchTask 真实任务通道）
+  const collab = useCollabWorkflow({
+    tasks,
+    projects,
+    submitNewTask: (input) => {
+      const project = projectsRefForDispatch.current.find((p) => p.id === input.projectId);
+      if (!project) return Promise.resolve(null);
+      const perm: PermissionMode =
+        input.permissionMode === "auto_edit" ? "auto_edit" : input.permissionMode === "ask" ? "ask" : "full_access";
+      return handleSubmitTask(project, {
+        prompt: input.prompt,
+        agent: "claude",
+        permissionMode: perm,
+        images: [],
+        texts: [],
+        launchMode: input.launchMode,
+        baseBranch: "",
+        name: input.name,
+        modelId: input.modelId ?? undefined,
+      });
+    },
+    resumeTaskWithPrompt: (task, prompt) => resumeDispatchTask(task, prompt),
+    jumpToTask: (projectId, taskId) => navigateToDispatchTask(projectId, taskId),
+  });
+
   // 头像外观(缩写 / 颜色去重)按全量 projects 解析一次,供各处 ProjectAvatar 读取。
   const appTree = (
     <div style={s.rootRelative}>
@@ -1999,6 +2244,8 @@ function App() {
               onUiFontFamilyChange={setUiFontFamily}
               monoFontFamily={monoFontFamily}
               onMonoFontFamilyChange={setMonoFontFamily}
+              onOpenDispatcher={() => dispatcher.setOpen(true)}
+              onUserNavigate={notifyUserNavigate}
             />
           );
         })}
@@ -2015,6 +2262,50 @@ function App() {
         onOpenChange={(open) => setPresetDialog(open ? { mode: "edit" } : null)}
         onSave={handleSavePreset}
         onDelete={handleDeletePreset}
+      />
+
+      <DispatcherDialog
+        dispatcher={dispatcher}
+        tasks={tasks}
+        projects={projects}
+        onOpenCollab={(draftText) => collab.openConfirm(draftText, activeProject?.id ?? null)}
+      />
+      <CollabConfirmDialog
+        open={collab.confirmOpen}
+        prefillPrompt={collab.confirmPrefill.prompt}
+        projectIdHint={collab.confirmPrefill.projectIdHint}
+        activeProjectId={activeProject?.id ?? null}
+        projects={projects}
+        runs={collab.runs}
+        onClose={collab.closeConfirm}
+        onStart={(cfg) => {
+          dispatcher.setOpen(false);
+          dispatcher.setDraft("");
+          collab.startFromConfirm(cfg);
+        }}
+        onShowRun={collab.showRunInBanner}
+      />
+      <CollabStatusBanner
+        run={collab.bannerRun}
+        visible={collab.bannerVisible}
+        tasks={tasks}
+        onClose={collab.dismissBanner}
+        onJumpTask={navigateToDispatchTask}
+        onCancel={collab.cancelRun}
+        onResume={(id, opts) => {
+          collab.resumeRun(id, opts);
+          collab.showRunInBanner(id);
+        }}
+        onFinishNow={collab.finishRunNow}
+      />
+      <DispatcherBanner
+        banner={dispatcher.snapshot.banner}
+        onRevert={() => void dispatcher.feedback("revert_jump")}
+        onGoTo={(pid, tid) => {
+          dispatcher.clearBanner();
+          dispatcher.jumpToTaskOnly(pid, tid);
+        }}
+        onClose={dispatcher.clearBanner}
       />
 
       {!activeProject && projects.length === 0 && (

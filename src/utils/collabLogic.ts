@@ -1,0 +1,352 @@
+import type {
+  CollabActiveStage,
+  CollabPlan,
+  CollabReview,
+  CollabRunLimits,
+  CollabRunRecord,
+  Project,
+  Task,
+} from "../types";
+
+/** 剥离统一入口协同控制标记：`/collab` 前缀与独立 `--workflow` token，绝不让它们进入模型需求文本。 */
+export function stripCollabFlags(raw: string): { cleanPrompt: string; hasFlag: boolean } {
+  const hasSlash = /^\s*\/collab(?=\s|$)/i.test(raw);
+  const hasWorkflow = /(^|\s)--workflow(?=\s|$)/.test(raw);
+  let text = raw.replace(/^\s*\/collab(?=\s|$)/i, "");
+  text = text.replace(/(^|\s)--workflow(?=\s|$)/g, "$1");
+  text = text
+    .split("\n")
+    .map((line) => line.replace(/[ \t]{2,}/g, " ").trimEnd())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return { cleanPrompt: text, hasFlag: hasSlash || hasWorkflow };
+}
+
+/** 解析文本中 `@项目名` 指定的项目（大小写不敏感全名匹配），找不到返回 null。 */
+export function matchProjectMention(text: string, projects: Project[]): Project | null {
+  for (const m of text.matchAll(/@([^\s@#]+)/g)) {
+    const name = m[1]?.toLowerCase();
+    if (!name) continue;
+    const hit = projects.find((p) => p.name.toLowerCase() === name);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export function sanitizeRunLimitsJs(input: Partial<CollabRunLimits>): CollabRunLimits {
+  const clamp = (v: unknown, min: number, max: number, fallback: number) => {
+    const n = typeof v === "number" && Number.isFinite(v) ? v : fallback;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  };
+  return {
+    maxSubtasks: clamp(input.maxSubtasks, 1, 4, 4),
+    maxFixRounds: clamp(input.maxFixRounds, 0, 2, 1),
+    maxDurationMinutes: clamp(input.maxDurationMinutes, 5, 120, 30),
+    maxTotalTokens: clamp(input.maxTotalTokens, 200_000, 10_000_000, 1_500_000),
+    maxEstimatedCostUsd: clamp(input.maxEstimatedCostUsd, 0.5, 50, 5),
+  };
+}
+
+export function estimateCostUsd(tokens: number): number {
+  return Math.round((tokens / 1_000_000) * 5 * 100) / 100;
+}
+
+/** 与 Rust `policy::check_budget_window` 同口径：返回非空字符串表示预算耗尽需暂停。 */
+export function checkBudgetWindowJs(
+  limits: CollabRunLimits,
+  windowStartedAtMs: number,
+  nowMs: number,
+  usedTotalTokens: number,
+): string | null {
+  const elapsedMin = Math.max(0, nowMs - windowStartedAtMs) / 60_000;
+  if (elapsedMin >= limits.maxDurationMinutes) {
+    return `时间预算已耗尽（${limits.maxDurationMinutes} 分钟），已暂停协同并保留当前进度`;
+  }
+  if (usedTotalTokens >= limits.maxTotalTokens) {
+    return `Token 预算已耗尽（${usedTotalTokens} ≥ ${limits.maxTotalTokens}），已暂停协同`;
+  }
+  const est = estimateCostUsd(usedTotalTokens);
+  if (est >= limits.maxEstimatedCostUsd) {
+    return `估算成本预算已达上限（估算 $${est.toFixed(2)} ≥ $${limits.maxEstimatedCostUsd.toFixed(2)}），已暂停协同`;
+  }
+  return null;
+}
+
+export function extendLimitsForResumeJs(limits: CollabRunLimits): CollabRunLimits {
+  return sanitizeRunLimitsJs({
+    ...limits,
+    maxFixRounds: Math.min(2, limits.maxFixRounds + 1),
+    maxDurationMinutes: Math.min(120, limits.maxDurationMinutes + 20),
+    maxTotalTokens: limits.maxTotalTokens + 1_000_000,
+    maxEstimatedCostUsd: limits.maxEstimatedCostUsd + 5,
+  });
+}
+
+export interface TurnEvalState {
+  sawRunning: boolean;
+  nonRunningSinceMs: number | null;
+}
+
+export interface TurnEvalResult extends TurnEvalState {
+  finished: boolean;
+  failed: boolean;
+  reason?: string;
+}
+
+/**
+ * 纯函数：评估单个 Executor/Worker 当前轮是否已跑完。
+ * - 先观察到 running/pending（或距阶段开始超过 45s 宽限，兼容极快完成轮）后，连续非运行 ≥4s 才判完成；
+ * - 刚启动 PTY 时 `run_task` 会先广播一次初始 `idle`，因此未到宽限/未见过 running 绝不误判完成；
+ * - failed / 外部取消直接判失败。
+ */
+export function evaluateExecutorTurn(
+  status: string | undefined,
+  prev: TurnEvalState,
+  stageStartedAt: number,
+  nowMs: number,
+  opts?: { idleSettleMs?: number; spawnGraceMs?: number },
+): TurnEvalResult {
+  const idleSettleMs = opts?.idleSettleMs ?? 4_000;
+  const spawnGraceMs = opts?.spawnGraceMs ?? 45_000;
+
+  if (status === "running" || status === "pending") {
+    return { sawRunning: true, nonRunningSinceMs: null, finished: false, failed: false };
+  }
+  if (status === "failed") {
+    return { sawRunning: prev.sawRunning, nonRunningSinceMs: null, finished: false, failed: true, reason: "执行器任务失败（failed）" };
+  }
+  if (status === "interrupted") {
+    return { sawRunning: prev.sawRunning, nonRunningSinceMs: null, finished: false, failed: true, reason: "执行器进程中断（interrupted）" };
+  }
+  if (status === "idle" || status === "awaiting_review" || status === "done") {
+    const pastGrace = nowMs - stageStartedAt >= spawnGraceMs;
+    if (!prev.sawRunning && !pastGrace) {
+      return { sawRunning: false, nonRunningSinceMs: null, finished: false, failed: false };
+    }
+    const since = prev.nonRunningSinceMs ?? nowMs;
+    if (nowMs - since >= idleSettleMs) {
+      return { sawRunning: prev.sawRunning, nonRunningSinceMs: since, finished: true, failed: false };
+    }
+    return { sawRunning: prev.sawRunning, nonRunningSinceMs: since, finished: false, failed: false };
+  }
+  // input_required（权限审批等）：任务还在等用户输入，继续等待不判完成
+  return { sawRunning: prev.sawRunning, nonRunningSinceMs: null, finished: false, failed: false };
+}
+
+/** Reviewer 有效性硬复核（前端二次核对，与后端 `compute_effective_pass` 一致）。 */
+export function computeEffectivePassJs(review: Pick<CollabReview, "verdict" | "findings">): boolean {
+  return review.verdict === "pass" && review.findings.every((f) => f.severity === "low");
+}
+
+export function buildExecutorPrompt(objective: string, plan: CollabPlan): string {
+  const criteria = plan.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join("\n");
+  const steps = plan.steps
+    .map((s, i) => `${i + 1}. ${s.title}${s.detail ? `：${s.detail}` : ""}${s.filesHint ? `（参考：${s.filesHint}）` : ""}`)
+    .join("\n");
+  return (
+    `请按以下经过 Planner 规划的方案实施并验证。\n\n【原始需求】\n${objective}\n\n【目标】${plan.goal}\n\n` +
+    `【实施步骤】\n${steps || "按验收标准直接实现"}\n\n【验收标准】\n${criteria}\n\n` +
+    `要求：直接修改代码并运行相关测试验证；改动保留在工作区供独立 Reviewer 审查，**不要执行 git commit 或 git push**；完成后简要列出修改文件与测试命令及结果。`
+  );
+}
+
+export function buildWorkerPrompt(
+  sub: { title: string; prompt: string; filesHint?: string },
+  objective: string,
+): string {
+  return (
+    `你是并行 Worker 之一，当前位于独立 git worktree（你的任务工作目录）。\n【总体背景】\n${objective}\n\n` +
+    `【分配给你的子任务：${sub.title}】\n${sub.prompt}\n${sub.filesHint ? `参考范围：${sub.filesHint}\n` : ""}\n` +
+    `要求：只完成本子任务范围，运行相关验证；完成后在当前 worktree 分支本地 git commit（不要 push、不要合并其他分支），以便 Reviewer 与后续人工合并。`
+  );
+}
+
+export function buildFixPrompt(objective: string, review: CollabReview): string {
+  const list = review.findings
+    .map((f, i) => `${i + 1}. [${f.severity.toUpperCase()}] ${f.file ? `${f.file} — ` : ""}${f.issue}${f.suggestion ? `（建议：${f.suggestion}）` : ""}`)
+    .join("\n");
+  return (
+    `独立 Reviewer 审查了你上一轮的代码改动，发现以下需要修改的问题（审查结论：${review.summary || review.verdict}）。\n\n` +
+    `【原始需求】\n${objective}\n\n【Reviewer findings】\n${list || review.summary}\n\n` +
+    `请逐条核实并修复真实存在的问题（若某条误报请在最终说明理由），完成后重新运行相关测试；改动保留在工作区，**不要执行 git commit / git push**。`
+  );
+}
+
+export function collabStageLabel(run: Pick<CollabRunRecord, "stage" | "fixRoundsCompleted" | "parallelWorkers">): string {
+  switch (run.stage) {
+    case "planning":
+      return "Planner 制定计划中";
+    case "executing":
+      return run.fixRoundsCompleted > 0
+        ? `Executor 第 ${run.fixRoundsCompleted} 轮修复中`
+        : run.parallelWorkers
+          ? "并行 Worker 执行中"
+          : "Executor 执行中";
+    case "fixing":
+      return "准备下发 Reviewer 修复意见";
+    case "reviewing":
+      return "Reviewer 独立审查中";
+    case "paused_budget":
+      return "已暂停（等待你决策）";
+    case "done":
+      return "协同已完成";
+    case "cancelled":
+      return "协同已取消";
+    case "failed":
+      return "协同失败";
+    default:
+      return run.stage;
+  }
+}
+
+export function isCollabActiveStage(stage: string): stage is CollabActiveStage {
+  return stage === "planning" || stage === "executing" || stage === "fixing" || stage === "reviewing";
+}
+
+/** 页面重载/应用重启恢复时：把处于自动编排阶段的记录转为暂停待确认，绝不盲目重复拉起 PTY。 */
+export function recoverInterruptedRun(run: CollabRunRecord, nowMs: number): CollabRunRecord {
+  if (!isCollabActiveStage(run.stage)) return run;
+  return {
+    ...run,
+    stage: "paused_budget",
+    pausedFromStage: run.stage,
+    budgetPauseReason: "页面重新加载或应用重启中断了自动编排；请先查看下方任务实际状态，再点「继续」从断点续跑（已完成的轮次不会自动重做）。",
+    statusNote: "等待用户确认后恢复编排",
+    updatedAt: nowMs,
+  };
+}
+
+/** 给定断点 stage 与当前 run 上下文，计算恢复后下一步进入的合法阶段。 */
+export function resolveResumeStage(run: CollabRunRecord): CollabActiveStage {
+  const ps = run.pausedFromStage;
+  if (ps === "planning" && !run.plan) return "planning";
+  if (ps === "fixing") {
+    return run.reviews.length > 0 && run.fixRoundsCompleted < run.limits.maxFixRounds ? "fixing" : "reviewing";
+  }
+  if (ps === "reviewing") {
+    return run.executorTaskId || run.workerTaskIds.length > 0 ? "reviewing" : run.plan ? "executing" : "planning";
+  }
+  // executing 或无断点：已有执行器任务则回到 executing 继续观察，否则从头规划/执行
+  if (run.executorTaskId || run.workerTaskIds.length > 0) return "executing";
+  return run.plan ? "executing" : "planning";
+}
+
+export function resolveParallelAllowedJs(difficulty: number | null | undefined, requested: boolean): boolean {
+  return requested && (difficulty ?? 0) >= 5;
+}
+
+export function makeInitialRunRecord(
+  input: {
+    runId: string;
+    projectId: string;
+    objective: string;
+    originalPrompt: string;
+    difficulty?: number | null;
+    limits: CollabRunLimits;
+    parallelWorkers: boolean;
+    verifyCommand?: string | null;
+    allowVerify: boolean;
+    modelId?: string | null;
+    permissionMode: string;
+  },
+  nowMs: number,
+): CollabRunRecord {
+  const limits = sanitizeRunLimitsJs(input.limits);
+  return {
+    runId: input.runId,
+    projectId: input.projectId,
+    objective: input.objective,
+    originalPrompt: input.originalPrompt,
+    difficulty: input.difficulty ?? null,
+    stage: "planning",
+    statusNote: "Planner 准备中",
+    limits,
+    parallelWorkers: resolveParallelAllowedJs(input.difficulty, input.parallelWorkers),
+    verifyCommand: input.verifyCommand ?? null,
+    allowVerify: Boolean(input.allowVerify && input.verifyCommand && input.verifyCommand.trim().length > 0),
+    permissionMode: input.permissionMode || "full_access",
+    modelId: input.modelId ?? null,
+    plan: null,
+    executorTaskId: null,
+    workerTaskIds: [],
+    fixRoundsCompleted: 0,
+    reviews: [],
+    startedAt: nowMs,
+    updatedAt: nowMs,
+    stageStartedAt: nowMs,
+    executorStartedAt: nowMs,
+    budgetWindowStartedAt: nowMs,
+    budgetPauseReason: null,
+    pausedFromStage: null,
+    error: null,
+    usedTotalTokens: 0,
+  };
+}
+
+/** 纯函数：构造后端 `collab_run_reviewer` 所需的 camelCase input 载荷（严格五要素边界）。 */
+export function buildReviewerInvokeInput(
+  run: CollabRunRecord,
+  project: Project,
+  primaryTask: Task | undefined,
+  workerTasks: Task[],
+): Record<string, unknown> {
+  const plan = run.plan ?? null;
+  const isParallel = run.parallelWorkers && workerTasks.length > 0;
+  const worktreeRoots: string[] = [];
+  const pushWt = (w?: string | null) => {
+    if (w && !worktreeRoots.includes(w)) worktreeRoots.push(w);
+  };
+  if (isParallel) {
+    workerTasks.forEach((t) => pushWt(t.worktreePath));
+  } else if (primaryTask) {
+    pushWt(primaryTask.worktreePath);
+  }
+
+  const sessionCwd = primaryTask ? primaryTask.worktreePath ?? project.path : project.path;
+  const projectRoot = isParallel ? project.path : primaryTask?.worktreePath ?? project.path;
+  const verifyCwd = isParallel ? project.path : primaryTask?.worktreePath ?? project.path;
+
+  return {
+    objective: run.objective,
+    acceptanceCriteria: plan?.acceptanceCriteria ?? [],
+    planTitles: plan ? plan.steps.map((s) => s.title) : [],
+    projectRoot,
+    worktreeRoots,
+    sessionPath: primaryTask?.claudeSessionPath ?? null,
+    sessionCwd,
+    verifyCommand: run.allowVerify ? run.verifyCommand ?? null : null,
+    allowVerify: Boolean(run.allowVerify && run.verifyCommand),
+    verifyCwd,
+    baseRef: primaryTask?.baseBranch ?? null,
+    round: run.reviews.length + 1,
+  };
+}
+
+/** 纯函数：Reviewer 完成后的阶段去向（只由 effectivePass 与剩余修复轮次决定，预算由外层再查一次）。 */
+export function decideAfterReview(
+  run: Pick<CollabRunRecord, "reviews" | "fixRoundsCompleted"> & { limits: CollabRunLimits },
+  review: CollabReview,
+): { stage: "done" | "fixing"; note: string } {
+  const effectivePass = computeEffectivePassJs(review);
+  if (effectivePass) {
+    const crossNote =
+      review.crossModelApplied === false
+        ? "（提示：Reviewer 与 Executor 当前使用了同一模型）"
+        : review.crossModelApplied === true
+          ? "（交叉模型独立审查）"
+          : "";
+    return { stage: "done", note: `Reviewer 审查通过${crossNote}（第 ${run.reviews.length} 次审查）` };
+  }
+  if (run.fixRoundsCompleted >= run.limits.maxFixRounds) {
+    return {
+      stage: "done",
+      note: `已达最大修复轮次（${run.limits.maxFixRounds} 轮），Reviewer 仍有 ${review.findings.length} 条建议未闭环，请查看 findings 人工决定是否继续`,
+    };
+  }
+  const mediumHigh = review.findings.filter((f) => f.severity === "high" || f.severity === "medium").length;
+  return {
+    stage: "fixing",
+    note: `Reviewer 提出 ${mediumHigh} 条需处理意见（共 ${review.findings.length} 条 findings），准备下发 Executor 第 ${run.fixRoundsCompleted + 1} 轮修复`,
+  };
+}

@@ -4,6 +4,9 @@
 @import "./styles/file-explorer.css";
 @import "./styles/app-settings.css";
 @import "./styles/project-rail.css";
+@import "./styles/dispatcher.css";
+@import "./styles/autonomy.css";
+@import "./styles/collab.css";
 
 /* ── Reset ─────────────────────────────────────────────────────── */
 *,

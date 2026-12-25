@@ -1,0 +1,416 @@
+import { describe, expect, test, vi } from "vitest";
+import type { CollabPlan, CollabReview, CollabRunRecord, Project, Task, TaskStatus } from "../types";
+import {
+  buildExecutorPrompt,
+  computeEffectivePassJs,
+  evaluateExecutorTurn,
+  matchProjectMention,
+  recoverInterruptedRun,
+  resolveResumeStage,
+  stripCollabFlags,
+} from "../utils/collabLogic";
+import { CollabRunner, type CollabRunnerCallbacks, type CollabRunnerClock, type CollabRunnerIO } from "../utils/collabRunner";
+
+function makeProject(id: string, name: string): Project {
+  return { id, name, path: `/tmp/${id}`, lastOpenedAt: 1 };
+}
+
+function makeTask(id: string, projectId: string, status: TaskStatus = "running", extra: Partial<Task> = {}): Task {
+  return {
+    id,
+    projectId,
+    name: `任务${id}`,
+    prompt: "原始执行 prompt",
+    agent: "claude",
+    permissionMode: "full_access",
+    status,
+    createdAt: 1,
+    claudeSessionId: `sid-${id}`,
+    claudeSessionPath: `/tmp/sessions/${id}.jsonl`,
+    ...extra,
+  };
+}
+
+function makePlan(subtasks = 0): CollabPlan {
+  return {
+    goal: "完成重构",
+    acceptanceCriteria: ["测试通过", "接口行为不变"],
+    steps: [{ title: "定位改动点", detail: "查看代码", filesHint: "src/auth.ts" }],
+    suggestedSubtasks: Array.from({ length: subtasks }, (_, i) => ({
+      title: `子任务${i + 1}`,
+      prompt: `实现第 ${i + 1} 模块`,
+      filesHint: `src/m${i + 1}`,
+    })),
+    risks: [],
+    modelLabel: "Kimi",
+  };
+}
+
+function mkReview(verdict: string, findings: Array<{ severity: string; issue: string }> = []): CollabReview {
+  return {
+    verdict,
+    effectivePass: verdict === "pass" && findings.every((f) => f.severity === "low"),
+    summary: verdict === "pass" ? "符合验收标准" : "有问题需修复",
+    findings: findings.map((f) => ({ severity: f.severity, issue: f.issue, file: "src/a.ts", suggestion: "补上判断" })),
+    checkedCriteria: [],
+    modelLabel: "ReviewerModel",
+    reviewerModelId: "rev-model",
+    crossModelApplied: true,
+    round: 1,
+    durationMs: 100,
+  };
+}
+
+async function settle(turns = 160) {
+  for (let i = 0; i < turns; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+
+function makeHarness(opts?: { sleepStepMs?: number; completeAfterSleeps?: number; onSleep?: (n: number) => void }) {
+  let nowMs = 1_000_000;
+  let sleepCount = 0;
+  const tasks: Task[] = [];
+  const submittedInputs: Array<{ launchMode: string; prompt: string; name?: string; modelId?: string | null }> = [];
+  const resumedPrompts: string[] = [];
+  const cancelledIds: string[] = [];
+  const savedStages: string[] = [];
+  let seq = 0;
+  const runningStreak = new Map<string, number>();
+  const completeAfterSleeps = opts?.completeAfterSleeps ?? 6;
+
+  const clock: CollabRunnerClock = {
+    now: () => nowMs,
+    sleep: async (ms) => {
+      nowMs += ms + (opts?.sleepStepMs ?? 0);
+      await new Promise((r) => setTimeout(r, 0));
+      sleepCount += 1;
+      for (const t of tasks) {
+        if (t.status === "running") {
+          const streak = (runningStreak.get(t.id) ?? 0) + 1;
+          runningStreak.set(t.id, streak);
+          if (streak >= completeAfterSleeps) {
+            t.status = "awaiting_review";
+          }
+        } else {
+          runningStreak.set(t.id, 0);
+        }
+      }
+      if (opts?.onSleep) opts.onSleep(sleepCount);
+    },
+  };
+
+  const io: CollabRunnerIO = {
+    runPlanner: vi.fn(async () => makePlan()),
+    runReviewer: vi.fn(async () => mkReview("pass")),
+    getSessionUsage: vi.fn(async () => ({ totalTokens: 10_000, contextTokens: 1000, durationSecs: 2 })),
+    saveRun: vi.fn(async (r: CollabRunRecord) => {
+      savedStages.push(`${r.stage}@${r.updatedAt}`);
+    }),
+  };
+
+  const callbacks: CollabRunnerCallbacks = {
+    getTasks: () => tasks,
+    getProjects: () => [makeProject("p1", "Nezha"), makeProject("p2", "量化")],
+    submitNewTask: vi.fn(async (input) => {
+      seq += 1;
+      submittedInputs.push({ launchMode: input.launchMode, prompt: input.prompt, name: input.name, modelId: input.modelId });
+      const t = makeTask(`t_exec_${seq}`, input.projectId, "running", { claudeSessionPath: `/tmp/sessions/t_exec_${seq}.jsonl` });
+      if (input.launchMode === "worktree") t.worktreePath = `/tmp/worktrees/${t.id}`;
+      tasks.push(t);
+      runningStreak.set(t.id, 0);
+      return t.id;
+    }),
+    resumeTaskWithPrompt: vi.fn(async (task, prompt) => {
+      resumedPrompts.push(prompt);
+      task.status = "running";
+      runningStreak.set(task.id, 0);
+      return true;
+    }),
+    cancelTask: vi.fn(async (task) => {
+      cancelledIds.push(task.id);
+      task.status = "interrupted";
+    }),
+  };
+
+  const runner = new CollabRunner(io, callbacks, clock);
+  return { runner, io, callbacks, tasks, submittedInputs, resumedPrompts, cancelledIds, savedStages, advanceTime: (ms: number) => { nowMs += ms; }, getNow: () => nowMs, getSleepCount: () => sleepCount };
+}
+
+const baseStart = {
+  projectId: "p1",
+  objective: "重构登录鉴权模块",
+  originalPrompt: "重构登录鉴权模块 --workflow",
+  difficulty: 4,
+  limits: { maxFixRounds: 1, maxDurationMinutes: 30, maxTotalTokens: 1_000_000 },
+  parallelWorkers: false,
+  allowVerify: false,
+  modelId: "kimi-deep",
+  permissionMode: "full_access",
+};
+
+describe("collabLogic 纯函数边界", () => {
+  test("stripCollabFlags 剥离 /collab 与 --workflow 且保留正文与换行", () => {
+    const r = stripCollabFlags("/collab 重构并发模块 --workflow\n保持 API 兼容");
+    expect(r.hasFlag).toBe(true);
+    expect(r.cleanPrompt).toBe("重构并发模块\n保持 API 兼容");
+    expect(stripCollabFlags("普通需求").hasFlag).toBe(false);
+    // 不是独立 token 时不误删
+    expect(stripCollabFlags("参数为 --workflow-test 的测试").hasFlag).toBe(false);
+  });
+
+  test("matchProjectMention 按 @项目名 匹配项目", () => {
+    const projects = [makeProject("p1", "Nezha"), makeProject("p2", "量化")];
+    expect(matchProjectMention("去 @量化 改一下指标", projects)?.id).toBe("p2");
+    expect(matchProjectMention("去 @不存在 改", projects)).toBeNull();
+  });
+
+  test("evaluateExecutorTurn 忽略 spawn 初始 idle、支持 4s 稳定窗与 45s 宽限、input_required 不完成", () => {
+    const t0 = 10_000;
+    // spawn 1s 就收到 idle：未 sawRunning 且未到 45s 宽限 → 不完成
+    const s1 = evaluateExecutorTurn("idle", { sawRunning: false, nonRunningSinceMs: null }, t0, t0 + 1000);
+    expect(s1.finished).toBe(false);
+    // 见到 running
+    const s2 = evaluateExecutorTurn("running", { sawRunning: s1.sawRunning, nonRunningSinceMs: null }, t0, t0 + 2000);
+    expect(s2.sawRunning).toBe(true);
+    // 转 awaiting_review 开始计时
+    const s3 = evaluateExecutorTurn("awaiting_review", s2, t0, t0 + 8000);
+    expect(s3.finished).toBe(false);
+    expect(s3.nonRunningSinceMs).toBe(t0 + 8000);
+    // 中途 input_required（审批弹窗）不判完成且重置计时
+    const s4 = evaluateExecutorTurn("input_required", s3, t0, t0 + 9000);
+    expect(s4.finished).toBe(false);
+    expect(s4.nonRunningSinceMs).toBeNull();
+    // 再次非运行 3s 未到 4s → 未完成；再过 1.1s → 完成
+    const s5 = evaluateExecutorTurn("idle", { sawRunning: true, nonRunningSinceMs: t0 + 20_000 }, t0, t0 + 23_000);
+    expect(s5.finished).toBe(false);
+    const s6 = evaluateExecutorTurn("idle", s5, t0, t0 + 24_100);
+    expect(s6.finished).toBe(true);
+    // 超过 45s 宽限即便没看到 running 也按稳定窗收尾
+    const s7 = evaluateExecutorTurn("idle", { sawRunning: false, nonRunningSinceMs: t0 + 45_000 }, t0, t0 + 49_100);
+    expect(s7.finished).toBe(true);
+    // failed 立即失败
+    expect(evaluateExecutorTurn("failed", { sawRunning: true, nonRunningSinceMs: null }, t0, t0 + 100).failed).toBe(true);
+  });
+
+  test("computeEffectivePassJs 拦截模型自报 pass 夹带高危 findings", () => {
+    expect(computeEffectivePassJs({ verdict: "pass", findings: [{ severity: "high", issue: "x" }] })).toBe(false);
+    expect(computeEffectivePassJs({ verdict: "pass", findings: [{ severity: "low", issue: "x" }] })).toBe(true);
+  });
+
+  test("重启恢复：活跃阶段转暂停并保留断点阶段；resolveResumeStage 正确解析", () => {
+    const base = makeHarness().runner;
+    void base;
+    const run = makeInitialForTest("executing");
+    const rec = recoverInterruptedRun(run, 5000);
+    expect(rec.stage).toBe("paused_budget");
+    expect(rec.pausedFromStage).toBe("executing");
+    expect(resolveResumeStage(rec)).toBe("executing");
+  });
+});
+
+function makeInitialForTest(stage: string): CollabRunRecord {
+  return {
+    runId: "run_t1",
+    projectId: "p1",
+    objective: "o",
+    originalPrompt: "o",
+    difficulty: 4,
+    stage,
+    statusNote: "",
+    limits: { maxSubtasks: 4, maxFixRounds: 1, maxDurationMinutes: 30, maxTotalTokens: 1_000_000, maxEstimatedCostUsd: 5 },
+    parallelWorkers: false,
+    verifyCommand: null,
+    allowVerify: false,
+    permissionMode: "full_access",
+    modelId: "m",
+    plan: null,
+    executorTaskId: "t_exec",
+    workerTaskIds: [],
+    fixRoundsCompleted: 0,
+    reviews: [],
+    startedAt: 1,
+    updatedAt: 1,
+    stageStartedAt: 1,
+    executorStartedAt: 1,
+    budgetWindowStartedAt: 1,
+    budgetPauseReason: null,
+    pausedFromStage: null,
+    error: null,
+    usedTotalTokens: 0,
+  };
+}
+
+describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => {
+  test("Planner → Executor → Reviewer 需修复 → 修复轮 → Reviewer 通过 → done 全链路", async () => {
+    const h = makeHarness({ completeAfterSleeps: 4 });
+    (h.io.runReviewer as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(mkReview("changes_requested", [{ severity: "medium", issue: "空密码未拦截" }]))
+      .mockResolvedValueOnce(mkReview("pass"));
+
+    const runId = h.runner.startRun(baseStart);
+    await settle();
+    await h.runner.flushPersistence();
+
+    const run = h.runner.getRun(runId)!;
+    expect(run.stage).toBe("done");
+    expect(run.fixRoundsCompleted).toBe(1);
+    expect(run.reviews.length).toBe(2);
+    expect(h.callbacks.resumeTaskWithPrompt).toHaveBeenCalledTimes(1);
+    expect(h.resumedPrompts[0]).toContain("空密码未拦截");
+    expect(h.resumedPrompts[0]).toContain("重构登录鉴权模块");
+    expect(buildExecutorPrompt("需求", makePlan())).toContain("不要执行 git commit");
+    expect(h.savedStages.some((s) => s.startsWith("done@"))).toBe(true);
+  });
+
+  test("模型自报 pass 但含 medium finding 且修复轮上限为 0 时，按未通过收尾注明未闭环", async () => {
+    const h = makeHarness({ completeAfterSleeps: 3 });
+    (h.io.runReviewer as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
+      mkReview("pass", [{ severity: "medium", issue: "错误码不一致" }]),
+    );
+    const runId = h.runner.startRun({ ...baseStart, limits: { maxFixRounds: 0 } });
+    await settle();
+    const run = h.runner.getRun(runId)!;
+    expect(run.stage).toBe("done");
+    expect(run.reviews[0].effectivePass).toBe(false);
+    expect(run.statusNote).toContain("已达最大修复轮次");
+    expect(h.callbacks.resumeTaskWithPrompt).not.toHaveBeenCalled();
+  });
+
+  test("Reviewer 修复前触发 token 预算暂停（不下发修复、不扣修复次数），追加预算继续后完成", async () => {
+    let currentTokens = 50_000;
+    const h = makeHarness({ completeAfterSleeps: 3 });
+    (h.io.getSessionUsage as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
+      totalTokens: currentTokens,
+      contextTokens: 100,
+      durationSecs: 1,
+    }));
+    (h.io.runReviewer as ReturnType<typeof vi.fn>)
+      .mockImplementationOnce(async () => {
+        currentTokens = 250_000; // 首轮 Reviewer 跑完后 token 突破 200k 预算
+        return mkReview("changes_requested", [{ severity: "medium", issue: "需修复A" }]);
+      })
+      .mockImplementationOnce(async () => mkReview("pass"));
+
+    const runId = h.runner.startRun({ ...baseStart, limits: { maxTotalTokens: 200_000, maxFixRounds: 1 } });
+    await settle(120);
+
+    let run = h.runner.getRun(runId)!;
+    expect(run.stage).toBe("paused_budget");
+    expect(run.pausedFromStage).toBe("fixing");
+    expect(run.fixRoundsCompleted).toBe(0);
+    expect(run.reviews.length).toBe(1); // 已完成的第一次 review 保留
+    expect(h.callbacks.resumeTaskWithPrompt).not.toHaveBeenCalled();
+
+    h.runner.resumeRun(runId);
+    await settle();
+    run = h.runner.getRun(runId)!;
+    expect(run.limits.maxTotalTokens).toBeGreaterThan(250_000);
+    expect(run.stage).toBe("done");
+    expect(run.fixRoundsCompleted).toBe(1);
+  });
+
+  test("Planner 失败暂停且不创建 Executor；skipPlanner 恢复后直接执行且不重复调 Planner", async () => {
+    const h = makeHarness({ completeAfterSleeps: 3 });
+    (h.io.runPlanner as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("planner timeout"));
+    const runId = h.runner.startRun(baseStart);
+    await settle(80);
+    expect(h.runner.getRun(runId)!.stage).toBe("paused_budget");
+    expect(h.runner.getRun(runId)!.pausedFromStage).toBe("planning");
+    expect(h.callbacks.submitNewTask).not.toHaveBeenCalled();
+
+    h.runner.resumeRun(runId, { skipPlanner: true });
+    await settle();
+    const run = h.runner.getRun(runId)!;
+    expect(h.io.runPlanner).toHaveBeenCalledTimes(1);
+    expect(run.stage).toBe("done");
+    expect(run.plan).toBeNull();
+    expect(h.submittedInputs[0].prompt).toBe("重构登录鉴权模块");
+  });
+
+  test("Reviewer 故障暂停绝不自动放行也不塞假 review；恢复后重试审查成功", async () => {
+    const h = makeHarness({ completeAfterSleeps: 3 });
+    (h.io.runReviewer as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("reviewer backend 500"));
+    const runId = h.runner.startRun(baseStart);
+    await settle(80);
+    const paused = h.runner.getRun(runId)!;
+    expect(paused.stage).toBe("paused_budget");
+    expect(paused.pausedFromStage).toBe("reviewing");
+    expect(paused.reviews).toHaveLength(0);
+
+    h.runner.resumeRun(runId);
+    await settle();
+    const done = h.runner.getRun(runId)!;
+    expect(done.stage).toBe("done");
+    expect(done.reviews).toHaveLength(1);
+  });
+
+  test("并行 Worker：难度 4 强制关闭；难度 5 顺序建 3 个 worktree 任务并汇总一次审查", async () => {
+    const h4 = makeHarness();
+    const id4 = h4.runner.startRun({ ...baseStart, difficulty: 4, parallelWorkers: true });
+    expect(h4.runner.getRun(id4)!.parallelWorkers).toBe(false);
+    h4.runner.finishRunNow(id4);
+
+    const h5 = makeHarness({ completeAfterSleeps: 4 });
+    (h5.io.runPlanner as ReturnType<typeof vi.fn>).mockResolvedValueOnce(makePlan(3));
+    const runId = h5.runner.startRun({ ...baseStart, difficulty: 5, parallelWorkers: true });
+    await settle();
+
+    const run = h5.runner.getRun(runId)!;
+    expect(run.parallelWorkers).toBe(true);
+    expect(run.workerTaskIds).toHaveLength(3);
+    expect(h5.submittedInputs).toHaveLength(3);
+    expect(h5.submittedInputs.every((i) => i.launchMode === "worktree")).toBe(true);
+    expect(h5.io.runReviewer).toHaveBeenCalledTimes(1);
+    const reviewArgs = (h5.io.runReviewer as ReturnType<typeof vi.fn>).mock.calls[0][0] as { input: { worktreeRoots: string[] } };
+    expect(reviewArgs.input.worktreeRoots).toHaveLength(3);
+    expect(run.stage).toBe("done");
+  });
+
+  test("取消协同后迟到的 Planner 返回被 stale 令牌丢弃，绝不复活运行", async () => {
+    let resolvePlanner: ((p: CollabPlan) => void) | null = null;
+    const h = makeHarness();
+    (h.io.runPlanner as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () => new Promise<CollabPlan>((res) => { resolvePlanner = res; }),
+    );
+    const runId = h.runner.startRun(baseStart);
+    await settle(5);
+    expect(h.runner.getRun(runId)!.stage).toBe("planning");
+
+    await h.runner.cancelRun(runId);
+    expect(h.runner.getRun(runId)!.stage).toBe("cancelled");
+
+    resolvePlanner!(makePlan());
+    await settle(20);
+    const run = h.runner.getRun(runId)!;
+    expect(run.stage).toBe("cancelled");
+    expect(run.plan).toBeNull();
+    expect(h.callbacks.submitNewTask).not.toHaveBeenCalled();
+  });
+
+  test("用户在 Executor 运行时点击保留现场结束：不杀任务、标记 done", async () => {
+    const h = makeHarness({ completeAfterSleeps: 100 });
+    const runId = h.runner.startRun(baseStart);
+    await settle(10);
+    expect(h.tasks.length).toBe(1);
+    expect(h.tasks[0].status).toBe("running");
+
+    h.runner.finishRunNow(runId);
+    await settle(5);
+    expect(h.runner.getRun(runId)!.stage).toBe("done");
+    expect(h.cancelledIds).toHaveLength(0); // 保留现场结束绝不取消任务
+    expect(h.tasks[0].status).toBe("running");
+  });
+
+  test("hydrate 恢复把中断的活跃记录标暂停并持久化，不创建新任务", async () => {
+    const h = makeHarness();
+    const rec = makeInitialForTest("reviewing");
+    rec.runId = "run_interrupted";
+    h.runner.hydrate([rec]);
+    await h.runner.flushPersistence();
+    const r = h.runner.getRun("run_interrupted")!;
+    expect(r.stage).toBe("paused_budget");
+    expect(r.pausedFromStage).toBe("reviewing");
+    expect(h.callbacks.submitNewTask).not.toHaveBeenCalled();
+  });
+});

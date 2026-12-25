@@ -55,6 +55,8 @@ fn activity_epoch() -> &'static Mutex<HashMap<String, u64>> {
 }
 
 fn bump_activity_epoch(task_id: &str) -> u64 {
+    // 任何新的 hook 活动都取消此前 Stop 注册的 worklog 空闲防抖（新事件重置计时）。
+    crate::autonomy::worklog::cancel_idle_timer(task_id);
     let mut epochs = activity_epoch().lock();
     let next = epochs.get(task_id).copied().unwrap_or(0) + 1;
     epochs.insert(task_id.to_string(), next);
@@ -79,6 +81,10 @@ struct HookEvent {
     transcript_path: String,
     #[serde(default)]
     notification_type: String,
+    #[serde(default)]
+    prompt_chars: u64,
+    #[serde(default)]
+    cwd: String,
 }
 
 pub fn start(app: AppHandle) {
@@ -136,18 +142,105 @@ fn run_loop(app: AppHandle) {
                 continue;
             }
             let file = dir.join("events.jsonl");
-            if !file.is_file() {
-                continue;
-            }
             seen.push(file.clone());
-            let offset = *offsets.entry(file.clone()).or_insert(0);
-            if let Some(new_offset) = read_and_dispatch(&app, &file, offset) {
-                offsets.insert(file, new_offset);
+            if file.is_file() {
+                let offset = *offsets.entry(file.clone()).or_insert(0);
+                if let Some(new_offset) = read_and_dispatch(&app, &file, offset) {
+                    offsets.insert(file, new_offset);
+                }
+            }
+
+            // inject-log.jsonl 独立维护 byte offset；目录暂时没有 events.jsonl 也照常扫描。
+            let inject_log = dir.join("inject-log.jsonl");
+            seen.push(inject_log.clone());
+            if inject_log.is_file() {
+                let offset = *offsets.entry(inject_log.clone()).or_insert(0);
+                if let Some((new_offset, records, bad_lines)) = drain_inject_log_file(&inject_log, offset) {
+                    offsets.insert(inject_log, new_offset);
+                    let task_dir_id = dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let mut all_hits: Vec<String> = Vec::new();
+                    for rec in &records {
+                        crate::telemetry::emit(
+                            "rule.injected",
+                            if task_dir_id.is_empty() { None } else { Some(&task_dir_id) },
+                            None,
+                            if rec.session_id.is_empty() { None } else { Some(&rec.session_id) },
+                            "host",
+                            serde_json::json!({ "ruleIds": rec.rule_ids, "chars": rec.chars }),
+                        );
+                        all_hits.extend(rec.rule_ids.iter().cloned());
+                    }
+                    if !all_hits.is_empty() {
+                        std::thread::spawn(move || {
+                            crate::autonomy::rules::record_injected_rule_hits(&all_hits);
+                        });
+                    }
+                    if bad_lines > 0 {
+                        crate::telemetry::emit(
+                            crate::telemetry::catalog::kind::HOOK_ERROR,
+                            if task_dir_id.is_empty() { None } else { Some(&task_dir_id) },
+                            None,
+                            None,
+                            "host",
+                            serde_json::json!({
+                                "event": "inject_log_parse",
+                                "message": format!("{bad_lines} malformed inject-log line(s) skipped"),
+                            }),
+                        );
+                    }
+                }
             }
         }
         // 清理已消失的文件 offset
         offsets.retain(|path, _| seen.iter().any(|p| p == path));
     }
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+struct InjectLogRecord {
+    #[serde(default, rename = "ruleIds")]
+    rule_ids: Vec<String>,
+    #[serde(default)]
+    chars: u64,
+    #[serde(default, rename = "sessionId")]
+    session_id: String,
+}
+
+/// 增量读取 `inject-log.jsonl`（纯 IO 解析，不发事件、不改 stats，便于 temp 文件单测）：
+/// - 按字节找最后一个 `\n`，只消费完整行（UTF-8 多字节尾字节不会被切断）；
+/// - 文件比旧 offset 小（被重建/截断）时从 0 重新读；
+/// - 坏 JSON 行跳过并把 offset 推到该行之后，计入 `bad_lines`。
+fn drain_inject_log_file(path: &PathBuf, offset: u64) -> Option<(u64, Vec<InjectLogRecord>, usize)> {
+    let mut file = fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let start = if size < offset { 0 } else { offset };
+    if size <= start {
+        return Some((start, Vec::new(), 0));
+    }
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let last_nl = bytes.iter().rposition(|b| *b == b'\n')?;
+    let consumed = &bytes[..last_nl];
+    let mut records = Vec::new();
+    let mut bad_lines = 0usize;
+    for line_bytes in consumed.split(|b| *b == b'\n') {
+        if line_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        match std::str::from_utf8(line_bytes) {
+            Ok(s) => match serde_json::from_str::<InjectLogRecord>(s) {
+                Ok(rec) => records.push(rec),
+                Err(_) => bad_lines += 1,
+            },
+            Err(_) => bad_lines += 1,
+        }
+    }
+    Some((start + last_nl as u64 + 1, records, bad_lines))
 }
 
 fn read_and_dispatch(app: &AppHandle, path: &PathBuf, offset: u64) -> Option<u64> {
@@ -162,6 +255,7 @@ fn read_and_dispatch(app: &AppHandle, path: &PathBuf, offset: u64) -> Option<u64
 
     // 仅处理整行(以 \n 结尾的),残行留待下次循环
     let mut last_complete_end = 0usize;
+    let mut bad_lines: u64 = 0;
     for (idx, ch) in buf.char_indices() {
         if ch == '\n' {
             let line = &buf[last_complete_end..idx];
@@ -169,10 +263,24 @@ fn read_and_dispatch(app: &AppHandle, path: &PathBuf, offset: u64) -> Option<u64
             if line.trim().is_empty() {
                 continue;
             }
-            if let Ok(ev) = serde_json::from_str::<HookEvent>(line) {
-                dispatch(app, &ev);
+            match serde_json::from_str::<HookEvent>(line) {
+                Ok(ev) => dispatch(app, &ev),
+                Err(_) => bad_lines += 1,
             }
         }
+    }
+    if bad_lines > 0 {
+        crate::telemetry::emit(
+            crate::telemetry::catalog::kind::HOOK_ERROR,
+            None,
+            None,
+            None,
+            "host",
+            serde_json::json!({
+                "event": "events_jsonl_parse",
+                "message": format!("{bad_lines} malformed hook event line(s) skipped"),
+            }),
+        );
     }
     Some(offset + last_complete_end as u64)
 }
@@ -196,7 +304,19 @@ fn dispatch(app: &AppHandle, ev: &HookEvent) {
         // - UserPromptSubmit:用户提交了下一条 prompt。
         // - PostToolUse:工具执行成功后触发(ask 模式下即审批通过后)。工具审批
         //   不会触发 UserPromptSubmit,必须靠 PostToolUse 才能把 input_required 复位。
-        "UserPromptSubmit" | "PostToolUse" => {
+        "UserPromptSubmit" => {
+            bump_activity_epoch(&ev.task_id);
+            crate::telemetry::emit(
+                crate::telemetry::catalog::kind::TASK_PROMPT_SUBMITTED,
+                Some(&ev.task_id),
+                None,
+                if ev.session_id.is_empty() { None } else { Some(&ev.session_id) },
+                "agent",
+                serde_json::json!({ "chars": ev.prompt_chars }),
+            );
+            emit_active_status(app, ev, "running");
+        }
+        "PostToolUse" => {
             bump_activity_epoch(&ev.task_id);
             emit_active_status(app, ev, "running");
         }
@@ -209,6 +329,11 @@ fn dispatch(app: &AppHandle, ev: &HookEvent) {
         // (即 ask 模式很快的原因)。emit_active_status 的 child_handles 存活守卫确保进程
         // 真正退出后不会误发,真正退出仍交给 PTY exit monitor 覆写为 done/failed。
         "Stop" => handle_stop_after_output_quiet(app, ev),
+        // SessionEnd：会话结束旁路触发 worklog 入队；不改 task-status（进程终态仍由 PTY exit monitor 判定）。
+        "SessionEnd" => {
+            bump_activity_epoch(&ev.task_id);
+            crate::autonomy::worklog::on_session_end(&ev.task_id, &ev.cwd);
+        }
         // SubagentStop(子代理结束)主代理仍在工作,不主动 emit。
         _ => {}
     }
@@ -239,6 +364,8 @@ fn handle_stop_after_output_quiet(app: &AppHandle, ev: &HookEvent) {
             return;
         }
         emit_active_status(&app, &ev, "awaiting_review");
+        // Stop 收尾后注册空闲 worklog 防抖（交互式会话进程未退出，default 600s 无新事件再生成）。
+        crate::autonomy::worklog::on_task_stop_idle(&ev.cwd, &ev.task_id);
     });
 }
 
@@ -310,10 +437,25 @@ pub(crate) fn last_status() -> &'static Mutex<HashMap<String, String>> {
 }
 
 /// 记录一次状态（含后端自己发的 spawn/idle），供退出时判断「是不是在干活时挂的」。
+/// 若相比上次记录的状态发生变化，顺带旁路记一条 telemetry `task.status_changed`。
 pub(crate) fn note_status(task_id: &str, status: &str) {
-    last_status()
+    let prev = last_status()
         .lock()
         .insert(task_id.to_string(), status.to_string());
+    if prev.as_deref() != Some(status) {
+        let mut data = serde_json::json!({ "to": status, "source": "pty" });
+        if let Some(p) = prev {
+            data["from"] = serde_json::json!(p);
+        }
+        crate::telemetry::emit(
+            crate::telemetry::catalog::kind::TASK_STATUS_CHANGED,
+            Some(task_id),
+            None,
+            None,
+            "host",
+            data,
+        );
+    }
 }
 
 /// 仅当任务进程仍存活(本进程持有子进程句柄)且状态相比上次有变化时才广播,
@@ -323,16 +465,28 @@ fn emit_active_status(app: &AppHandle, ev: &HookEvent, status: &str) {
     if !tm.child_handles.lock().contains_key(&ev.task_id) {
         return;
     }
-    {
+    let prev = {
         let mut last = last_status().lock();
         if last.get(&ev.task_id).map(String::as_str) == Some(status) {
             return;
         }
-        last.insert(ev.task_id.clone(), status.to_string());
-    }
+        last.insert(ev.task_id.clone(), status.to_string())
+    };
     let _ = app.emit(
         "task-status",
         serde_json::json!({ "task_id": ev.task_id, "status": status }),
+    );
+    let mut data = serde_json::json!({ "to": status, "source": "hook" });
+    if let Some(p) = prev {
+        data["from"] = serde_json::json!(p);
+    }
+    crate::telemetry::emit(
+        crate::telemetry::catalog::kind::TASK_STATUS_CHANGED,
+        Some(&ev.task_id),
+        None,
+        if ev.session_id.is_empty() { None } else { Some(&ev.session_id) },
+        "host",
+        data,
     );
 }
 
@@ -358,6 +512,8 @@ mod tests {
             session_id: String::new(),
             transcript_path: String::new(),
             notification_type: String::new(),
+            prompt_chars: 0,
+            cwd: String::new(),
         }
     }
 
@@ -410,5 +566,46 @@ mod tests {
     #[test]
     fn stop_with_no_observed_output_can_finish_immediately() {
         assert!(stop_may_be_emitted(None, Duration::ZERO));
+    }
+
+    #[test]
+    fn inject_log_drain_handles_partial_utf8_tail_bad_lines_and_truncation() {
+        let tmp = crate::autonomy::store::test_support::temp_dir("inject-log-drain");
+        let p = tmp.path.join("inject-log.jsonl");
+        let line1 = r#"{"ruleIds":["r_a1"],"chars":42,"sessionId":"s1"}"#;
+        let line_bad = "{broken json";
+        // 第三行是不完整 UTF-8 多字节 + 不完整 JSON（模拟刚写了一半、还没换行）
+        let partial_text = r#"{"ruleIds":["r_中中文"],"chars":10}"#;
+        let mut buf = format!("{line1}\n{line_bad}\n").into_bytes();
+        let partial_bytes = partial_text.as_bytes();
+        buf.extend_from_slice(&partial_bytes[..partial_bytes.len() - 4]);
+        fs::write(&p, &buf).unwrap();
+
+        let (off1, recs1, bad1) = drain_inject_log_file(&p, 0).unwrap();
+        assert_eq!(recs1.len(), 1);
+        assert_eq!(recs1[0].rule_ids, vec!["r_a1".to_string()]);
+        assert_eq!(bad1, 1, "malformed middle line counted and skipped");
+        assert_eq!(off1 as usize, format!("{line1}\n{line_bad}\n").len());
+
+        // 补全第三行 + 追加第四行 → 从上次 offset 增量只读到这两行，不重复读 line1
+        let mut full = buf.clone();
+        full.extend_from_slice(&partial_bytes[partial_bytes.len() - 4..]);
+        full.push(b'\n');
+        let line4 = r#"{"ruleIds":["r_b2"],"chars":8,"sessionId":"s1"}"#;
+        full.extend_from_slice(format!("{line4}\n").as_bytes());
+        fs::write(&p, &full).unwrap();
+
+        let (off2, recs2, bad2) = drain_inject_log_file(&p, off1).unwrap();
+        assert_eq!(bad2, 0);
+        assert_eq!(recs2.len(), 2);
+        assert_eq!(recs2[0].rule_ids, vec!["r_中中文".to_string()], "multi-byte CJK inside JSON not cut");
+        assert_eq!(recs2[1].chars, 8);
+        assert_eq!(off2 as usize, full.len());
+
+        // 外部截断重写更小文件 → offset 自动复位从 0 读取
+        fs::write(&p, format!("{line4}\n")).unwrap();
+        let (off3, recs3, _) = drain_inject_log_file(&p, off2).unwrap();
+        assert_eq!(recs3.len(), 1);
+        assert_eq!(off3 as usize, format!("{line4}\n").len());
     }
 }

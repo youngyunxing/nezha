@@ -35,6 +35,58 @@ fn default_terminal_copy_on_select() -> bool {
     true
 }
 
+fn default_telemetry_enabled() -> bool {
+    true
+}
+
+fn default_telemetry_content_enabled() -> bool {
+    true
+}
+
+fn default_telemetry_retention_days() -> u32 {
+    180
+}
+
+fn default_dispatcher_auto_jump() -> bool {
+    true
+}
+
+fn default_autonomy_worklog_enabled() -> bool {
+    true
+}
+
+fn default_claude_global_hooks() -> bool {
+    true
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_autonomy_worklog_idle_seconds() -> u32 {
+    600
+}
+
+fn default_autonomy_worklog_max_budget_usd() -> f64 {
+    0.5
+}
+
+fn clamp_autonomy_worklog_idle_seconds(value: u32) -> u32 {
+    value.clamp(60, 3600)
+}
+
+fn clamp_autonomy_worklog_budget(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(0.05, 10.0)
+    } else {
+        0.5
+    }
+}
+
+fn clamp_telemetry_retention_days(value: u32) -> u32 {
+    value.clamp(1, 3650)
+}
+
 /// scrollback 必须在 [500, 5000] 之间且为 500 的倍数；越界或非整步则就近 snap。
 fn clamp_terminal_scrollback(value: u32) -> u32 {
     let clamped = value.clamp(500, 5000);
@@ -52,7 +104,7 @@ pub fn get_login_shell_path() -> &'static str {
     crate::platform::login_shell_path()
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct AppSettings {
     #[serde(default)]
     pub claude_path: String,
@@ -71,6 +123,50 @@ pub struct AppSettings {
     /// 用户可在设置里关闭。
     #[serde(default = "default_terminal_copy_on_select")]
     pub terminal_copy_on_select: bool,
+    #[serde(default = "default_telemetry_enabled")]
+    pub telemetry_enabled: bool,
+    #[serde(default = "default_telemetry_content_enabled")]
+    pub telemetry_content_enabled: bool,
+    #[serde(default = "default_telemetry_retention_days")]
+    pub telemetry_retention_days: u32,
+    #[serde(default = "default_dispatcher_auto_jump")]
+    pub dispatcher_auto_jump: bool,
+    #[serde(default = "default_autonomy_worklog_enabled")]
+    pub autonomy_worklog_enabled: bool,
+    #[serde(default = "default_autonomy_worklog_idle_seconds")]
+    pub autonomy_worklog_idle_seconds: u32,
+    #[serde(default = "default_autonomy_worklog_max_budget_usd")]
+    pub autonomy_worklog_max_budget_usd: f64,
+    #[serde(default = "default_claude_global_hooks")]
+    pub claude_global_hooks: bool,
+    #[serde(default = "default_true_flag")]
+    pub autonomy_rule_capture_enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub autonomy_rule_inject_enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub autonomy_rule_native_sync: bool,
+    #[serde(default = "default_true_flag")]
+    pub autonomy_auto_audit_enabled: bool,
+    #[serde(default)]
+    pub autonomy_external_audit_tool: bool,
+    #[serde(default = "default_true_flag")]
+    pub autonomy_auto_install_l1: bool,
+    #[serde(default)]
+    pub autonomy_auto_install_l2: bool,
+    #[serde(default = "default_true_flag")]
+    pub autonomy_auto_generate_skill: bool,
+    #[serde(default = "default_true_flag")]
+    pub autonomy_silent_upgrade_when_audited: bool,
+    #[serde(default)]
+    pub capability_web_search_enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub capability_auto_mount: bool,
+    #[serde(default)]
+    pub capability_strict_mcp: bool,
+    #[serde(default = "default_true_flag")]
+    pub autonomy_doc_sync_enabled: bool,
+    #[serde(default = "default_true_flag")]
+    pub telemetry_weekly_review: bool,
 }
 
 impl Default for AppSettings {
@@ -82,6 +178,28 @@ impl Default for AppSettings {
             claude_force_default_tui: default_claude_force_default_tui(),
             terminal_scrollback: default_terminal_scrollback(),
             terminal_copy_on_select: default_terminal_copy_on_select(),
+            telemetry_enabled: default_telemetry_enabled(),
+            telemetry_content_enabled: default_telemetry_content_enabled(),
+            telemetry_retention_days: default_telemetry_retention_days(),
+            dispatcher_auto_jump: default_dispatcher_auto_jump(),
+            autonomy_worklog_enabled: default_autonomy_worklog_enabled(),
+            autonomy_worklog_idle_seconds: default_autonomy_worklog_idle_seconds(),
+            autonomy_worklog_max_budget_usd: default_autonomy_worklog_max_budget_usd(),
+            claude_global_hooks: default_claude_global_hooks(),
+            autonomy_rule_capture_enabled: default_true_flag(),
+            autonomy_rule_inject_enabled: default_true_flag(),
+            autonomy_rule_native_sync: default_true_flag(),
+            autonomy_auto_audit_enabled: default_true_flag(),
+            autonomy_external_audit_tool: false,
+            autonomy_auto_install_l1: default_true_flag(),
+            autonomy_auto_install_l2: false,
+            autonomy_auto_generate_skill: default_true_flag(),
+            autonomy_silent_upgrade_when_audited: default_true_flag(),
+            capability_web_search_enabled: false,
+            capability_auto_mount: default_true_flag(),
+            capability_strict_mcp: false,
+            autonomy_doc_sync_enabled: default_true_flag(),
+            telemetry_weekly_review: default_true_flag(),
         }
     }
 }
@@ -161,6 +279,28 @@ fn normalize_settings(settings: AppSettings) -> AppSettings {
         claude_force_default_tui: settings.claude_force_default_tui,
         terminal_scrollback: clamp_terminal_scrollback(settings.terminal_scrollback),
         terminal_copy_on_select: settings.terminal_copy_on_select,
+        telemetry_enabled: settings.telemetry_enabled,
+        telemetry_content_enabled: settings.telemetry_content_enabled,
+        telemetry_retention_days: clamp_telemetry_retention_days(settings.telemetry_retention_days),
+        dispatcher_auto_jump: settings.dispatcher_auto_jump,
+        autonomy_worklog_enabled: settings.autonomy_worklog_enabled,
+        autonomy_worklog_idle_seconds: clamp_autonomy_worklog_idle_seconds(settings.autonomy_worklog_idle_seconds),
+        autonomy_worklog_max_budget_usd: clamp_autonomy_worklog_budget(settings.autonomy_worklog_max_budget_usd),
+        claude_global_hooks: settings.claude_global_hooks,
+        autonomy_rule_capture_enabled: settings.autonomy_rule_capture_enabled,
+        autonomy_rule_inject_enabled: settings.autonomy_rule_inject_enabled,
+        autonomy_rule_native_sync: settings.autonomy_rule_native_sync,
+        autonomy_auto_audit_enabled: settings.autonomy_auto_audit_enabled,
+        autonomy_external_audit_tool: settings.autonomy_external_audit_tool,
+        autonomy_auto_install_l1: settings.autonomy_auto_install_l1,
+        autonomy_auto_install_l2: settings.autonomy_auto_install_l2,
+        autonomy_auto_generate_skill: settings.autonomy_auto_generate_skill,
+        autonomy_silent_upgrade_when_audited: settings.autonomy_silent_upgrade_when_audited,
+        capability_web_search_enabled: settings.capability_web_search_enabled,
+        capability_auto_mount: settings.capability_auto_mount,
+        capability_strict_mcp: settings.capability_strict_mcp,
+        autonomy_doc_sync_enabled: settings.autonomy_doc_sync_enabled,
+        telemetry_weekly_review: settings.telemetry_weekly_review,
     }
 }
 
@@ -178,6 +318,28 @@ fn load_settings_unlocked() -> AppSettings {
             claude_force_default_tui: default_claude_force_default_tui(),
             terminal_scrollback: default_terminal_scrollback(),
             terminal_copy_on_select: default_terminal_copy_on_select(),
+            telemetry_enabled: default_telemetry_enabled(),
+            telemetry_content_enabled: default_telemetry_content_enabled(),
+            telemetry_retention_days: default_telemetry_retention_days(),
+            dispatcher_auto_jump: default_dispatcher_auto_jump(),
+            autonomy_worklog_enabled: default_autonomy_worklog_enabled(),
+            autonomy_worklog_idle_seconds: default_autonomy_worklog_idle_seconds(),
+            autonomy_worklog_max_budget_usd: default_autonomy_worklog_max_budget_usd(),
+            claude_global_hooks: default_claude_global_hooks(),
+            autonomy_rule_capture_enabled: default_true_flag(),
+            autonomy_rule_inject_enabled: default_true_flag(),
+            autonomy_rule_native_sync: default_true_flag(),
+            autonomy_auto_audit_enabled: default_true_flag(),
+            autonomy_external_audit_tool: false,
+            autonomy_auto_install_l1: default_true_flag(),
+            autonomy_auto_install_l2: false,
+            autonomy_auto_generate_skill: default_true_flag(),
+            autonomy_silent_upgrade_when_audited: default_true_flag(),
+            capability_web_search_enabled: false,
+            capability_auto_mount: default_true_flag(),
+            capability_strict_mcp: false,
+            autonomy_doc_sync_enabled: default_true_flag(),
+            telemetry_weekly_review: default_true_flag(),
         });
         if let Ok(dir) = nezha_dir() {
             let _ = fs::create_dir_all(&dir);
@@ -445,4 +607,317 @@ pub async fn get_system_fonts() -> Vec<String> {
     })
     .await
     .unwrap_or_default()
+}
+
+/// 自主/遥测设置的白名单 patch（后续 Step 6–8 在此结构里追加 `autonomy_*` 可选字段）。
+/// 前端 `invoke` 传 camelCase 字段名（如 `{ telemetryEnabled: false }`）。
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AutonomySettingsPatch {
+    pub telemetry_enabled: Option<bool>,
+    pub telemetry_content_enabled: Option<bool>,
+    pub telemetry_retention_days: Option<u32>,
+    pub dispatcher_auto_jump: Option<bool>,
+    pub autonomy_worklog_enabled: Option<bool>,
+    pub autonomy_worklog_idle_seconds: Option<u32>,
+    pub autonomy_worklog_max_budget_usd: Option<f64>,
+    pub claude_global_hooks: Option<bool>,
+    pub autonomy_rule_capture_enabled: Option<bool>,
+    pub autonomy_rule_inject_enabled: Option<bool>,
+    pub autonomy_rule_native_sync: Option<bool>,
+    pub autonomy_auto_audit_enabled: Option<bool>,
+    pub autonomy_external_audit_tool: Option<bool>,
+    pub autonomy_auto_install_l1: Option<bool>,
+    pub autonomy_auto_install_l2: Option<bool>,
+    pub autonomy_auto_generate_skill: Option<bool>,
+    pub autonomy_silent_upgrade_when_audited: Option<bool>,
+    pub capability_web_search_enabled: Option<bool>,
+    pub capability_auto_mount: Option<bool>,
+    pub capability_strict_mcp: Option<bool>,
+    pub autonomy_doc_sync_enabled: Option<bool>,
+    pub telemetry_weekly_review: Option<bool>,
+}
+
+pub(crate) fn apply_autonomy_patch(settings: &mut AppSettings, patch: &AutonomySettingsPatch) {
+    if let Some(v) = patch.telemetry_enabled {
+        settings.telemetry_enabled = v;
+    }
+    if let Some(v) = patch.telemetry_content_enabled {
+        settings.telemetry_content_enabled = v;
+    }
+    if let Some(v) = patch.telemetry_retention_days {
+        settings.telemetry_retention_days = clamp_telemetry_retention_days(v);
+    }
+    if let Some(v) = patch.dispatcher_auto_jump {
+        settings.dispatcher_auto_jump = v;
+    }
+    if let Some(v) = patch.autonomy_worklog_enabled {
+        settings.autonomy_worklog_enabled = v;
+    }
+    if let Some(v) = patch.autonomy_worklog_idle_seconds {
+        settings.autonomy_worklog_idle_seconds = clamp_autonomy_worklog_idle_seconds(v);
+    }
+    if let Some(v) = patch.autonomy_worklog_max_budget_usd {
+        settings.autonomy_worklog_max_budget_usd = clamp_autonomy_worklog_budget(v);
+    }
+    if let Some(v) = patch.claude_global_hooks {
+        settings.claude_global_hooks = v;
+    }
+    if let Some(v) = patch.autonomy_rule_capture_enabled {
+        settings.autonomy_rule_capture_enabled = v;
+    }
+    if let Some(v) = patch.autonomy_rule_inject_enabled {
+        settings.autonomy_rule_inject_enabled = v;
+    }
+    if let Some(v) = patch.autonomy_rule_native_sync {
+        settings.autonomy_rule_native_sync = v;
+    }
+    if let Some(v) = patch.autonomy_auto_audit_enabled {
+        settings.autonomy_auto_audit_enabled = v;
+    }
+    if let Some(v) = patch.autonomy_external_audit_tool {
+        settings.autonomy_external_audit_tool = v;
+    }
+    if let Some(v) = patch.autonomy_auto_install_l1 {
+        settings.autonomy_auto_install_l1 = v;
+    }
+    if let Some(v) = patch.autonomy_auto_install_l2 {
+        settings.autonomy_auto_install_l2 = v;
+    }
+    if let Some(v) = patch.autonomy_auto_generate_skill {
+        settings.autonomy_auto_generate_skill = v;
+    }
+    if let Some(v) = patch.autonomy_silent_upgrade_when_audited {
+        settings.autonomy_silent_upgrade_when_audited = v;
+    }
+    if let Some(v) = patch.capability_web_search_enabled {
+        settings.capability_web_search_enabled = v;
+    }
+    if let Some(v) = patch.capability_auto_mount {
+        settings.capability_auto_mount = v;
+    }
+    if let Some(v) = patch.capability_strict_mcp {
+        settings.capability_strict_mcp = v;
+    }
+    if let Some(v) = patch.autonomy_doc_sync_enabled {
+        settings.autonomy_doc_sync_enabled = v;
+    }
+    if let Some(v) = patch.telemetry_weekly_review {
+        settings.telemetry_weekly_review = v;
+    }
+}
+
+#[tauri::command]
+pub async fn save_autonomy_settings(
+    patch: AutonomySettingsPatch,
+) -> Result<AppSettings, String> {
+    tokio::task::spawn_blocking(move || {
+        let (normalized, old) = {
+            let _guard = settings_lock().lock();
+            let mut settings = load_settings_unlocked();
+            let old = settings.clone();
+            apply_autonomy_patch(&mut settings, &patch);
+
+            let dir = nezha_dir()?;
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let path = settings_path()?;
+            let normalized = normalize_settings(settings);
+            let raw = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
+            atomic_write(&path, &raw)?;
+            (normalized, old)
+        };
+        crate::telemetry::refresh_flags(&normalized);
+        if old.claude_global_hooks != normalized.claude_global_hooks {
+            // true → 注入全局 `_nezha_managed` hooks；false → 从全局精确 uninject，仅保留 Nezha `--settings` 通道。
+            let _ = crate::hooks::ensure_installed();
+            crate::hooks::regenerate_claude_settings()?;
+        }
+        if old.autonomy_rule_inject_enabled != normalized.autonomy_rule_inject_enabled
+            || old.autonomy_rule_native_sync != normalized.autonomy_rule_native_sync
+        {
+            crate::autonomy::rules::schedule_rebuild_all();
+        }
+        Ok::<AppSettings, String>(normalized)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod telemetry_settings_tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_json_without_new_fields_uses_defaults() {
+        let full = serde_json::to_value(AppSettings::default()).unwrap();
+        let mut obj = full.as_object().unwrap().clone();
+        obj.remove("telemetry_enabled");
+        obj.remove("telemetry_content_enabled");
+        obj.remove("telemetry_retention_days");
+        let parsed: AppSettings =
+            serde_json::from_value(serde_json::Value::Object(obj)).unwrap();
+        assert!(parsed.telemetry_enabled);
+        assert!(parsed.telemetry_content_enabled);
+        assert_eq!(parsed.telemetry_retention_days, 180);
+        assert_eq!(parsed.send_shortcut, default_send_shortcut());
+    }
+
+    #[test]
+    fn patch_only_changes_specified_fields_and_preserves_rest() {
+        let mut s = AppSettings {
+            claude_path: "/custom/bin/claude".to_string(),
+            send_shortcut: "enter".to_string(),
+            terminal_scrollback: 2000,
+            terminal_copy_on_select: false,
+            ..Default::default()
+        };
+        let patch: AutonomySettingsPatch = serde_json::from_value(serde_json::json!({
+            "telemetryEnabled": false,
+            "telemetryRetentionDays": 45
+        }))
+        .unwrap();
+        apply_autonomy_patch(&mut s, &patch);
+        assert!(!s.telemetry_enabled);
+        assert_eq!(s.telemetry_retention_days, 45);
+        assert!(s.telemetry_content_enabled, "unspecified field must not change");
+        assert_eq!(s.claude_path, "/custom/bin/claude");
+        assert_eq!(s.send_shortcut, "enter");
+        assert_eq!(s.terminal_scrollback, 2000);
+        assert!(!s.terminal_copy_on_select);
+
+        let roundtrip: AppSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(roundtrip, s, "serde roundtrip preserves all fields");
+
+        apply_autonomy_patch(
+            &mut s,
+            &AutonomySettingsPatch {
+                telemetry_retention_days: Some(0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(s.telemetry_retention_days, 1, "retention days clamped to >=1");
+    }
+
+    #[test]
+    fn dispatcher_auto_jump_defaults_true_and_patch_roundtrips() {
+        let mut s = AppSettings::default();
+        assert!(s.dispatcher_auto_jump);
+        apply_autonomy_patch(
+            &mut s,
+            &AutonomySettingsPatch {
+                dispatcher_auto_jump: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!s.dispatcher_auto_jump);
+        let restored: AppSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(!restored.dispatcher_auto_jump);
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.dispatcher_auto_jump, "missing field defaults to true");
+    }
+
+    #[test]
+    fn worklog_settings_defaults_and_patch_clamps() {
+        let mut s = AppSettings::default();
+        assert!(s.autonomy_worklog_enabled);
+        assert_eq!(s.autonomy_worklog_idle_seconds, 600);
+        assert!((s.autonomy_worklog_max_budget_usd - 0.5).abs() < f64::EPSILON);
+        apply_autonomy_patch(
+            &mut s,
+            &AutonomySettingsPatch {
+                autonomy_worklog_enabled: Some(false),
+                autonomy_worklog_idle_seconds: Some(10),
+                autonomy_worklog_max_budget_usd: Some(99.0),
+                ..Default::default()
+            },
+        );
+        assert!(!s.autonomy_worklog_enabled);
+        assert_eq!(s.autonomy_worklog_idle_seconds, 60, "idle seconds clamped to >=60");
+        assert!((s.autonomy_worklog_max_budget_usd - 10.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn rule_and_global_hook_switches_default_true_and_patchable() {
+        let mut s = AppSettings::default();
+        assert!(s.claude_global_hooks && s.autonomy_rule_capture_enabled && s.autonomy_rule_inject_enabled && s.autonomy_rule_native_sync);
+        apply_autonomy_patch(
+            &mut s,
+            &AutonomySettingsPatch {
+                claude_global_hooks: Some(false),
+                autonomy_rule_capture_enabled: Some(false),
+                autonomy_rule_inject_enabled: Some(false),
+                autonomy_rule_native_sync: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!s.claude_global_hooks && !s.autonomy_rule_capture_enabled && !s.autonomy_rule_inject_enabled && !s.autonomy_rule_native_sync);
+        // 其他设置（如 worklog）不受这次 patch 影响
+        assert!(s.autonomy_worklog_enabled);
+    }
+
+    #[test]
+    fn capability_audit_switches_defaults_and_patch() {
+        let mut s = AppSettings::default();
+        assert!(s.autonomy_auto_audit_enabled, "auto audit enabled by default");
+        assert!(!s.autonomy_external_audit_tool, "external aig-mcp-scan tool off by default (no key dependency)");
+        apply_autonomy_patch(
+            &mut s,
+            &AutonomySettingsPatch {
+                autonomy_auto_audit_enabled: Some(false),
+                autonomy_external_audit_tool: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(!s.autonomy_auto_audit_enabled && s.autonomy_external_audit_tool);
+    }
+
+    #[test]
+    fn step11_capability_loop_switches_defaults_and_patch() {
+        let mut s = AppSettings::default();
+        assert!(s.autonomy_auto_install_l1 && s.autonomy_auto_generate_skill && s.autonomy_silent_upgrade_when_audited && s.capability_auto_mount);
+        assert!(!s.autonomy_auto_install_l2 && !s.capability_web_search_enabled && !s.capability_strict_mcp);
+        apply_autonomy_patch(
+            &mut s,
+            &AutonomySettingsPatch {
+                autonomy_auto_install_l2: Some(true),
+                capability_strict_mcp: Some(true),
+                capability_auto_mount: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(s.autonomy_auto_install_l2 && s.capability_strict_mcp);
+        assert!(!s.capability_auto_mount);
+    }
+}
+
+#[cfg(test)]
+mod step12_settings_tests {
+    use super::*;
+
+    #[test]
+    fn step12_doc_sync_and_weekly_review_defaults_and_patch() {
+        let s = AppSettings::default();
+        assert!(s.autonomy_doc_sync_enabled && s.telemetry_weekly_review);
+        let raw = serde_json::to_value(&s).unwrap();
+        assert_eq!(raw["autonomy_doc_sync_enabled"], true);
+        assert_eq!(raw["telemetry_weekly_review"], true);
+
+        // 老 JSON 缺字段反序列化后走 serde default true
+        let mut v = raw.clone();
+        v.as_object_mut().unwrap().remove("autonomy_doc_sync_enabled");
+        v.as_object_mut().unwrap().remove("telemetry_weekly_review");
+        let parsed: AppSettings = serde_json::from_value(v).unwrap();
+        assert!(parsed.autonomy_doc_sync_enabled && parsed.telemetry_weekly_review);
+
+        let mut patched = s.clone();
+        apply_autonomy_patch(&mut patched, &AutonomySettingsPatch {
+            autonomy_doc_sync_enabled: Some(false),
+            telemetry_weekly_review: Some(false),
+            ..Default::default()
+        });
+        assert!(!patched.autonomy_doc_sync_enabled && !patched.telemetry_weekly_review);
+        let norm = normalize_settings(patched);
+        assert!(!norm.autonomy_doc_sync_enabled && !norm.telemetry_weekly_review);
+    }
 }

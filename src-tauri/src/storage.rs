@@ -105,6 +105,10 @@ pub struct Task {
     pub additions: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deletions: Option<i32>,
+    #[serde(rename = "modelId", default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(rename = "modelTier", default, skip_serializing_if = "Option::is_none")]
+    pub model_tier: Option<String>,
 }
 
 // ── Path helpers ─────────────────────────────────────────────────────────────
@@ -407,6 +411,42 @@ mod tests {
             dto, frontend,
             "storage::Task 的字段必须与 types.ts 的 Task 一一对应"
         );
+    }
+
+    #[test]
+    fn task_round_trip_keeps_model_fields_and_defaults_old_tasks_to_none() {
+        let full = serde_json::json!({
+            "id": "t1",
+            "projectId": "p1",
+            "prompt": "修 bug",
+            "agent": "claude",
+            "permissionMode": "ask",
+            "status": "idle",
+            "createdAt": 1700000000000i64,
+            "modelId": "ccs-claude-kimi--k3.2-flash",
+            "modelTier": "deep"
+        });
+        let task: Task = serde_json::from_value(full).unwrap();
+        assert_eq!(task.model_id.as_deref(), Some("ccs-claude-kimi--k3.2-flash"));
+        assert_eq!(task.model_tier.as_deref(), Some("deep"));
+        let round = serde_json::to_value(&task).unwrap();
+        assert_eq!(round["modelId"], "ccs-claude-kimi--k3.2-flash");
+        assert_eq!(round["modelTier"], "deep");
+
+        let old_without_model = serde_json::json!({
+            "id": "t-old",
+            "projectId": "p1",
+            "prompt": "旧任务",
+            "agent": "claude",
+            "permissionMode": "ask",
+            "status": "done",
+            "createdAt": 1700000000000i64
+        });
+        let old_task: Task = serde_json::from_value(old_without_model).unwrap();
+        assert_eq!(old_task.model_id, None);
+        assert_eq!(old_task.model_tier, None);
+        let ser_old = serde_json::to_value(&old_task).unwrap();
+        assert!(ser_old.get("modelId").is_none());
     }
 
     #[test]

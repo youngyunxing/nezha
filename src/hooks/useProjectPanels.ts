@@ -7,7 +7,7 @@ import {
   saveTabColorOverrides,
 } from "../mainTabs";
 
-type RightPanel = "files" | "git-changes" | "git-history" | null;
+type RightPanel = "files" | "git-changes" | "git-history" | "autonomy" | null;
 
 type OpenFileTab = { path: string; name: string };
 
@@ -53,8 +53,11 @@ export function useProjectPanels(options?: {
   rightPanelWidthRef.current = rightPanelWidth;
 
   const handleTogglePanel = useCallback((panel: Exclude<RightPanel, null>) => {
+    if (rightPanel !== panel && panel === "autonomy") {
+      setRightPanelWidth((w) => (w < 380 ? 400 : w));
+    }
     setRightPanel((prev) => (prev === panel ? null : panel));
-  }, []);
+  }, [rightPanel]);
 
   /** 打开文件 = 在会话标签右边追加一个标签并切过去；已有会话不会被顶掉。 */
   const handleFileSelect = useCallback((path: string, name: string) => {

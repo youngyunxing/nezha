@@ -5,6 +5,7 @@ import { dialogs } from "./dialogs";
 import { font } from "./font";
 import { gitDiff } from "./git-diff";
 import { layout } from "./layout";
+import { modelRouting } from "./model-routing";
 import { panels } from "./panels";
 import { task } from "./task";
 import { terminal } from "./terminal";
@@ -16,10 +17,11 @@ const s = {
   ...dialogs,
   ...task,
   ...gitDiff,
+  ...modelRouting,
   ...common,
   ...font,
 } satisfies Record<string, React.CSSProperties>;
 
 export default s;
 
-export { common, dialogs, font, gitDiff, layout, panels, task, terminal };
+export { common, dialogs, font, gitDiff, layout, modelRouting, panels, task, terminal };

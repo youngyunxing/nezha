@@ -5,6 +5,7 @@ import type { Task } from "../../types";
 import { StatusIcon } from "../StatusIcon";
 import { useI18n } from "../../i18n";
 import s from "../../styles";
+import { taskModelLabel } from "../../utils/modelSelection";
 import claudeLogo from "../../assets/claude.svg";
 
 
@@ -89,6 +90,7 @@ export const TaskListItem = memo(
     }, [renaming]);
     const displayTitle = task.name ?? task.prompt;
     const hintKey = statusHintKey(task, selected);
+    const modelLabel = taskModelLabel(task);
 
     const submitRename = (value: string) => {
       if (renameDoneRef.current) return;
@@ -142,6 +144,11 @@ export const TaskListItem = memo(
           )}
           <div style={s.taskCardSub} title={hintKey ? t(hintKey) : undefined}>
             {t(statusLabelKey(task, selected))}
+            {modelLabel && (
+              <span style={s.mrTaskModelBadge} title={task.modelId ?? modelLabel}>
+                {modelLabel}
+              </span>
+            )}
             {task.status === "done" &&
               task.worktreePath &&
               task.baseBranch &&

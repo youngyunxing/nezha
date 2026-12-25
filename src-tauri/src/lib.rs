@@ -6,16 +6,23 @@ use std::sync::Arc;
 mod agent_assist;
 mod analytics;
 mod app_settings;
+mod autonomy;
+mod capability;
+mod collab;
 mod config;
+mod dispatcher;
 mod event_watcher;
 mod fs;
 mod fs_watcher;
+mod feishu;
 mod git;
 mod hooks;
+mod model_provider;
 mod platform;
 mod pty;
 mod session;
 mod storage;
+mod telemetry;
 
 use session::ClaudeSessionInfo;
 
@@ -138,6 +145,8 @@ pub fn run() {
 
     builder
         .setup(|app| {
+            // 遥测后台写线程需在 event_watcher 之前初始化，避免漏掉启动初期的状态事件。
+            crate::telemetry::init();
             // 后台预热 login shell 环境，避免第一次启动任务时阻塞
             std::thread::spawn(|| {
                 crate::app_settings::get_login_shell_path();
@@ -155,6 +164,9 @@ pub fn run() {
             crate::event_watcher::start(app.handle().clone());
             // 文件树的 fs 事件监听(watch_dir/unwatch_dir 的托管状态与防抖线程)
             crate::fs_watcher::init(app);
+            // 自主后台作业队列（worklog 等）单消费者启动；失败不阻塞主界面。
+            crate::autonomy::init();
+            crate::feishu::init(app.handle().clone());
             Ok(())
         })
         .manage(TaskManager {
@@ -257,6 +269,79 @@ pub fn run() {
             app_settings::detect_agent_paths,
             app_settings::detect_agent_versions_for_settings,
             app_settings::get_system_fonts,
+            app_settings::save_autonomy_settings,
+            model_provider::models_get_state,
+            model_provider::models_save,
+            model_provider::models_add_manual,
+            model_provider::models_remove_manual,
+            model_provider::models_probe_model,
+            model_provider::models_evaluate_difficulty,
+            dispatcher::dispatcher_decide,
+            dispatcher::dispatcher_recent,
+            dispatcher::dispatcher_feedback,
+            dispatcher::dispatcher_record_execution,
+            telemetry::telemetry_record_ui,
+            telemetry::telemetry_query,
+            telemetry::telemetry_rollup_daily,
+            telemetry::telemetry_clear,
+            telemetry::insights::telemetry_get_insights,
+            telemetry::insights::telemetry_run_review,
+            telemetry::insights::telemetry_list_proposals,
+            telemetry::insights::telemetry_set_proposal_status,
+            telemetry::insights::telemetry_export,
+            autonomy::jobs::autonomy_list_jobs,
+            autonomy::docs::autonomy_list_doc_targets,
+            autonomy::docs::autonomy_set_doc_target,
+            autonomy::docs::autonomy_run_doc_update_now,
+            autonomy::docs::autonomy_list_doc_backups,
+            autonomy::docs::autonomy_restore_doc_backup,
+            autonomy::docs::autonomy_drift_scan,
+            autonomy::worklog::autonomy_list_worklogs,
+            autonomy::worklog::autonomy_get_worklog,
+            autonomy::worklog::autonomy_run_worklog_now,
+            autonomy::error_sig::autonomy_list_errors,
+            autonomy::rules::autonomy_get_overview,
+            autonomy::rules::autonomy_list_rules,
+            autonomy::rules::autonomy_create_rule,
+            autonomy::rules::autonomy_update_rule,
+            autonomy::rules::autonomy_set_rule_status,
+            autonomy::rules::autonomy_rollback_rule,
+            autonomy::rules::autonomy_list_rule_history,
+            autonomy::rules::autonomy_resolve_claude_md_conflict,
+            capability::catalog::capability_scan_local,
+            capability::catalog::capability_audit_local_item,
+            capability::audit::capability_audit_path,
+            capability::audit::capability_list_audits,
+            capability::discover::capability_discover,
+            capability::discover::capability_discover_clear_cache,
+            capability::install::capability_list_installed,
+            capability::install::capability_prepare_install,
+            capability::install::capability_confirm_install,
+            capability::install::capability_discard_staging,
+            capability::install::capability_health_check,
+            capability::install::capability_pin_to_project,
+            capability::install::capability_unpin_from_project,
+            capability::install::capability_rollback,
+            capability::install::capability_uninstall,
+            capability::install::capability_check_upgrade,
+            capability::bindings::capability_prepare_task_launch,
+            capability::generate::capability_generate_skill,
+            collab::collab_get_config,
+            collab::collab_run_planner,
+            collab::collab_run_reviewer,
+            collab::collab_get_session_usage,
+            collab::collab_save_run,
+            collab::collab_check_budget,
+            collab::collab_list_runs,
+            feishu::feishu_get_config,
+            feishu::feishu_save_config,
+            feishu::feishu_connect,
+            feishu::feishu_disconnect,
+            feishu::feishu_test_connection,
+            feishu::feishu_report_execution,
+            feishu::feishu_list_bindings,
+            feishu::feishu_unbind,
+            feishu::feishu_list_activity,
             hooks::get_hook_status,
             hooks::get_hook_readiness,
             hooks::install_hooks,
@@ -275,7 +360,58 @@ pub fn run() {
             // 父进程退出不会带走它们——不清理就会留下孤儿 claude 继续占用
             // CPU 和 API 额度。
             if let tauri::RunEvent::Exit = event {
+                crate::feishu::shutdown();
                 app_handle.state::<TaskManager>().kill_all_children();
+                crate::telemetry::flush_and_shutdown(std::time::Duration::from_secs(2));
             }
         });
+}
+
+#[cfg(test)]
+mod brand_guardrail_tests {
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn brand_display_name_changed_but_identifiers_and_data_dir_untouched() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json valid json");
+        assert_eq!(conf["productName"].as_str(), Some("分流"), "productName should be 分流");
+        assert_eq!(conf["app"]["windows"][0]["title"].as_str(), Some("分流"), "window title should be 分流");
+        assert_eq!(
+            conf["identifier"].as_str(),
+            Some("com.hanshutx.nezha"),
+            "bundle identifier must never change (TCC/Keychain identity guardrail)"
+        );
+
+        // bundle.icon 保持 PNG 列表（避开 ~/Downloads 下 .icns 复制 EPERM 已知坑）
+        let icons = conf["bundle"]["icon"].as_array().unwrap();
+        assert!(icons.iter().all(|v| v.as_str().unwrap_or("").ends_with(".png")));
+
+        // crate 名与 lib 名不改
+        let cargo_toml = include_str!("../Cargo.toml");
+        assert!(cargo_toml.contains("name = \"nezha\""));
+        assert!(cargo_toml.contains("name = \"nezha_lib\""));
+
+        // ~/.nezha 数据目录路径前缀硬编码未改
+        let feishu_dir = crate::feishu::config::feishu_dir_in(Path::new("/tmp/brand-test-home"));
+        assert_eq!(
+            feishu_dir,
+            PathBuf::from("/tmp/brand-test-home/.nezha/channels/feishu"),
+            "data root must stay .nezha not renamed brand folder"
+        );
+    }
+
+    #[test]
+    fn direction_a_icon_assets_exist_and_are_used() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for f in ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.png", "icons/icon.icns"] {
+            let p = manifest_dir.join(f);
+            let len = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            assert!(len > 500, "icon asset {f} must exist and be non-trivial (got {len} bytes)");
+        }
+        let public_svg = include_str!("../../public/fenliu-logo.svg");
+        assert!(public_svg.contains("<svg") && public_svg.contains("#2D67F2"), "brand svg should be Concept A master artwork");
+        let internal_asset = include_str!("../../src/assets/fenliu-logo.svg");
+        assert_eq!(public_svg.trim(), internal_asset.trim(), "public favicon and in-app logo use the same master svg");
+    }
 }

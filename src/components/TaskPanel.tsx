@@ -3,6 +3,7 @@ import { Pencil, Plus, Search, Terminal } from "lucide-react";
 import type { LocalClaudeSession, Project, Task, TaskDisplayWindow } from "../types";
 import { ProjectAvatar } from "./ProjectAvatar";
 import { TaskList } from "./task-panel/TaskList";
+import { DispatcherEntryButton } from "./dispatcher/DispatcherEntryButton";
 import { useI18n } from "../i18n";
 import claudeLogo from "../assets/claude.svg";
 
@@ -34,6 +35,7 @@ export function TaskPanel({
   onRenamingTaskIdChange,
   taskDisplayWindow,
   onTaskDisplayWindowChange,
+  onOpenDispatcher,
 }: {
   project: Project;
   tasks: Task[];
@@ -67,6 +69,8 @@ export function TaskPanel({
   onRenamingTaskIdChange: (id: string | null) => void;
   taskDisplayWindow: TaskDisplayWindow;
   onTaskDisplayWindowChange: (window: TaskDisplayWindow) => void;
+  /** 打开全局统一入口（总台） */
+  onOpenDispatcher?: () => void;
 }) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -91,6 +95,8 @@ export function TaskPanel({
           onChange={(e) => setQuery(e.target.value)}
         />
       </div>
+
+      {onOpenDispatcher && <DispatcherEntryButton onClick={onOpenDispatcher} />}
 
       {/* New Task row */}
       <button
