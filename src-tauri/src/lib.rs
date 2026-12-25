@@ -261,6 +261,8 @@ pub fn run() {
             session::read_session_messages,
             session::read_session_replay,
             session_archive::session_archive_status,
+            session_archive::session_archive_set_pin,
+            session_archive::session_archive_get_info,
             session::search_session_texts,
             session::list_local_claude_sessions,
             session::session_file_size,

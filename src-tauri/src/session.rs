@@ -364,6 +364,96 @@ pub async fn read_session_messages(session_path: String) -> Result<Vec<SessionMe
         .map_err(|e| format!("read_session_messages panicked: {e}"))?
 }
 
+pub(crate) struct SessionArchiveStats {
+    pub user_turns: usize,
+    pub total_text_chars: usize,
+    pub longest_assistant_chars: usize,
+    pub write_edit_calls: usize,
+    pub research_keyword_hits: usize,
+    pub first_user_excerpt: String,
+}
+
+/// 供归档价值评估：用底层 `parse_claude_session` 一次解析（已排除 tool_result 与 isMeta，只算真人发言），
+/// 统计真实提问轮次、纯文本体量、最长回复、写文件次数与研究类关键词命中数（纯本地、0 token）。
+pub(crate) fn session_stats_for_archive(path: &Path) -> Option<SessionArchiveStats> {
+    let file = File::open(path).ok()?;
+    let lines = BufReader::new(file).lines().map_while(Result::ok);
+    let msgs = parse_claude_session(lines);
+    let keywords = [
+        "调研", "研究", "评估", "方案", "设计", "架构", "策略", "回测", "因子", "原理", "复盘", "可行性",
+        "实验", "对比", "优化方案", "深度", "根因", "排障", "算法", "机制", "为什么",
+        "research", "evaluate", "architecture", "design", "backtest", "analysis",
+    ];
+    let mut hit_set = std::collections::HashSet::new();
+    let mut user_turns = 0usize;
+    let mut total_text_chars = 0usize;
+    let mut longest_assistant_chars = 0usize;
+    let mut write_edit_calls = 0usize;
+    let mut first_user_excerpt = String::new();
+
+    for m in &msgs {
+        if m.role == "user" {
+            let mut turn_text = String::new();
+            for part in &m.content {
+                if let SessionContent::Text { text } = part {
+                    if !text.trim().is_empty() {
+                        let tx = text.trim();
+                        if !(tx.starts_with("<command-name>") || tx.starts_with("<local-command-stdout>") || tx.starts_with("<local-command-caveat>")) {
+                            total_text_chars += tx.chars().count();
+                            turn_text.push_str(tx);
+                        }
+                        if first_user_excerpt.is_empty() {
+                            first_user_excerpt = text.trim().chars().take(120).collect();
+                        }
+                    }
+                }
+            }
+            let trimmed_turn = turn_text.trim();
+            let is_slash_wrapper = trimmed_turn.starts_with("<command-name>")
+                || trimmed_turn.starts_with("<local-command-stdout>")
+                || trimmed_turn.starts_with("<local-command-caveat>");
+            if !trimmed_turn.is_empty() && !is_slash_wrapper {
+                user_turns += 1;
+                let lower = turn_text.to_lowercase();
+                for kw in &keywords {
+                    if lower.contains(&kw.to_lowercase()) {
+                        hit_set.insert(*kw);
+                    }
+                }
+            }
+        } else {
+            for part in &m.content {
+                match part {
+                    SessionContent::Text { text } => {
+                        let chars = text.trim().chars().count();
+                        total_text_chars += chars;
+                        if chars > longest_assistant_chars {
+                            longest_assistant_chars = chars;
+                        }
+                    }
+                    SessionContent::ToolUse { name, .. } => {
+                        if matches!(name.as_str(), "Write" | "Edit" | "MultiEdit" | "NotebookEdit") {
+                            write_edit_calls += 1;
+                        }
+                    }
+                    SessionContent::Thinking { .. } => {}
+                }
+            }
+        }
+    }
+    if msgs.is_empty() {
+        return None;
+    }
+    Some(SessionArchiveStats {
+        user_turns,
+        total_text_chars,
+        longest_assistant_chars,
+        write_edit_calls,
+        research_keyword_hits: hit_set.len(),
+        first_user_excerpt,
+    })
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionReplayOut {

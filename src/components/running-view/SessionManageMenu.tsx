@@ -1,9 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type React from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { invoke } from "@tauri-apps/api/core";
 import {
   ArrowRightLeft,
+  Bookmark,
+  BookmarkCheck,
   ChevronLeft,
   ClipboardCopy,
   Download,
@@ -58,6 +60,24 @@ export function SessionManageMenu({
   const [busy, setBusy] = useState(false);
   // 打开菜单瞬间快照当前选区：Popover 打开后焦点切换可能导致 window.getSelection() 塌陷，快照保证点「复制选中」拿到原文
   const [selectedSnapshot, setSelectedSnapshot] = useState("");
+  const [archiveInfo, setArchiveInfo] = useState<{ pinned: boolean; archived: boolean; reason?: string } | null>(null);
+  const [archiveBusy, setArchiveBusy] = useState(false);
+
+  // 打开菜单时查询本会话归档状态（手动钉住 / 已归档 / 冷却评估中）
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    invoke<{ pinned?: boolean; archived?: boolean; reason?: string }>("session_archive_get_info", { sessionPath })
+      .then((info) => {
+        if (!cancelled && info) {
+          setArchiveInfo({ pinned: !!info.pinned, archived: !!info.archived, reason: info.reason });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, sessionPath]);
 
   /** 复制选中的文字 / 整段会话 / 仅单方发言 / 最近 N 条（N 自己填，1 就是最近一条）。 */
   async function copy(lastN?: number, roleFilter?: "user" | "assistant") {
@@ -121,14 +141,37 @@ export function SessionManageMenu({
   const parsedCount = Number.parseInt(count, 10);
   const validCount = Number.isFinite(parsedCount) && parsedCount > 0;
 
+  const togglePin = async () => {
+    if (archiveBusy) return;
+    const nextPinned = !(archiveInfo?.pinned ?? false);
+    setArchiveBusy(true);
+    try {
+      const res = await invoke<{ pinned?: boolean; archived?: boolean; reason?: string }>(
+        "session_archive_set_pin",
+        { sessionPath, pinned: nextPinned },
+      );
+      setArchiveInfo({ pinned: !!res?.pinned, archived: !!res?.archived, reason: res?.reason });
+      showToast(
+        res?.reason || (nextPinned ? "已永久归档到飞流档案库" : "已取消手动归档"),
+        "success",
+      );
+    } catch (e) {
+      showToast(`归档操作失败：${String(e)}`, "error");
+    } finally {
+      setArchiveBusy(false);
+    }
+  };
+
   const item = (
     icon: React.ReactNode,
     label: string,
     onClick: () => void,
     disabled = false,
+    testId?: string,
   ) => (
     <button
       type="button"
+      data-testid={testId}
       disabled={disabled}
       onClick={onClick}
       className="file-viewer-tab-menu-item"
@@ -187,6 +230,23 @@ export function SessionManageMenu({
                     setOpen(false);
                     onHandoff();
                   },
+                )}
+                {item(
+                  archiveInfo?.pinned ? (
+                    <BookmarkCheck size={12} strokeWidth={2.3} />
+                  ) : (
+                    <Bookmark size={12} strokeWidth={2.3} />
+                  ),
+                  archiveBusy
+                    ? "正在更新归档…"
+                    : archiveInfo?.pinned
+                      ? "取消手动归档钉住"
+                      : archiveInfo?.archived
+                        ? "已归档（点此钉住永久锁定）"
+                        : "归档此会话（永久保留）",
+                  () => void togglePin(),
+                  archiveBusy,
+                  "session-archive-pin-btn",
                 )}
                 {item(
                   <ClipboardCopy size={12} strokeWidth={2.3} />,
