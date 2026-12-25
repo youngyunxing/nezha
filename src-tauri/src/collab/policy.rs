@@ -24,7 +24,7 @@ pub(crate) fn sanitize_limits(
 ) -> CollabRunLimits {
     CollabRunLimits {
         max_subtasks: max_subtasks.clamp(1, 4),
-        max_fix_rounds: max_fix_rounds.min(2),
+        max_fix_rounds: max_fix_rounds.clamp(0, 50),
         max_duration_minutes: max_duration_minutes.min(120),
         max_total_tokens: max_total_tokens.clamp(200_000, 10_000_000),
         max_estimated_cost_usd: if max_estimated_cost_usd.is_finite() && max_estimated_cost_usd > 0.0 {
@@ -46,26 +46,14 @@ pub(crate) fn compute_effective_pass(verdict: &str, findings: &[CollabReviewFind
     verdict == "pass" && findings.iter().all(|f| f.severity == "low")
 }
 
-/// 预算窗口检查：只查 Token/估算成本软预算；总时长不设上限（2026-12-25 晚用户拍板），防卡死由前端实质进展看门狗负责。
+/// 预算检查（2026-12-26 用户拍板：预算不限、不设 Token/成本/时间暂停，自动一直做下去）。
+/// 保留函数签名兼容 `collab_check_budget` 命令与旧调用方，恒返回 None 不触发预算暂停。
 pub(crate) fn check_budget_window(
-    limits: &CollabRunLimits,
+    _limits: &CollabRunLimits,
     _window_started_at_ms: i64,
     _now_ms: i64,
-    used_total_tokens: u64,
+    _used_total_tokens: u64,
 ) -> Option<String> {
-    if used_total_tokens >= limits.max_total_tokens {
-        return Some(format!(
-            "Token 预算已耗尽（已用 {} ≥ 上限 {}），已暂停协同并保留当前进度",
-            used_total_tokens, limits.max_total_tokens
-        ));
-    }
-    let est_cost = estimate_cost_usd(used_total_tokens);
-    if est_cost >= limits.max_estimated_cost_usd {
-        return Some(format!(
-            "估算成本预算已达上限（估算 ${est_cost:.2} ≥ 上限 ${:.2}，按 $5/1M token 混合估算口径），已暂停协同",
-            limits.max_estimated_cost_usd
-        ));
-    }
     None
 }
 
@@ -146,7 +134,7 @@ mod tests {
 
         let l = sanitize_limits(99, 10, 1, 10, -3.0);
         assert_eq!(l.max_subtasks, 4);
-        assert_eq!(l.max_fix_rounds, 2);
+        assert_eq!(l.max_fix_rounds, 10, "修复轮次上限放宽为 50（输入 10 保留）");
         assert_eq!(l.max_duration_minutes, 1, "时长字段仅兼容保留原值，允许 0 表示不限时");
         assert_eq!(sanitize_limits(4, 1, 0, 1_000_000, 5.0).max_duration_minutes, 0);
         assert_eq!(l.max_total_tokens, 200_000);
@@ -169,23 +157,13 @@ mod tests {
     }
 
     #[test]
-    fn budget_window_ignores_wall_clock_time_and_checks_tokens_or_cost_and_extend_clears() {
+    fn budget_window_unlimited_never_pauses_for_tokens_cost_or_time() {
         let limits = sanitize_limits(4, 1, 30, 1_000_000, 5.0);
-        assert!(check_budget_window(&limits, 0, 29 * 60_000, 500_000).is_none());
-        assert!(
-            check_budget_window(&limits, 0, 600 * 60_000, 500_000).is_none(),
-            "总时长不再限制：即便 10 小时、字段为 30 也不触发时间暂停"
-        );
-        let limits_zero = sanitize_limits(4, 1, 0, 1_000_000, 5.0);
-        assert!(check_budget_window(&limits_zero, 0, 999 * 60_000, 500_000).is_none());
-        assert!(check_budget_window(&limits, 0, 10_000, 1_000_001).unwrap().contains("Token"));
-        // 估算成本：2 USD 上限对应 400k tokens
-        let limits_cost = sanitize_limits(4, 1, 0, 2_000_000, 2.0);
-        assert!(check_budget_window(&limits_cost, 0, 1000, 500_000).unwrap().contains("成本"));
-
+        assert!(check_budget_window(&limits, 0, 9999 * 60_000, u64::MAX / 2).is_none(), "Token 与时长均不限，绝不触发预算暂停");
+        assert!(check_budget_window(&limits, 0, 10, 10_000_000_000).is_none(), "成本估算再高也不触发预算暂停");
+        assert!(check_budget_window(&limits, 0, 31 * 60_000, 1_000_001).is_none());
         let ext = extend_limits_for_resume(&limits);
-        assert_eq!(ext.max_duration_minutes, limits.max_duration_minutes, "追加预算不再累加时间字段");
-        assert!(check_budget_window(&ext, 0, 31 * 60_000, 500_000).is_none());
+        assert_eq!(ext.max_duration_minutes, limits.max_duration_minutes);
     }
 
     #[test]

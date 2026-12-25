@@ -48,7 +48,7 @@ export function CollabConfirmDialog({
   const [evaluating, setEvaluating] = useState(false);
 
   const [maxSubtasks, setMaxSubtasks] = useState("4");
-  const [maxFixRounds, setMaxFixRounds] = useState("1");
+  const [maxFixRounds, setMaxFixRounds] = useState("10");
   const [maxDurationMinutes, setMaxDurationMinutes] = useState("0");
   const [maxTotalTokens, setMaxTotalTokens] = useState("1500000");
   const [maxCostUsd, setMaxCostUsd] = useState("5");
@@ -216,11 +216,11 @@ export function CollabConfirmDialog({
           </div>
 
           <div className="au-card" data-testid="collab-budget-fields">
-            <div className="au-card-title">预算硬上限（任一耗尽即暂停问你，绝不静默超支）</div>
+            <div className="au-card-title">自动执行（预算不限，自动一直做，不需要点「继续」）</div>
             <div className="au-set-row">
-              <span className="au-set-name">最多修复轮次（0–2，默认 1）</span>
+              <span className="au-set-name">最多自动修复轮次（默认 10，可自动修到 Review 通过）</span>
               <div className="au-chips">
-                {["0", "1", "2"].map((n) => (
+                {["5", "10", "20", "50"].map((n) => (
                   <button key={n} type="button" className="au-chip" aria-pressed={maxFixRounds === n} onClick={() => setMaxFixRounds(n)}>
                     {n}
                   </button>
@@ -260,7 +260,7 @@ export function CollabConfirmDialog({
                 />
               </label>
             </div>
-            <div className="au-muted">成本按 $5/1M token 混合价折算（估算口径）；另 Planner 与 Reviewer 每次 headless 各设 $1.5 CLI 硬预算上限。</div>
+            <div className="au-muted">已按你的拍板取消 Token / 成本 / 时间预算暂停：下方旧额度输入仅作记录不再触发暂停；仅超时自动重试与「需本人确认」例外会停下，且例外会主动推送提醒你。</div>
           </div>
 
           <div className="au-card">

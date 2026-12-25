@@ -281,6 +281,17 @@ interface Task {
 - **Review 闭环与竞态护栏**：`waitForTasksTurn` 跟踪 `steerEpoch` 与 `turnStartedAt`——发现 epoch 变化或有未排空 `pendingSteers` 时重置完成判定基线并继续等，**绝不因干预排队未送完或新指令刚下发就提前切 `reviewing`**；所有干预轮次跑完后照常进入 Reviewer。若用户在 `reviewing`/`fixing` 阶段发起干预，则换新 `ctrl` 重启 `executing`（`hasAnyLaunched` 保护不重复拉起已有子任务）并 `mergeTriggeredRuns.delete` 使新改动可再次合入。
 - **微信/飞书协同总入口**：`remote_hub` 第 2 步命令区识别显式前缀（纯函数 `parse_collab_steer_input`：`给协同说…` / `/collab …` / `/c …`，`/clear` 与普通句子不误匹配），emit `remote-hub:collab-steer` `{requestId, instruction, channel, chatKey}`；`useCollabWorkflow` 监听后调 `dispatchRemoteCollabSteer`（`pickCollabRunForRemoteSteer` 优先最近活跃未取消 run，无活跃回落最近 done，全取消/无 run 回执提示），结果经 `remote_hub_collab_steer_reply` Tauri command（限长、非空校验、走 `send_remote_text` 校验 channel）发回原聊天。普通无前缀消息仍走原统一会话路由，不被协同抢占。
 
+### 协同全自动执行与预算不限红线（2026-12-26 用户拍板）
+
+- **预算不限（红线，禁止加回预算暂停）**：`policy::check_budget_window` 与前端 `checkBudgetWindowJs` **恒返回 `None`/`null`**（时间、`maxTotalTokens`、按 $5/1M 折算的 `maxEstimatedCostUsd` 全部不再触发暂停）；UI 与 Banner **禁止出现「追加预算并继续」按钮或「Token/预算耗尽」确认卡**。自动修复轮次上限 `max_fix_rounds` / `maxFixRounds` 放宽到 `0–50`（默认 10，旧记录恢复时 `Math.max(cur, 10)`），严禁再夹回 2。
+- **自动一直做，不等人点「继续协同/继续推进」**：
+  - Planner / Reviewer 单次失败或超时 → 同一 `ctrl` 内 `sleep(15_000)` 自动退避重试（最多 5 次；保留 `isCurrent` 检查用户取消/暂停即停），Reviewer **绝不因失败自动放行**、不塞假 review；成功后清零 `autoFailCounts`。
+  - 15 分钟零实质进展看门狗（`STALL_NO_PROGRESS_MS`）不立即 `pauseRun`：先检查是否 `input_required`（是则直接走需人确认例外），否则进入自愈（`stallNudgeCounts` 以固定 `runId` 计数，非 running/pending/input_required 目标发 `buildAutoContinuePrompt` 轻推，running 的只重新观察不重复开进程；每次进入 `reviewing` 清零计数），最多自愈 2 次、累计约 45 分钟仍零变化才停。
+  - `hydrate` 自动恢复：`recoverInterruptedRun` 返回后立即由后台延迟 300ms 对原 active 及**非手动暂停**的旧 `paused_budget`（含历史「预算耗尽」暂停）调 `resumeRun(id, { auto: true })`；**`isUserManualPause`（含「用户手动暂停」）的绝不自动拉起**。`resumeRun` 对已有 ctrl 的 active run 幂等返回 true 防双循环；`opts.auto` 重置 `stageStartedAt` 重算 45s 宽限。
+  - `executing` 进入 `waitForTasksTurn` 前自动唤醒所有 `status === "interrupted"`（如重启被杀）的子 Agent：发幂等 `buildAutoContinuePrompt`（做完就验证汇报、没做完接着干，不重复做功）并更新 `executorStartedAt`/`stageStartedAt`；`outcome.kind === "failed"` 若因仍有 `interrupted` 任务也先延迟重试自愈而非直接 `failRun`。
+- **「需要确认」唯一人工暂停例外（且必须主动推送通知）**：`pauseForHumanConfirm` 将 `stage` 置 `paused_budget`、`budgetPauseReason` 以 **`需要确认：` 开头**，并通过 `callbacks.notifyHumanNeeded` → `invoke("remote_hub_notify_peers")`（向近 24h 活跃本人 peers 推送 `【协同需要你确认】` 文本）+ `humanNotifiedKeys`（`runId:stage` 去重只通知一次）。仅三种情况进入：① Planner/Reviewer 连续 6 次失败（自动重试 5 次用尽）② 自动轻推自愈 2 次后仍累计约 45 分钟零实质进展 ③ 子 Agent 卡在 `input_required` 权限/提问。`failed` 不自动重启。
+- **Banner 按钮规则**：`showResumeBtn` 仅在 `manualPaused` / `needsHumanConfirm` / `failed` 时显示（标签分别为「继续协同」「确认后继续尝试」「立即恢复」）；普通自动暂停/恢复中不显示继续按钮（保留 `canSkipPlanner` 手动选项）；token 行显示「预算不限 · 自动持续执行」。
+
 ### 会话持久化与归档约定
 
 - **背景**：Claude Code 的 `cleanupPeriodDays` 默认 **30 天**自动清理 `~/.claude/projects` 下旧 JSONL（schema 最小 1、禁止 0，官方建议长期保留设大数如 `3650`）。飞流回放/搜索原先只读原 `claudeSessionPath`，原文件被扫掉后历史回放报错、全文搜索中断、`--resume` 只能开空白新会话。

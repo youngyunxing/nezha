@@ -210,8 +210,9 @@ describe("CollabStatusBanner 协同状态卡", () => {
     expect(screen.getByTestId("collab-review-detail").textContent).toContain("并发竞态未加锁");
     expect(screen.getByTestId("collab-review-detail").textContent).toContain("与 Executor 同模型");
 
-    fireEvent.click(screen.getByRole("button", { name: "追加预算并继续" }));
-    expect(onResume).toHaveBeenCalledWith("run_ui_1");
+    // 预算已不限：自动预算暂停不再显示「追加预算并继续」按钮，不强迫用户点击
+    expect(screen.queryByRole("button", { name: "追加预算并继续" })).toBeNull();
+    expect(screen.getByTestId("collab-budget-line").textContent).toContain("预算不限");
 
     fireEvent.click(screen.getByRole("button", { name: "跳过 Planner 直接执行" }));
     expect(onResume).toHaveBeenCalledWith("run_ui_1", { skipPlanner: true });
@@ -237,12 +238,13 @@ describe("CollabStatusBanner 协同状态卡", () => {
         onFinishNow={() => {}}
       />,
     );
+    // Planner 超时改由后台自动重试：非手动暂停不再显示「重试 Planner」按钮，预算行明确预算不限
     expect(screen.getByTestId("collab-non-budget-tag").textContent).toContain("非预算暂停");
-    expect(screen.getByTestId("collab-budget-line").textContent).toContain("本次暂停非 Token/预算耗尽");
-    expect(screen.getByTestId("collab-budget-line").textContent).toContain("总时长不限");
-    expect(screen.queryByText(/不会自动 merge/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "重试 Planner 规划" }));
-    expect(onResume).toHaveBeenCalledWith("run_ui_1");
+    expect(screen.getByTestId("collab-budget-line").textContent).toContain("预算不限");
+    expect(screen.queryByRole("button", { name: "重试 Planner 规划" })).toBeNull();
+    expect(screen.getByRole("button", { name: "跳过 Planner 直接执行" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "跳过 Planner 直接执行" }));
+    expect(onResume).toHaveBeenCalledWith("run_ui_1", { skipPlanner: true });
   });
 
   test("完成后展示追加要求输入框：IME 组合态 Enter 不发，正常 Enter 调用回调并处理结果", async () => {
@@ -328,7 +330,8 @@ describe("CollabStatusBanner 协同状态卡", () => {
       />,
     );
     expect(screen.getByTestId("collab-non-budget-tag").textContent).toContain("手动暂停接管");
-    expect(screen.getByTestId("collab-budget-line").textContent).toContain("手动暂停编排，未终止进程");
+    expect(screen.getByTestId("collab-budget-line").textContent).toContain("手动暂停编排");
+    expect(screen.getByTestId("collab-budget-line").textContent).toContain("未终止");
   });
 
   test("内嵌卡片默认折叠 Reviewer 详情且不含 position:fixed 浮层行为", () => {

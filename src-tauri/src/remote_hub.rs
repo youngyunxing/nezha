@@ -1512,6 +1512,30 @@ fn default_project_command_reply(text: &str) -> String {
 }
 
 #[tauri::command]
+pub async fn remote_hub_notify_peers(text: String) -> Result<u32, String> {
+    let clean = truncate_chars(text.trim(), 1200).0;
+    if clean.is_empty() {
+        return Ok(0);
+    }
+    let now = chrono::Local::now().timestamp_millis();
+    let peers = mutate_state(|st| {
+        st.peers
+            .iter()
+            .filter(|p| now.saturating_sub(p.updated_at) < 24 * 3600 * 1000)
+            .cloned()
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    let mut sent = 0u32;
+    for p in peers {
+        if send_remote_text(&p.channel, &p.chat_key, &clean).await.is_ok() {
+            sent += 1;
+        }
+    }
+    Ok(sent)
+}
+
+#[tauri::command]
 pub async fn remote_hub_collab_steer_reply(channel: String, chat_key: String, text: String) -> Result<(), String> {
     let clean = truncate_chars(text.trim(), 3500).0;
     if clean.is_empty() {

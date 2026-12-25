@@ -41,7 +41,7 @@ export function sanitizeRunLimitsJs(input: Partial<CollabRunLimits>): CollabRunL
   };
   return {
     maxSubtasks: clamp(input.maxSubtasks, 1, 4, 4),
-    maxFixRounds: clamp(input.maxFixRounds, 0, 2, 1),
+    maxFixRounds: clamp(input.maxFixRounds, 0, 50, 10),
     // maxDurationMinutes 仅为兼容旧记录 JSON 保留，默认 0，预算检查不再读取（总时长不限）
     maxDurationMinutes: clamp(input.maxDurationMinutes, 0, 120, 0),
     maxTotalTokens: clamp(input.maxTotalTokens, 200_000, 10_000_000, 1_500_000),
@@ -53,30 +53,20 @@ export function estimateCostUsd(tokens: number): number {
   return Math.round((tokens / 1_000_000) * 5 * 100) / 100;
 }
 
-/** 与 Rust `policy::check_budget_window` 同口径：只查 Token/成本软预算（总时长不限），返回非空字符串表示需暂停。 */
+/** 预算检查（2026-12-26 用户拍板：预算不限，Token/成本/时间都不再触发暂停，自动一直做下去）。 */
 export function checkBudgetWindowJs(
-  limits: CollabRunLimits,
+  _limits: CollabRunLimits,
   _windowStartedAtMs: number,
   _nowMs: number,
-  usedTotalTokens: number,
+  _usedTotalTokens: number,
 ): string | null {
-  if (usedTotalTokens >= limits.maxTotalTokens) {
-    return `Token 预算已耗尽（${usedTotalTokens} ≥ ${limits.maxTotalTokens}），已暂停协同`;
-  }
-  const est = estimateCostUsd(usedTotalTokens);
-  if (est >= limits.maxEstimatedCostUsd) {
-    return `估算成本预算已达上限（估算 $${est.toFixed(2)} ≥ $${limits.maxEstimatedCostUsd.toFixed(2)}），已暂停协同`;
-  }
   return null;
 }
 
 export function extendLimitsForResumeJs(limits: CollabRunLimits): CollabRunLimits {
   return sanitizeRunLimitsJs({
     ...limits,
-    maxFixRounds: Math.min(2, limits.maxFixRounds + 1),
-    maxDurationMinutes: limits.maxDurationMinutes, // 时间不追加（本来就无总时长限制）
-    maxTotalTokens: limits.maxTotalTokens + 1_000_000,
-    maxEstimatedCostUsd: limits.maxEstimatedCostUsd + 5,
+    maxFixRounds: Math.min(50, Math.max(10, limits.maxFixRounds + 5)),
   });
 }
 
@@ -201,6 +191,10 @@ export function isCollabActiveStage(stage: string): stage is CollabActiveStage {
   return stage === "planning" || stage === "executing" || stage === "fixing" || stage === "reviewing";
 }
 
+export function isUserManualPause(reason: string | null | undefined): boolean {
+  return (reason ?? "").includes("用户手动暂停");
+}
+
 /** 区分「真预算耗尽暂停」与「Planner/Reviewer 超时、手动暂停、无进展保护等非预算暂停」（共用 paused_budget stage）。 */
 export function isBudgetPauseReason(reason: string | null | undefined): boolean {
   const r = (reason ?? "").trim();
@@ -215,6 +209,17 @@ export function buildUserFollowUpPrompt(objective: string, instruction: string):
     `【用户追加要求（请优先响应本次新指示）】\n${ins}\n\n` +
     `（背景：这是协同目标「${objective.trim().slice(0, 300)}」的后续调整。请在当前已有工作区与已完成成果基础上继续修改，保留无冲突部分；` +
     `完成后运行相关测试/自测验证，改动保留在工作区供查看，**不要执行 git commit 或 git push**，最后用简洁中文说明本次改了什么与验证结果。）`
+  );
+}
+
+/** 重启/中断自动恢复时的幂等续跑指令：做完了就汇报结果，没做完接着干，不重复做功。 */
+export function buildAutoContinuePrompt(objective: string): string {
+  return (
+    `【协同自动续跑 · 无需等待确认】\n` +
+    `此前自动编排因应用重启或连接中断暂停，现已自动恢复你的执行角色。请检查当前工作区进度：\n` +
+    `- 如果当前阶段分配给你的工作已经完成，请直接运行必要的验证/测试并简要汇报结果与产物位置；\n` +
+    `- 如果还没有完成，请接着未完成的进度继续实现并完成自测验证（背景目标：${objective.trim().slice(0, 200)}）。\n` +
+    `所有改动保留在工作区，不要执行 git commit 或 git push。`
   );
 }
 
@@ -312,8 +317,8 @@ export function recoverInterruptedRun(run: CollabRunRecord, nowMs: number): Coll
     ...run,
     stage: "paused_budget",
     pausedFromStage: run.stage,
-    budgetPauseReason: "页面重新加载或应用重启中断了自动编排；请先查看下方任务实际状态，再点「继续」从断点续跑（已完成的轮次不会自动重做）。",
-    statusNote: "等待用户确认后恢复编排",
+    budgetPauseReason: "自动断点恢复中（无需确认）",
+    statusNote: "正在自动从断点恢复协同（不需要手动点「继续」）",
     updatedAt: nowMs,
   };
 }

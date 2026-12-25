@@ -787,7 +787,7 @@ pub async fn collab_get_config() -> Result<CollabConfigView, String> {
         Ok(CollabConfigView {
             max_subtasks: policy::effective_max_subtasks(f.policy.max_subtasks),
             max_depth: policy::effective_max_depth(f.policy.max_delegation_depth),
-            default_max_fix_rounds: 1,
+            default_max_fix_rounds: 10,
             default_max_duration_minutes: policy::DEFAULT_MAX_DURATION_MIN,
             default_max_total_tokens: policy::DEFAULT_MAX_TOTAL_TOKENS,
             default_max_estimated_cost_usd: policy::DEFAULT_MAX_COST_USD,
@@ -1570,7 +1570,7 @@ mod tests {
         let clean = sanitize_run_for_save(r.clone()).unwrap();
         assert!(clean.parallel_workers, "difficulty 4 parallel_workers allowed by system rule on save");
         assert_eq!(clean.limits.max_subtasks, 4);
-        assert_eq!(clean.limits.max_fix_rounds, 2);
+        assert_eq!(clean.limits.max_fix_rounds, 10);
 
         r.difficulty = Some(2);
         assert!(!sanitize_run_for_save(r.clone()).unwrap().parallel_workers, "difficulty <=2 parallel off");

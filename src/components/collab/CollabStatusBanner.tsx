@@ -87,17 +87,9 @@ export function CollabStatusBanner({
   const linkedTasks = linkedIds.map((id) => tasks.find((t) => t.id === id)).filter((t): t is Task => Boolean(t));
 
   const canSkipPlanner = paused && run.pausedFromStage === "planning" && !run.plan;
-  const resumeLabel = budgetPaused
-    ? "追加预算并继续"
-    : paused && run.pausedFromStage === "planning"
-      ? "重试 Planner 规划"
-      : paused && run.pausedFromStage === "reviewing"
-        ? "重试 Reviewer 审查"
-        : paused && run.pausedFromStage === "fixing"
-          ? "重试下发修复"
-          : failed
-            ? "尝试从断点继续"
-            : "继续协同";
+  const needsHumanConfirm = (run.budgetPauseReason ?? "").startsWith("需要确认");
+  const showResumeBtn = (paused || failed) && (manualPaused || needsHumanConfirm || failed);
+  const resumeLabel = manualPaused ? "继续协同" : needsHumanConfirm ? "确认后继续尝试" : "立即恢复";
 
   // 非自动推进阶段 + 有单一 Executor 目标 + 传入了追加回调 → 显示「追加要求」交互框
   const hasSingleExecutorTarget = Boolean(run.executorTaskId) || (!run.executorTaskId && run.workerTaskIds.length === 1);
@@ -174,9 +166,8 @@ export function CollabStatusBanner({
       </div>
 
       <div className="au-muted" data-testid="collab-budget-line">
-        token（仅计执行器/子任务会话）{run.usedTotalTokens.toLocaleString()} / {run.limits.maxTotalTokens.toLocaleString()} · 最多修复 {run.limits.maxFixRounds} 轮（已修{" "}
-        {run.fixRoundsCompleted}）· 总时长不限（15 分钟零变化自动暂停保护）
-        {nonBudgetPaused ? "（本次暂停非 Token/预算耗尽）" : manualPaused ? "（手动暂停编排，未终止进程）" : ""}
+        已用 token {run.usedTotalTokens.toLocaleString()}（预算不限 · 自动持续执行）· 已自动修复 {run.fixRoundsCompleted} 轮（最多 {run.limits.maxFixRounds} 轮）· 15 分钟无进展先自动轻推
+        {manualPaused ? "（你已手动暂停编排，进程未终止）" : needsHumanConfirm ? "（需要你确认，已推送提醒）" : ""}
       </div>
 
       {linkedTasks.length > 0 && (
@@ -263,13 +254,8 @@ export function CollabStatusBanner({
       )}
 
       <div className="au-chips" data-testid="collab-banner-actions">
-        {paused && (
-          <button type="button" className="au-btn au-btn-primary" onClick={() => onResume(run.runId)}>
-            {resumeLabel}
-          </button>
-        )}
-        {failed && (
-          <button type="button" className="au-btn au-btn-primary" onClick={() => onResume(run.runId)}>
+        {showResumeBtn && (
+          <button type="button" className="au-btn au-btn-primary" onClick={() => onResume(run.runId)} data-testid="collab-resume-btn">
             {resumeLabel}
           </button>
         )}

@@ -8,11 +8,11 @@ import {
   buildSteerPromptForWorker,
   sanitizeSteerActionsJs,
   buildWorkerPrompt,
-  checkBudgetWindowJs,
+  buildAutoContinuePrompt,
   computeEffectivePassJs,
   decideAfterReview,
   evaluateExecutorTurn,
-  extendLimitsForResumeJs,
+  isUserManualPause,
   formatLiveTurnStatusNote,
   isCollabActiveStage,
   pickCollabRunForRemoteSteer,
@@ -88,6 +88,8 @@ export interface CollabRunnerCallbacks {
   sendFollowUpToExecutor?(task: Task, prompt: string): Promise<boolean>;
   interruptTask?(task: Task): Promise<void>;
   getLatestReplyExcerpt?(task: Task): Promise<string>;
+  /** 可选：真正需要本人确认/处理的例外（连续重试失败、自愈无效、等权限确认）主动通知（推送微信/飞书） */
+  notifyHumanNeeded?(reason: string, objective: string): void;
   cancelTask(task: Task): Promise<void>;
   /** 协同结束时把并行 worktree 改动自动原子合入主工作区（不 commit、不动 HEAD） */
   mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[] }) => Promise<{ summary: string }>;
@@ -131,6 +133,9 @@ export class CollabRunner {
   private steerPumpChains = new Map<string, Promise<SteerPumpSummary>>();
   private steerSweepActive = new Set<string>();
   private steerDeliveryRetries = new Map<string, number>();
+  private autoFailCounts = new Map<string, number>();
+  private stallNudgeCounts = new Map<string, number>();
+  private humanNotifiedKeys = new Set<string>();
 
   constructor(
     private io: CollabRunnerIO,
@@ -196,15 +201,31 @@ export class CollabRunner {
     this.emit(next);
   }
 
-  /** 页面启动加载历史：进行中的自动编排转暂停待确认，绝不自动重新拉 PTY。 */
+  /** 页面启动加载历史：原进行中或旧非手动暂停（预算/超时/看门狗）自动断点恢复（2026-12-26 拍板无需点「继续」）；仅用户手动暂停保持暂停。 */
   hydrate(records: CollabRunRecord[]): CollabRunRecord[] {
     const now = this.clock.now();
     const recovered = records.map((r) => recoverInterruptedRun(r, now));
-    const merged = [...recovered];
-    this.emit(merged);
+    this.emit([...recovered]);
     recovered.forEach((r, i) => {
       if (r !== records[i]) this.schedulePersist(r);
     });
+
+    const autoIds: string[] = [];
+    for (const r of records) {
+      if (r.stage === "cancelled" || r.stage === "done") continue;
+      if (r.stage === "paused_budget" && isUserManualPause(r.budgetPauseReason)) continue;
+      const wasActive = isCollabActiveStage(r.stage);
+      const wasAutoPaused = r.stage === "paused_budget";
+      if (wasActive || wasAutoPaused) autoIds.push(r.runId);
+    }
+    if (autoIds.length > 0) {
+      void (async () => {
+        await this.clock.sleep(300);
+        for (const id of autoIds) {
+          this.resumeRun(id, { auto: true });
+        }
+      })();
+    }
     return recovered;
   }
 
@@ -298,25 +319,23 @@ export class CollabRunner {
     })();
   }
 
-  resumeRun(runId: string, opts?: { skipPlanner?: boolean }): boolean {
+  resumeRun(runId: string, opts?: { skipPlanner?: boolean; auto?: boolean }): boolean {
     const cur = this.getRun(runId);
     if (!cur) return false;
+    if (opts?.auto && cur.stage === "paused_budget" && isUserManualPause(cur.budgetPauseReason)) return false;
+    // 已有活跃执行循环则不重复起第二个循环（防双循环竞态）
+    if (isCollabActiveStage(cur.stage) && this.ctrlMap.has(runId)) return true;
     if (cur.stage !== "paused_budget" && cur.stage !== "failed" && cur.stage !== "done") return false;
 
     const now = this.clock.now();
     const ctrl = Symbol(`${runId}-resume`);
     this.ctrlMap.set(runId, ctrl);
 
-    let limits = cur.limits;
-    if (checkBudgetWindowJs(limits, cur.budgetWindowStartedAt || cur.startedAt, now, cur.usedTotalTokens)) {
-      limits = extendLimitsForResumeJs(limits);
-    }
-
+    // 预算不限：不再因预算调 limits；仅把旧记录过小的 maxFixRounds（1/2）抬到至少 10 支持自动持续修复
+    const limits = sanitizeRunLimitsJs({ ...cur.limits, maxFixRounds: Math.max(cur.limits.maxFixRounds, 10) });
     let nextStage = resolveResumeStage(cur);
     if (opts?.skipPlanner && !cur.plan) nextStage = "executing";
 
-    // 若从 executing 断点恢复且执行器任务已存在，保留原 executorStartedAt 让已完成的任务 4s 内快速判完；
-    // 若是跳过 Planner 新开执行或 fixing 重新下发，由对应步骤重设 executorStartedAt。
     this.patch(
       runId,
       null,
@@ -324,15 +343,21 @@ export class CollabRunner {
         ...r,
         limits,
         stage: nextStage,
-        budgetWindowStartedAt: limits === cur.limits ? r.budgetWindowStartedAt || r.startedAt : now,
+        budgetWindowStartedAt: r.budgetWindowStartedAt || r.startedAt,
         budgetPauseReason: null,
         pausedFromStage: null,
         error: null,
-        statusNote: opts?.skipPlanner ? "跳过 Planner，直接进入 Executor 执行" : `从「${cur.pausedFromStage ?? cur.stage}」断点恢复`,
+        statusNote: opts?.skipPlanner
+          ? "跳过 Planner，直接进入 Executor 执行"
+          : opts?.auto
+            ? "已自动从断点恢复（无需确认），持续执行中…"
+            : `从「${cur.pausedFromStage ?? cur.stage}」恢复执行`,
         stageStartedAt:
-          nextStage === "executing" && cur.pausedFromStage === "executing" && cur.executorTaskId
-            ? r.stageStartedAt
-            : now,
+          opts?.auto
+            ? now
+            : nextStage === "executing" && cur.pausedFromStage === "executing" && cur.executorTaskId
+              ? r.stageStartedAt
+              : now,
       }),
     );
     void this.stepRun(runId, ctrl).catch((e) => this.failRun(runId, ctrl, `恢复编排异常：${errText(e)}`));
@@ -385,9 +410,7 @@ export class CollabRunner {
     const ctrl = Symbol(`${runId}-user-followup`);
     this.ctrlMap.set(runId, ctrl);
     this.mergeTriggeredRuns.delete(runId); // 新一轮可能产生新改动；后端按 sha256 幂等跳过已合 patch
-    const limits = checkBudgetWindowJs(cur.limits, cur.budgetWindowStartedAt || cur.startedAt, now, cur.usedTotalTokens)
-      ? extendLimitsForResumeJs(cur.limits)
-      : cur.limits;
+    const limits = sanitizeRunLimitsJs({ ...cur.limits, maxFixRounds: Math.max(cur.limits.maxFixRounds, 10) });
     this.patch(
       runId,
       null,
@@ -704,6 +727,30 @@ export class CollabRunner {
     })();
   }
 
+  /** 真正需要本人确认的例外：落暂停状态（不自动重试）并主动推送通知到微信/飞书提醒用户（同一阶段只通知一次）。 */
+  private pauseForHumanConfirm(runId: string, ctrl: symbol, fromStage: string, reason: string) {
+    const cur = this.getRun(runId);
+    const fullReason = `需要确认：${reason}`;
+    const updated = this.patch(runId, ctrl, (r) => ({
+      ...r,
+      stage: "paused_budget",
+      pausedFromStage: fromStage,
+      budgetPauseReason: fullReason,
+      statusNote: `需要你确认：${reason}`,
+      error: null,
+    }));
+    this.ctrlMap.delete(runId);
+    const nkey = `${runId}:${fromStage}`;
+    if (updated && !this.humanNotifiedKeys.has(nkey)) {
+      this.humanNotifiedKeys.add(nkey);
+      try {
+        this.callbacks.notifyHumanNeeded?.(reason, cur?.objective ?? "");
+      } catch {
+        /* 推送失败不影响状态落盘 */
+      }
+    }
+  }
+
   private pauseRun(runId: string, ctrl: symbol, fromStage: string, reason: string) {
     const updated = this.patch(runId, ctrl, (cur) => ({
       ...cur,
@@ -766,19 +813,7 @@ export class CollabRunner {
       return;
     }
 
-    // 阶段切换点的预算护栏（时间/token/估算成本）
-    if (isCollabActiveStage(run.stage)) {
-      const budgetReason = checkBudgetWindowJs(
-        run.limits,
-        run.budgetWindowStartedAt || run.startedAt,
-        this.clock.now(),
-        run.usedTotalTokens,
-      );
-      if (budgetReason) {
-        this.pauseRun(runId, ctrl, run.stage, budgetReason);
-        return;
-      }
-    }
+    // 预算不限（2026-12-26 用户拍板）：不设 Token/成本/时间预算暂停，自动持续执行
 
     switch (run.stage) {
       case "planning": {
@@ -802,10 +837,21 @@ export class CollabRunner {
             maxSubtasks: run.limits.maxSubtasks,
           });
         } catch (e) {
-          this.pauseRun(runId, ctrl, "planning", `Planner 调用失败/超时：${errText(e)}（可点「继续」重试，或「跳过 Planner 直接执行」）`);
+          const key = `${runId}:planning`;
+          const attempts = (this.autoFailCounts.get(key) ?? 0) + 1;
+          this.autoFailCounts.set(key, attempts);
+          if (attempts <= 5) {
+            this.patch(runId, ctrl, (r) => ({ ...r, statusNote: `Planner 调用超时/失败，15 秒后自动重试（第 ${attempts}/5 次，无需你操作）…` }));
+            await this.clock.sleep(15_000);
+            if (!this.isCurrent(runId, ctrl)) return;
+            return this.stepRun(runId, ctrl);
+          }
+          this.autoFailCounts.delete(key);
+          this.pauseForHumanConfirm(runId, ctrl, "planning", `Planner 连续 5 次调用失败/超时：${errText(e).slice(0, 120)}（请检查模型源或配置）`);
           return;
         }
         if (!this.isCurrent(runId, ctrl)) return;
+        this.autoFailCounts.delete(`${runId}:planning`);
         this.patch(runId, ctrl, (cur) => ({
           ...cur,
           plan,
@@ -834,22 +880,75 @@ export class CollabRunner {
           this.failRun(runId, ctrl, "没有可观察的执行任务");
           return;
         }
+        // 自动唤醒进程已中断（interrupted）的执行子任务（如重启被杀）：发幂等续跑指令，做完汇报、未完接着做，绝不重复拉活进程
+        const interruptedTasks = this.callbacks
+          .getTasks()
+          .filter((t) => targetIds.includes(t.id) && t.status === "interrupted");
+        if (interruptedTasks.length > 0) {
+          this.patch(runId, ctrl, (r) => ({ ...r, statusNote: `正在自动唤醒 ${interruptedTasks.length} 个已中断的子 Agent 继续执行（无需确认）…` }));
+          let resumedAny = false;
+          for (const t of interruptedTasks) {
+            if (!this.isCurrent(runId, ctrl)) return;
+            if (t.status !== "interrupted") continue;
+            const ok = await this.callbacks.resumeTaskWithPrompt(t, buildAutoContinuePrompt(fresh.objective));
+            resumedAny = resumedAny || ok;
+          }
+          if (resumedAny) {
+            const nowR = this.clock.now();
+            this.patch(runId, ctrl, (r) => ({ ...r, executorStartedAt: nowR, stageStartedAt: nowR }));
+            await this.clock.sleep(1_500);
+            if (!this.isCurrent(runId, ctrl)) return;
+          }
+        }
+
         const outcome = await this.waitForTasksTurn(runId, ctrl, targetIds, fresh.executorStartedAt || fresh.stageStartedAt);
         if (outcome.kind === "stale") return;
         if (outcome.kind === "failed") {
+          // 目标中断导致 failed（如未拉起成功的 interrupted）：若是 interrupted 状态交给下一轮自动唤醒，其他真失败才落 failed
+          const stillInterrupted = this.callbacks
+            .getTasks()
+            .some((t) => targetIds.includes(t.id) && t.status === "interrupted");
+          if (stillInterrupted) {
+            await this.clock.sleep(5_000);
+            if (!this.isCurrent(runId, ctrl)) return;
+            return this.stepRun(runId, ctrl);
+          }
           this.failRun(runId, ctrl, outcome.reason);
           return;
         }
-        if (outcome.kind === "budget") {
-          this.pauseRun(runId, ctrl, "executing", outcome.reason);
-          return;
-        }
         if (outcome.kind === "stalled") {
-          this.pauseRun(runId, ctrl, "executing", outcome.reason);
-          return;
+          // 看门狗自愈（2026-12-26 拍板自动一直做）：先看有没有子 Agent 在等权限/提问（真正需人确认）；
+          // 否则自动轻推未在跑的任务续跑（最多 2 次），仍 45 分钟零变化才停下来通知用户确认
+          const tnow = this.callbacks.getTasks();
+          if (tnow.some((t) => targetIds.includes(t.id) && t.status === "input_required")) {
+            this.pauseForHumanConfirm(runId, ctrl, "executing", "有子 Agent 正在等你确认权限或回答提问，请到窗口处理（或在微信/飞书回复指示）");
+            return;
+          }
+          const nudges = this.stallNudgeCounts.get(runId) ?? 0;
+          if (nudges >= 2) {
+            this.stallNudgeCounts.delete(runId);
+            this.pauseForHumanConfirm(runId, ctrl, "executing", "自动轻推 2 次后仍持续无实质进展（累计约 45 分钟），可能模型卡死，请查看子 Agent 终端");
+            return;
+          }
+          this.stallNudgeCounts.set(runId, nudges + 1);
+          this.patch(runId, ctrl, (r) => ({
+            ...r,
+            statusNote: `15 分钟无实质进展，已自动轻推续跑（第 ${nudges + 1}/2 次自愈，无需点继续）…`,
+          }));
+          for (const t of tnow) {
+            if (!targetIds.includes(t.id)) continue;
+            if (t.status === "input_required" || t.status === "running" || t.status === "pending") continue;
+            await this.callbacks.resumeTaskWithPrompt(t, buildAutoContinuePrompt(fresh.objective));
+          }
+          await this.clock.sleep(10_000);
+          if (!this.isCurrent(runId, ctrl)) return;
+          const nowN = this.clock.now();
+          this.patch(runId, ctrl, (r) => ({ ...r, executorStartedAt: nowN, stageStartedAt: nowN }));
+          return this.stepRun(runId, ctrl);
         }
 
         // 3. 完成后切到审查
+        this.stallNudgeCounts.delete(runId);
         this.patch(runId, ctrl, (cur) => ({
           ...cur,
           stage: "reviewing",
@@ -910,9 +1009,20 @@ export class CollabRunner {
             input: inputPayload,
           });
         } catch (e) {
-          this.pauseRun(runId, ctrl, "reviewing", `Reviewer 调用失败/超时：${errText(e)}（绝不自动放行；点「继续」重试审查或「保留现场并结束」）`);
+          const key = `${runId}:reviewing`;
+          const attempts = (this.autoFailCounts.get(key) ?? 0) + 1;
+          this.autoFailCounts.set(key, attempts);
+          if (attempts <= 5) {
+            this.patch(runId, ctrl, (r) => ({ ...r, statusNote: `Reviewer 调用超时/失败，15 秒后自动重试（第 ${attempts}/5 次，不跳过质量审查）…` }));
+            await this.clock.sleep(15_000);
+            if (!this.isCurrent(runId, ctrl)) return;
+            return this.stepRun(runId, ctrl);
+          }
+          this.autoFailCounts.delete(key);
+          this.pauseForHumanConfirm(runId, ctrl, "reviewing", `Reviewer 连续 5 次调用失败/超时：${errText(e).slice(0, 120)}（未自动放行，请确认模型源）`);
           return;
         }
+        this.autoFailCounts.delete(`${runId}:reviewing`);
         if (!this.isCurrent(runId, ctrl)) return;
 
         const normalized: CollabReview = { ...review, effectivePass: computeEffectivePassJs(review) };
@@ -938,20 +1048,6 @@ export class CollabRunner {
           }));
           this.ctrlMap.delete(runId);
           this.triggerAutoMerge(runId);
-          return;
-        }
-
-        // 进入修复前先查预算：耗尽则暂停在 fixing 前，不扣减修复次数、不下发 prompt
-        const afterBudgetRun = this.getRun(runId);
-        const budgetReason = checkBudgetWindowJs(
-          afterBudgetRun?.limits ?? run.limits,
-          afterBudgetRun?.budgetWindowStartedAt ?? run.budgetWindowStartedAt,
-          this.clock.now(),
-          afterBudgetRun?.usedTotalTokens ?? run.usedTotalTokens,
-        );
-        if (budgetReason) {
-          this.patch(runId, ctrl, (cur) => withReview(cur));
-          this.pauseRun(runId, ctrl, "fixing", budgetReason);
           return;
         }
 
@@ -1083,7 +1179,6 @@ export class CollabRunner {
   ): Promise<
     | { kind: "finished" }
     | { kind: "failed"; reason: string }
-    | { kind: "budget"; reason: string }
     | { kind: "stalled"; reason: string }
     | { kind: "stale" }
   > {
@@ -1109,10 +1204,7 @@ export class CollabRunner {
       if (tick === 1 || tick % 4 === 0) {
         liveTokens = await this.refreshTokens(runId, ctrl);
         if (!this.isCurrent(runId, ctrl)) return { kind: "stale" };
-        const cur = this.getRun(runId);
-        if (!cur) return { kind: "stale" };
-        const budgetReason = checkBudgetWindowJs(cur.limits, cur.budgetWindowStartedAt || startedAt, now, liveTokens);
-        if (budgetReason) return { kind: "budget", reason: budgetReason };
+        if (!this.getRun(runId)) return { kind: "stale" };
       }
 
       // 每 2 次轮询（约 3s）采样一次会话 JSONL 文件字节/mtime（实质落盘进展，不受 spinner 假活跃干扰）
@@ -1145,7 +1237,7 @@ export class CollabRunner {
         const mins = Math.round(STALL_NO_PROGRESS_MS / 60_000);
         return {
           kind: "stalled",
-          reason: `连续 ${mins} 分钟未检测到新文件落盘、token 增长或状态变化（非时间限制，执行器进程仍在运行）。若只是超长思考可点「继续协同」继续观察；想插话可直接用下方追加要求或去窗口接管。`,
+          reason: `连续 ${mins} 分钟未检测到新文件落盘、token 增长或状态变化（非时间限制，执行器进程仍在运行）。将先自动轻推续跑，无需你点击继续。`,
         };
       }
 

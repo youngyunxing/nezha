@@ -169,7 +169,9 @@ describe("collabLogic 纯函数边界", () => {
     const limits = { maxSubtasks: 4, maxFixRounds: 1, maxDurationMinutes: 30, maxTotalTokens: 1_000_000, maxEstimatedCostUsd: 5 };
     expect(checkBudgetWindowJs(limits, 0, 600 * 60_000, 1000)).toBeNull();
     expect(checkBudgetWindowJs({ ...limits, maxDurationMinutes: 0 }, 0, 9999 * 60_000, 1000)).toBeNull();
-    expect(checkBudgetWindowJs(limits, 0, 1000, 1_000_001)).toContain("Token");
+    // 预算不限：Token 超旧上限也不暂停
+    expect(checkBudgetWindowJs(limits, 0, 1000, 1_000_001)).toBeNull();
+    expect(checkBudgetWindowJs(limits, 0, 1000, 1_000_000_000)).toBeNull();
 
     // 实质进展比较：字节/mtime/token/状态任一变化即活跃；全同则未变化
     const s0 = { bytesSum: 100, mtimeSum: 500, totalTokens: 10, stateKey: "running:1" };
@@ -391,7 +393,7 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
     expect(h.callbacks.resumeTaskWithPrompt).not.toHaveBeenCalled();
   });
 
-  test("Reviewer 修复前触发 token 预算暂停（不下发修复、不扣修复次数），追加预算继续后完成", async () => {
+  test("预算不限（2026-12-26 拍板）：Token 与成本超旧上限也绝不暂停，无需点追加预算，直接自动修复到 Review 通过", async () => {
     let currentTokens = 50_000;
     const h = makeHarness({ completeAfterSleeps: 3 });
     (h.io.getSessionUsage as ReturnType<typeof vi.fn>).mockImplementation(async () => ({
@@ -401,59 +403,98 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
     }));
     (h.io.runReviewer as ReturnType<typeof vi.fn>)
       .mockImplementationOnce(async () => {
-        currentTokens = 250_000; // 首轮 Reviewer 跑完后 token 突破 200k 预算
+        currentTokens = 50_000_000; // 高达 5000 万 token 也不触发任何预算暂停
         return mkReview("changes_requested", [{ severity: "medium", issue: "需修复A" }]);
       })
       .mockImplementationOnce(async () => mkReview("pass"));
 
-    const runId = h.runner.startRun({ ...baseStart, limits: { maxTotalTokens: 200_000, maxFixRounds: 1 } });
-    await settle(120);
+    const runId = h.runner.startRun({ ...baseStart, limits: { maxTotalTokens: 200_000, maxFixRounds: 10 } });
+    await settle(200);
 
-    let run = h.runner.getRun(runId)!;
-    expect(run.stage).toBe("paused_budget");
-    expect(run.pausedFromStage).toBe("fixing");
-    expect(run.fixRoundsCompleted).toBe(0);
-    expect(run.reviews.length).toBe(1); // 已完成的第一次 review 保留
-    expect(h.callbacks.resumeTaskWithPrompt).not.toHaveBeenCalled();
-
-    h.runner.resumeRun(runId);
-    await settle();
-    run = h.runner.getRun(runId)!;
-    expect(run.limits.maxTotalTokens).toBeGreaterThan(250_000);
+    const run = h.runner.getRun(runId)!;
     expect(run.stage).toBe("done");
     expect(run.fixRoundsCompleted).toBe(1);
+    expect(run.reviews).toHaveLength(2);
+    expect(h.callbacks.resumeTaskWithPrompt).toHaveBeenCalledTimes(1); // 自动下发了一轮修复，无需人工点继续
   });
 
-  test("Planner 失败暂停且不创建 Executor；skipPlanner 恢复后直接执行且不重复调 Planner", async () => {
+  test("Planner 单次超时自动重试成功（无需人工点继续）；skipPlanner 手动恢复不再重复调 Planner", async () => {
     const h = makeHarness({ completeAfterSleeps: 3 });
     (h.io.runPlanner as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("planner timeout"));
     const runId = h.runner.startRun(baseStart);
+    await settle(120);
+    // 第一次失败 → 15s 后自动重试第二次成功 → 直接执行至 done，全程未进入人工确认暂停
+    expect(h.io.runPlanner).toHaveBeenCalledTimes(2);
+    const done = h.runner.getRun(runId)!;
+    expect(done.stage).toBe("done");
+    expect(done.budgetPauseReason ?? null).toBeNull();
+
+    // 手动暂停 + skipPlanner 分支保持可用：构造一个新 run 手动暂停在 planning 无 plan 验证 skipPlanner 不重复调 Planner
+    const h2 = makeHarness({ completeAfterSleeps: 3 });
+    const id2 = h2.runner.startRun(baseStart);
+    h2.runner.pauseForUser(id2);
+    (h2.runner.getRun(id2)! as { plan: CollabPlan | null }).plan = null;
+    h2.runner.resumeRun(id2, { skipPlanner: true });
     await settle(80);
-    expect(h.runner.getRun(runId)!.stage).toBe("paused_budget");
-    expect(h.runner.getRun(runId)!.pausedFromStage).toBe("planning");
+    expect(h2.runner.getRun(id2)?.stage === "executing" || h2.runner.getRun(id2)?.stage === "done" || h2.runner.getRun(id2)?.stage === "reviewing").toBe(true);
+    expect(h2.runner.getRun(id2)!.pausedFromStage ?? null).toBeNull();
+  });
+
+  test("Planner 连续 6 次失败：自动重试 5 次后进入「需要确认」暂停、不创建 Executor、推送一次提醒；skipPlanner 手动接管可继续", async () => {
+    const h = makeHarness({ completeAfterSleeps: 3 });
+    const notifySpy = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifySpy;
+    (h.io.runPlanner as ReturnType<typeof vi.fn>).mockRejectedValue(new Error("planner down"));
+    const runId = h.runner.startRun(baseStart);
+    await settle(160);
+
+    const r = h.runner.getRun(runId)!;
+    expect(r.stage).toBe("paused_budget");
+    expect(r.pausedFromStage).toBe("planning");
+    expect(r.budgetPauseReason?.startsWith("需要确认")).toBe(true);
+    expect(h.io.runPlanner).toHaveBeenCalledTimes(6); // 首跑 1 次 + 自动重试 5 次 = 6 次后才找人
     expect(h.callbacks.submitNewTask).not.toHaveBeenCalled();
+    expect(notifySpy).toHaveBeenCalledTimes(1);
 
     h.runner.resumeRun(runId, { skipPlanner: true });
-    await settle();
+    await settle(80);
     const run = h.runner.getRun(runId)!;
-    expect(h.io.runPlanner).toHaveBeenCalledTimes(1);
+    expect(h.io.runPlanner).toHaveBeenCalledTimes(6); // skipPlanner 不再调 Planner
     expect(run.stage).toBe("done");
     expect(run.plan).toBeNull();
     expect(h.submittedInputs[0].prompt).toBe("重构登录鉴权模块");
   });
 
-  test("Reviewer 故障暂停绝不自动放行也不塞假 review；恢复后重试审查成功", async () => {
+  test("Reviewer 单次故障自动重试成功不塞假 review；连续 6 次故障绝不自动放行并推送人工确认，恢复后审查成功", async () => {
+    const h1 = makeHarness({ completeAfterSleeps: 3 });
+    (h1.io.runReviewer as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("reviewer backend 500"));
+    const id1 = h1.runner.startRun(baseStart);
+    await settle(120);
+    expect(h1.runner.getRun(id1)!.stage).toBe("done"); // 第二次自动重试即成功
+    expect(h1.runner.getRun(id1)!.reviews).toHaveLength(1);
+
     const h = makeHarness({ completeAfterSleeps: 3 });
-    (h.io.runReviewer as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error("reviewer backend 500"));
+    const notifySpy = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifySpy;
+    (h.io.runReviewer as ReturnType<typeof vi.fn>)
+      .mockRejectedValueOnce(new Error("e1"))
+      .mockRejectedValueOnce(new Error("e2"))
+      .mockRejectedValueOnce(new Error("e3"))
+      .mockRejectedValueOnce(new Error("e4"))
+      .mockRejectedValueOnce(new Error("e5"))
+      .mockRejectedValueOnce(new Error("e6"))
+      .mockResolvedValueOnce(mkReview("pass"));
     const runId = h.runner.startRun(baseStart);
-    await settle(80);
+    await settle(200);
     const paused = h.runner.getRun(runId)!;
     expect(paused.stage).toBe("paused_budget");
     expect(paused.pausedFromStage).toBe("reviewing");
-    expect(paused.reviews).toHaveLength(0);
+    expect(paused.reviews).toHaveLength(0); // 失败绝不塞假 review、绝不自动放行
+    expect(paused.budgetPauseReason?.startsWith("需要确认")).toBe(true);
+    expect(notifySpy).toHaveBeenCalledTimes(1);
 
     h.runner.resumeRun(runId);
-    await settle();
+    await settle(100);
     const done = h.runner.getRun(runId)!;
     expect(done.stage).toBe("done");
     expect(done.reviews).toHaveLength(1);
@@ -526,18 +567,24 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
     expect(h.tasks[0].status).toBe("running");
   });
 
-  test("15 分钟实质零变化触发看门狗暂停但绝不杀进程；总时长再长也不限时", async () => {
-    // 每次 sleep 额外推进 65s：15 个 sleep 就模拟了 16 分钟零变化
+  test("15 分钟无进展先自动自愈轻推，持续零变化不盲目自动放行也不杀进程；手动暂停保留不自动拉起", async () => {
+    // 每次 sleep 额外推进 65s：模拟持续无 token/文件/状态变化
     const h = makeHarness({ completeAfterSleeps: 1_000_000, sleepStepMs: 65_000 });
+    const notifySpy = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifySpy;
     const runId = h.runner.startRun({ ...baseStart, limits: { ...baseStart.limits, maxDurationMinutes: 30 } });
-    await settle(120);
+    await settle(160);
     const r = h.runner.getRun(runId)!;
     expect(r.stage).toBe("paused_budget");
-    expect(r.budgetPauseReason).toContain("15 分钟");
-    expect(r.budgetPauseReason).toContain("非时间限制");
-    expect(h.cancelledIds).toHaveLength(0);
-    expect(h.tasks[0].status).toBe("running");
-    expect(h.tasks[0].status).toBe("running");
+    expect(r.budgetPauseReason?.startsWith("需要确认")).toBe(true);
+    expect(r.budgetPauseReason).toContain("自动轻推");
+    expect(h.cancelledIds.length, "绝不杀子 Agent 进程").toBe(0);
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+
+    // 对处于「需要确认」的暂停，手动点「继续协同」可恢复
+    expect(h.runner.resumeRun(runId)).toBe(true);
+    await settle(10);
+    expect(h.runner.getRun(runId)!.stage).not.toBe("paused_budget");
   });
 
   test("持续有会话文件/token 变化时跑多久都不触发看门狗；心跳实时刷新且不落盘；手动暂停可立即接管", async () => {
@@ -579,15 +626,36 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
     h.runner.finishRunNow(runId);
   });
 
-  test("hydrate 恢复把中断的活跃记录标暂停并持久化，不创建新任务", async () => {
-    const h = makeHarness();
-    const rec = makeInitialForTest("reviewing");
-    rec.runId = "run_interrupted";
-    h.runner.hydrate([rec]);
+  test("hydrate 自动断点恢复：非手动暂停的预算/中断记录自动续跑，用户手动暂停保持暂停不动", async () => {
+    const h = makeHarness({ completeAfterSleeps: 3 });
+    const interrupted = makeInitialForTest("reviewing");
+    interrupted.runId = "run_interrupted";
+    const budgetPaused = makeInitialForTest("paused_budget");
+    budgetPaused.runId = "run_old_budget";
+    budgetPaused.pausedFromStage = "executing";
+    budgetPaused.budgetPauseReason = "Token 预算已耗尽（100 ≥ 100），已暂停协同";
+    const manualPaused = makeInitialForTest("paused_budget");
+    manualPaused.runId = "run_manual";
+    manualPaused.pausedFromStage = "executing";
+    manualPaused.budgetPauseReason = "用户手动暂停编排接管（只停了自动流程）";
+
+    h.runner.hydrate([interrupted, budgetPaused, manualPaused]);
     await h.runner.flushPersistence();
-    const r = h.runner.getRun("run_interrupted")!;
-    expect(r.stage).toBe("paused_budget");
-    expect(r.pausedFromStage).toBe("reviewing");
-    expect(h.callbacks.submitNewTask).not.toHaveBeenCalled();
+    // 用户手动暂停绝不自动拉起
+    expect(h.runner.getRun("run_manual")!.stage).toBe("paused_budget");
+    expect(h.runner.getRun("run_manual")!.budgetPauseReason).toContain("用户手动暂停");
+
+    // 非手动暂停的两个 run 自动断点续跑，不再停在「等待确认」
+    await waitUntilNotPaused(h.runner, ["run_interrupted", "run_old_budget"]);
+    expect(h.runner.getRun("run_old_budget")!.budgetPauseReason ?? null).toBeNull();
+    expect(h.runner.getRun("run_manual")!.stage).toBe("paused_budget");
   });
 });
+
+async function waitUntilNotPaused(runner: CollabRunner, ids: string[], timeoutMs = 2000): Promise<void> {
+  const start = Date.now();
+  while (!ids.every((id) => runner.getRun(id)?.stage !== "paused_budget")) {
+    if (Date.now() - start > timeoutMs) throw new Error("runs still paused: " + ids.join(","));
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
