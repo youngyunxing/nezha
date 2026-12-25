@@ -20,6 +20,18 @@ use crate::dispatcher::types::DispatchRequest;
 const MAX_PENDING_REPLIES: usize = 200;
 const PENDING_REPLY_SLOW_MS: i64 = 15 * 60 * 1000;
 const PENDING_REPLY_HARD_TIMEOUT_MS: i64 = 2 * 60 * 60 * 1000;
+/// 启动后会话恢复（--resume 拉起 PTY、落暂态 idle、等待首条 UserPromptSubmit）需要数秒到数十秒：
+/// 宽限期内只做 2h 硬超时与 15min 慢任务提醒，不做「非运行态满 15min」孤儿清理与僵尸审批结算，
+/// 防止恢复窗口误删 pendingReplies 并关掉统一会话卡片，导致后续真正完成时回复无处可发。
+const STARTUP_ORPHAN_GRACE_SECS: u64 = 60;
+static BOOT_INSTANT: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn startup_orphan_grace_elapsed() -> bool {
+    BOOT_INSTANT
+        .get()
+        .map(|t| t.elapsed() >= std::time::Duration::from_secs(STARTUP_ORPHAN_GRACE_SECS))
+        .unwrap_or(false)
+}
 const CLARIFY_TTL_MS: i64 = 10 * 60 * 1000;
 const OWNER_BIND_TTL_MS: i64 = 10 * 60 * 1000;
 const PERM_PEER_RECENT_MS: i64 = 30 * 60 * 1000;
@@ -273,13 +285,16 @@ pub(crate) fn peer_perm_candidate_tasks_in(st: &RemoteHubState, channel: &str, c
 
 /// 纯函数：超时治理。
 /// - 满 2h 硬上限：一律过期清理并通知（同时由调用方关闭统一会话卡片）；
-/// - 满 15 分钟：若任务正在等你批权限（仍在屏幕上弹窗）则安静保留不打扰；若仍在 running 只推一次进度；
-///   若已离开运行态（非 running 也非 input_required）则清理孤儿期望并通知。
+/// - 满 15 分钟：若任务正在等你批权限（`input_required`）或处于回复在途（`awaiting_review`，Stop 已触发、
+///   卡片回填与远程回传即将执行）则安静保留不打扰；若仍在 running 只推一次进度；
+///   仅当宽限期结束（`allow_orphan_expire` 为 true）且已离开上述活跃/在途状态（如 `interrupted`/`done`）才清理孤儿期望并通知。
 pub(crate) fn apply_timeout_rules(
     st: &mut RemoteHubState,
     now: i64,
     is_task_running: &dyn Fn(&str) -> bool,
     is_task_waiting_user: &dyn Fn(&str) -> bool,
+    is_task_delivering_reply: &dyn Fn(&str) -> bool,
+    allow_orphan_expire: bool,
 ) -> (Vec<PendingReply>, Vec<PendingReply>) {
     let mut expired = Vec::new();
     let mut slow = Vec::new();
@@ -290,7 +305,7 @@ pub(crate) fn apply_timeout_rules(
             return false;
         }
         if age > PENDING_REPLY_SLOW_MS {
-            if is_task_waiting_user(&p.task_id) {
+            if is_task_waiting_user(&p.task_id) || is_task_delivering_reply(&p.task_id) {
                 return true;
             }
             if is_task_running(&p.task_id) {
@@ -298,6 +313,9 @@ pub(crate) fn apply_timeout_rules(
                     p.slow_notified = true;
                     slow.push(p.clone());
                 }
+                return true;
+            }
+            if !allow_orphan_expire {
                 return true;
             }
             expired.push(p.clone());
@@ -1094,12 +1112,16 @@ fn timeout_cleanup_once(app: &AppHandle) -> (Vec<(String, String, String)>, Vec<
     let now = chrono::Local::now().timestamp_millis();
     let running_ids = collect_task_ids_with_status(&|s| matches!(s, "running" | "pending"));
     let waiting_ids = collect_task_ids_with_status(&|s| s == "input_required");
+    let delivering_ids = collect_task_ids_with_status(&|s| s == "awaiting_review");
+    let allow_orphan_expire = startup_orphan_grace_elapsed();
     let (expired, slow) = mutate_state(|st| {
         let (expired, slow) = apply_timeout_rules(
             st,
             now,
             &|tid| running_ids.contains(tid),
             &|tid| waiting_ids.contains(tid),
+            &|tid| delivering_ids.contains(tid),
+            allow_orphan_expire,
         );
         st.pending_clarifies.retain(|c| now.saturating_sub(c.created_at) <= CLARIFY_TTL_MS);
         (expired, slow)
@@ -1261,8 +1283,11 @@ fn schedule_post_deny_reconcile(app: &AppHandle, task_id: &str) {
 async fn run_housekeeping_once(app: &AppHandle) {
     let app_for_block = app.clone();
     let (expired, slow) = tokio::task::spawn_blocking(move || {
-        // 先对账僵尸审批，再跑超时清理（对账清理掉的期望不会再触发误报超时文案）
-        reconcile_stale_input_required_pass(&app_for_block);
+        // 启动宽限期内不跑僵尸审批结算（其内部会 drain pendingReplies 并关闭等待卡片，与恢复拉起 PTY 抢跑）
+        if startup_orphan_grace_elapsed() {
+            // 先对账僵尸审批，再跑超时清理（对账清理掉的期望不会再触发误报超时文案）
+            reconcile_stale_input_required_pass(&app_for_block);
+        }
         timeout_cleanup_once(&app_for_block)
     })
     .await
@@ -1283,7 +1308,8 @@ pub(crate) fn init_remote_hub(app: AppHandle) {
     if HOUSEKEEPING_STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    // 启动 6 秒后立即做一次清理（上次退出遗留的孤儿期望/僵尸 input_required 不再挂到下次超时）
+    BOOT_INSTANT.get_or_init(std::time::Instant::now);
+    // 启动 6 秒后立即做一次清理（上次退出遗留的 >2h 硬超时孤儿期望/慢任务提醒不再挂到下次超时；破坏性孤儿清理待宽限期后启用）
     let app_boot = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
@@ -1561,16 +1587,74 @@ mod tests {
         st.pending_replies.push(pr("p4", "waiting-user-task", 0));
         let is_running = |tid: &str| tid == "running-task";
         let is_waiting_user = |tid: &str| tid == "waiting-user-task";
-        let (expired, slow) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 10, &is_running, &is_waiting_user);
+        let is_delivering = |_tid: &str| false;
+        let (expired, slow) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 10, &is_running, &is_waiting_user, &is_delivering, true);
         assert_eq!(expired.len(), 2); // stuck 满15min + ancient 超2h
         assert_eq!(slow.len(), 1);
         assert_eq!(slow[0].task_id, "running-task");
         assert!(st.pending_replies.iter().any(|p| p.task_id == "running-task"));
         assert!(st.pending_replies.iter().any(|p| p.task_id == "waiting-user-task"), "真正还在等权限审批的任务 15min 不误清");
         // 下一轮仍然活跃但 slow_notified 已置位 → 不重复推送也不丢
-        let (expired2, slow2) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 20_000, &is_running, &is_waiting_user);
+        let (expired2, slow2) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 20_000, &is_running, &is_waiting_user, &is_delivering, true);
         assert!(expired2.is_empty() && slow2.is_empty());
         assert_eq!(st.pending_replies.len(), 2, "running 与 waiting-user 两个都保留");
+    }
+
+    #[test]
+    fn startup_grace_and_awaiting_review_protect_pending_reply_from_premature_expiry() {
+        // 复现 2026-12-25 21:15:01 实机事故：19:19 登记的期望回复（age≈115min，未到 2h 硬上限），
+        // 重启后任务短暂落 idle（随后用户发「继续」恢复 running），启动 6s 清理把孤儿期望删掉并关掉统一会话卡片，
+        // 结果 21:18 真正跑完时 pendingReplies 与 waiting_reply 卡片均已不存在，微信与统一会话双双丢回复。
+        let now = 100_000_000i64;
+        let age_115min = 115 * 60 * 1000;
+        let mut st = RemoteHubState::default();
+        st.pending_replies.push(pr("p-restore", "restored-task", now - age_115min));
+        st.pending_replies.push(pr("p-delivering", "delivering-task", now - age_115min));
+        st.pending_replies.push(pr("p-stuck-idle", "stuck-idle-task", now - age_115min));
+        st.pending_replies.push(pr("p-hard-cap", "delivering-task-2", now - PENDING_REPLY_HARD_TIMEOUT_MS - 1));
+
+        let never_running = |_t: &str| false;
+        let never_waiting = |_t: &str| false;
+        let delivering = |t: &str| t == "delivering-task" || t == "delivering-task-2";
+
+        // 1) 启动宽限期内：restored-task（暂态 idle）与 delivering-task（awaiting_review）都保留；
+        //    但超 2h 硬上限的仍立即清理（安全网不放松）。
+        let (expired_boot, slow_boot) = apply_timeout_rules(
+            &mut st, now, &never_running, &never_waiting, &delivering, false,
+        );
+        assert_eq!(expired_boot.len(), 1);
+        assert_eq!(expired_boot[0].id, "p-hard-cap", "2h 硬上限在宽限期内依然生效");
+        assert!(slow_boot.is_empty());
+        assert!(st.pending_replies.iter().any(|p| p.id == "p-restore"), "启动恢复暂态 idle 不得误删期望");
+        assert!(st.pending_replies.iter().any(|p| p.id == "p-delivering"), "awaiting_review 回复在途不得误删期望");
+        assert!(st.pending_replies.iter().any(|p| p.id == "p-stuck-idle"));
+
+        // 2) 宽限期结束后：restored-task 已开始 running（只推一次慢进度不删），stuck-idle-task 确已停死按孤儿清理。
+        let is_restored_running = |t: &str| t == "restored-task";
+        let (expired_run, slow_run) = apply_timeout_rules(
+            &mut st, now + 10_000, &is_restored_running, &never_waiting, &delivering, true,
+        );
+        assert_eq!(expired_run.len(), 1);
+        assert_eq!(expired_run[0].id, "p-stuck-idle");
+        assert_eq!(slow_run.iter().filter(|p| p.id == "p-restore").count(), 1);
+
+        // 3) turn 完成切到 awaiting_review：进入回复在途保护不误删，直到 on_task_turn_completed 正常 FIFO 取走回传。
+        let is_delivering_after_stop = |t: &str| t == "restored-task" || t == "delivering-task";
+        let (expired_stop, slow_stop) = apply_timeout_rules(
+            &mut st, now + 20_000, &never_running, &never_waiting, &is_delivering_after_stop, true,
+        );
+        assert!(expired_stop.is_empty(), "Stop 后切 awaiting_review 后回复正在发送途中绝不判孤儿");
+        assert!(slow_stop.is_empty());
+        let popped = pop_fifo_pending_for_task(&mut st.pending_replies, "restored-task");
+        assert!(popped.is_some(), "正常 Stop 回传路径仍能拿到期望回复");
+
+        // 4) 剩余等待项若随后真正离开回复在途/运行态（非 running、非 waiting、非 delivering），宽限期后仍按原设计判孤儿清理。
+        let (expired_after_leave, _) = apply_timeout_rules(
+            &mut st, now + 30_000, &never_running, &never_waiting, &never_running, true,
+        );
+        assert_eq!(expired_after_leave.len(), 1);
+        assert_eq!(expired_after_leave[0].id, "p-delivering");
+        assert!(st.pending_replies.is_empty());
     }
 
     #[test]
