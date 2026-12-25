@@ -20,6 +20,7 @@
 **品牌护栏（红线，不可因改名破坏）**：
 - 主显示名 = `productName: "Flow Router"` / 窗口标题 `"Flow Router"` / `CFBundleDisplayName` 与 `CFBundleName` `"Flow Router"` / UI 左上角品牌标「Flow Router」（副标「飞流」）；
 - **不改**：数据目录 `~/.nezha`、bundle identifier `com.hanshutx.nezha`（保护 TCC 授权与钥匙串身份）、crate/库名 `nezha` 与 `nezha_lib`、内部标识 `_nezha_managed` 与 hook 事件名；安装路径仍使用 `/Applications/NeZha.app`（保护 Dock 固定项与 TCC 路径授权）。
+- **应用图标与品牌 Logo 配色（2026-12-25 用户拍板橙色鲜艳版）**：方向 A「汇流分岔」形状不变，背景改为活力橙渐变 **`#FF8E1A → #FF5500`**；内部分流配色为**上下两条弯曲支流与端点深靛蓝 `#1B2A5B`、中间直线路由/主轴/汇流圆点纯白 `#FFFFFF`**（避免黄/青色在橙底上糊掉）。母版 `docs/design/brand-concepts/concept-a.svg` 与 `public/fenliu-logo.svg`、`src/assets/fenliu-logo.svg` 三份 SVG 内容保持一致；`src-tauri/icons/` 下 PNG（32、128、256、512）与 `icon.icns`、`docs/images/logo.png` 均由该母版重新渲染生成，禁止回退旧蓝底。
 
 **技术栈：** React 19 + TypeScript + Vite（前端） · Tauri 2 + Rust（桌面壳） · xterm.js（终端） · Shiki（语法高亮）
 

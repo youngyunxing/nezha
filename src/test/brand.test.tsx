@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 describe("品牌「Flow Router（飞流）」与方向 A 换标护栏", () => {
-  test("tauri.conf.json、index.html、brand 常量与 i18n 显示名同步，bundle id 与 PNG 图标护栏不变", () => {
+  test("tauri.conf.json、index.html、brand 常量与 i18n 显示名同步，bundle id 与图标路径护栏不变", () => {
     expect(tauriConf.productName).toBe(APP_BRAND_NAME);
     expect(tauriConf.productName).toBe("Flow Router");
     expect(tauriConf.app.windows[0].title).toBe(APP_BRAND_NAME);
@@ -34,7 +34,10 @@ describe("品牌「Flow Router（飞流）」与方向 A 换标护栏", () => {
     expect(i18nSrc).toContain(`"brand.name": "${APP_BRAND_NAME}"`);
     expect(i18nSrc).toContain(`"brand.nameEn": "${APP_BRAND_EN}"`);
 
-    expect(pubSvg).toContain("#2D67F2");
+    expect(pubSvg).toContain("#FF8E1A");
+    expect(pubSvg).toContain("#FF5500");
+    expect(pubSvg).toContain("#1B2A5B");
+    expect(pubSvg).not.toContain("#2D67F2");
     expect(pubSvg.trim()).toBe(srcSvg.trim());
     expect(readmeZh).toContain("Flow Router（飞流）");
     expect(readmeEn).toContain("Flow Router (飞流)");
