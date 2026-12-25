@@ -71,7 +71,7 @@ ErrorBoundary  (全局兜底)
         ├── ProjectDrawer        — 左侧抽屉（项目切换、重命名、外观、应用设置入口）
         │   └── AppSettingsDialog — 仅保留常规/字体/快捷键/Hooks/模型路由/Claude 配置（自治开关组与手填飞书表单已从设置隐藏）
         ├── TaskPanel            — 任务列表侧边栏（纯会话列表，底部无输入框）
-        ├── UnifiedSessionPanel  — `components/unified/UnifiedSessionPanel.tsx`（右侧 `unified` 面板，右栏第一个聊天 `MessageSquare` 图标「统一会话」在文件浏览器上面；输入框固定在面板底部并自动聚焦（启动默认展开右栏该面板；仅当前可见项目自动聚焦），`⌘K` 展开并聚焦；上方正序记录流显示「引用原话+回复」与实时排队位置并自动滚底，点击记录跳左侧/主区会话窗口）
+        ├── UnifiedSessionPanel  — `components/unified/UnifiedSessionPanel.tsx`（右侧 `unified` 面板，右栏第一个聊天 `MessageSquare` 图标「统一会话」在文件浏览器上面；输入框固定在面板底部、固定 **Enter 直接发送**（`shouldSubmitUnifiedSessionKey`，Shift+Enter 换行，不随全局 `send_shortcut` 改变；`isComposing` / `keyCode===229` 中文输入法组合态与长按 `repeat` 绝不发送）并自动聚焦（启动默认展开右栏该面板；仅当前可见项目自动聚焦），`⌘K` 展开并聚焦；上方正序记录流显示「引用原话+回复」与实时排队位置并自动滚底，点击记录跳左侧/主区会话窗口）
         │   ├── BranchBar        — Git 分支切换 / 创建
         │   └── TaskList → TaskListItem
         ├── NewTaskView          — 任务创建视图

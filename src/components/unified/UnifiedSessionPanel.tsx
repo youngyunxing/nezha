@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowUpRight, Loader2, MessageSquare, Send, Sparkles, X } from "lucide-react";
+import { ArrowUpRight, Loader2, MessageSquare, Send, X } from "lucide-react";
 import type { Project, Task, UnifiedSessionRecord } from "../../types";
-import { DEFAULT_SEND_SHORTCUT, normalizeSendShortcut, shouldSubmitPromptKey, type SendShortcut } from "../../shortcuts";
+import { shouldSubmitUnifiedSessionKey } from "../../shortcuts";
 import type { useDispatcher } from "../../hooks/useDispatcher";
 import { DispatcherCandidates } from "../dispatcher/DispatcherCandidates";
 
@@ -76,7 +76,6 @@ export function UnifiedSessionPanel({
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const aliveRef = useRef(true);
-  const [sendShortcut, setSendShortcut] = useState<SendShortcut>(DEFAULT_SEND_SHORTCUT);
   const [records, setRecords] = useState<UnifiedSessionRecord[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
@@ -116,11 +115,6 @@ export function UnifiedSessionPanel({
 
   useEffect(() => {
     void loadRecords();
-    invoke<{ send_shortcut?: unknown }>("load_app_settings")
-      .then((s) => {
-        if (aliveRef.current && s) setSendShortcut(normalizeSendShortcut(s.send_shortcut));
-      })
-      .catch(() => {});
 
     let disposed = false;
     let unlisten: (() => void) | null = null;
@@ -428,8 +422,7 @@ export function UnifiedSessionPanel({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
-              if (shouldSubmitPromptKey(e, sendShortcut)) {
+              if (shouldSubmitUnifiedSessionKey(e.nativeEvent)) {
                 e.preventDefault();
                 handleSend();
               }
@@ -437,8 +430,7 @@ export function UnifiedSessionPanel({
           />
           <div className="us-composer-footer">
             <span className="us-composer-foot-left">
-              <Sparkles size={11} />
-              <span className="us-hint">{sendShortcut === "enter" ? "Enter 发送" : "⌘Enter 发送"} · 自动跳转</span>
+              <span className="us-hint">Enter 发送 · Shift+Enter 换行 · 自动跳转</span>
             </span>
             <button type="button" className="us-send-btn" disabled={!draft.trim() || routing} onClick={handleSend}>
               {routing ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}

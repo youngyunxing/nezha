@@ -311,4 +311,27 @@ describe("右侧统一会话面板 UnifiedSessionPanel", () => {
     fireEvent.click(screen.getByText("只跳转去处理权限"));
     await waitFor(() => expect(screen.getByTestId("current-view").textContent).toBe("t-in"));
   });
+
+  test("⑦ 统一会话固定 Enter 直接发送（即使全局设为 ⌘Enter），Shift+Enter 与输入法组合态回车不发送", async () => {
+    render(<Harness tasks={[makeTask("t0"), makeTask("t1")]} />);
+    const ta = screen.getByLabelText("统一会话需求输入");
+    expect(screen.getByText(/Enter 发送 · Shift\+Enter 换行/)).toBeTruthy();
+
+    fireEvent.change(ta, { target: { value: "Enter 直接发这条" } });
+
+    // Shift+Enter 原生换行（不 preventDefault、不触发路由）
+    const shiftPrevented = !fireEvent.keyDown(ta, { key: "Enter", shiftKey: true });
+    expect(shiftPrevented).toBe(false);
+
+    // 中文输入法组合态（isComposing / keyCode 229）回车是上屏候选，绝不发送
+    fireEvent.keyDown(ta, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(ta, { key: "Enter", keyCode: 229 });
+    expect(invokeMock.mock.calls.filter(([c]) => c === "dispatcher_decide")).toHaveLength(0);
+
+    // 全局 send_shortcut 在 mock 里就是 mod_enter，但统一会话裸 Enter 仍直接发送且阻止插入换行
+    const barePrevented = !fireEvent.keyDown(ta, { key: "Enter" });
+    expect(barePrevented).toBe(true);
+    await waitFor(() => expect(invokeMock.mock.calls.filter(([c]) => c === "dispatcher_decide")).toHaveLength(1));
+    await waitFor(() => expect(screen.getByTestId("current-view").textContent).toBe("t1"), { timeout: 2500 });
+  });
 });

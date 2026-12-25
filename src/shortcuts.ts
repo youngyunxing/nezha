@@ -116,6 +116,30 @@ export function shouldSubmitPromptKey(event: PromptKeyEventLike, shortcut: SendS
   return event.metaKey;
 }
 
+export interface UnifiedEnterKeyLike {
+  key: string;
+  shiftKey?: boolean;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+  repeat?: boolean;
+}
+
+/**
+ * 统一会话输入框固定 Enter 直接发送（2026-12-25 用户拍板，不随全局 send_shortcut 改变）：
+ * - 裸 Enter（无 Shift/Cmd/Ctrl/Alt）→ 发送；
+ * - Shift+Enter 等组合键 → 不拦截（原生换行）；
+ * - 中文输入法候选组合态（`isComposing` 或 WKWebView 的 `keyCode === 229`）与长按重复 `repeat` → 绝不误发。
+ */
+export function shouldSubmitUnifiedSessionKey(e: UnifiedEnterKeyLike): boolean {
+  if (e.key !== "Enter") return false;
+  if (e.isComposing || e.keyCode === 229 || e.repeat) return false;
+  if (e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return false;
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Terminal "insert newline" shortcut
 //

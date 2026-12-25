@@ -9,6 +9,7 @@ import {
   scrollJumpForKey,
   shouldInsertPromptNewlineKey,
   shouldSubmitPromptKey,
+  shouldSubmitUnifiedSessionKey,
 } from "../shortcuts";
 
 describe("send shortcut helpers", () => {
@@ -131,5 +132,18 @@ describe("scrollJumpForKey（终端跳到顶/底）", () => {
     expect(scrollJumpForKey(ev("ArrowUp", { metaKey: true, shiftKey: true }))).toBeNull();
     expect(scrollJumpForKey(ev("ArrowUp", { metaKey: true, altKey: true }))).toBeNull();
     expect(scrollJumpForKey(ev("a", { metaKey: true }))).toBeNull();
+  });
+
+  test("unified session always submits on bare Enter and guards IME/newline/repeat", () => {
+    const base = { key: "Enter", shiftKey: false, metaKey: false, ctrlKey: false, altKey: false };
+    expect(shouldSubmitUnifiedSessionKey(base)).toBe(true);
+    expect(shouldSubmitUnifiedSessionKey({ ...base, shiftKey: true })).toBe(false);
+    expect(shouldSubmitUnifiedSessionKey({ ...base, metaKey: true })).toBe(false);
+    expect(shouldSubmitUnifiedSessionKey({ ...base, ctrlKey: true })).toBe(false);
+    expect(shouldSubmitUnifiedSessionKey({ ...base, altKey: true })).toBe(false);
+    expect(shouldSubmitUnifiedSessionKey({ ...base, isComposing: true })).toBe(false);
+    expect(shouldSubmitUnifiedSessionKey({ ...base, keyCode: 229 })).toBe(false);
+    expect(shouldSubmitUnifiedSessionKey({ ...base, repeat: true })).toBe(false);
+    expect(shouldSubmitUnifiedSessionKey({ ...base, key: "a" })).toBe(false);
   });
 });
