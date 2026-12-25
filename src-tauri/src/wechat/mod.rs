@@ -118,6 +118,18 @@ pub(crate) fn load_wechat_config() -> WeChatConfig {
     read_json_from(&dir.join("config.json"), WeChatConfig::default())
 }
 
+pub(crate) fn allowed_users_count() -> usize {
+    load_wechat_config().allowed_user_ids.len()
+}
+
+pub(crate) fn save_wechat_config_file(cfg: &WeChatConfig) -> Result<(), String> {
+    let dir = wechat_dir()?;
+    let p = dir.join("config.json");
+    write_json_atomic(&p, cfg)?;
+    ensure_private_file(&p)?;
+    Ok(())
+}
+
 fn load_persisted_state() -> WeChatPersistedState {
     wechat_dir()
         .map(|d| read_json_from(&d.join("state.json"), WeChatPersistedState::default()))
@@ -456,6 +468,15 @@ async fn handle_inbound_message(app: &AppHandle, cfg: &WeChatConfig, m: WeixinMe
     save_persisted_state(&state);
     update_status(|s| s.last_inbound_at = Some(chrono::Local::now().timestamp_millis()));
 
+    // 首次本人绑定（TOFU）：仅在配置了「白名单暂空 + 10 分钟绑定窗口有效」时生效，原子消费一次后锁定首条消息发送者
+    if cfg.allowed_user_ids.is_empty() && crate::remote_hub::consume_owner_bind_window("wechat") {
+        let mut locked_cfg = cfg.clone();
+        locked_cfg.allowed_user_ids = vec![from.clone()];
+        if save_wechat_config_file(&locked_cfg).is_ok() {
+            let _ = send_wechat_text(&from, "✅ 已将你自动锁定为本机器人的唯一授权用户，其他人给本机器人发消息将被忽略。").await;
+        }
+    }
+
     let text = extract_text_from_items(&m.item_list);
     let mut image_paths: Vec<String> = Vec::new();
     for item in m.item_list.iter().take(6) {
@@ -611,6 +632,202 @@ pub(crate) fn init_wechat(app: AppHandle) {
     start_wechat_loop(app, cfg);
 }
 
+// ── 首次配置 / 从 cc-connect 只读导入（写 0600 私有 config.json 并热重启长轮询；绝不改 cc-connect） ──
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WeChatSaveInput {
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub cdn_base_url: Option<String>,
+    #[serde(default)]
+    pub allowed_user_ids: Option<Vec<String>>,
+}
+
+fn clean_ids(list: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in list {
+        let t = s.trim().to_string();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+pub(crate) fn build_wechat_config_from_input(input: &WeChatSaveInput, old: &WeChatConfig) -> Result<WeChatConfig, String> {
+    let token = if input.token.trim().is_empty() { old.token.trim().to_string() } else { input.token.trim().to_string() };
+    if token.is_empty() {
+        return Err("请填写微信 iLink token".to_string());
+    }
+    if token.chars().any(char::is_whitespace) {
+        return Err("微信 token 不能包含空白字符".to_string());
+    }
+    let base_url = input
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(old.base_url.trim())
+        .trim_end_matches('/')
+        .to_string();
+    let base_url = if base_url.is_empty() { DEFAULT_BASE_URL.to_string() } else { base_url };
+    if !is_official_weixin_host_url(&base_url) {
+        return Err("微信 baseUrl 仅允许官方 https://*.weixin.qq.com 域名".to_string());
+    }
+    let cdn_base_url = input
+        .cdn_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(old.cdn_base_url.trim())
+        .trim_end_matches('/')
+        .to_string();
+    let cdn_base_url = if cdn_base_url.is_empty() { DEFAULT_CDN_BASE_URL.to_string() } else { cdn_base_url };
+    if !is_official_weixin_host_url(&cdn_base_url) {
+        return Err("微信 cdnBaseUrl 仅允许官方 https://*.weixin.qq.com 域名".to_string());
+    }
+    let allowed_user_ids = clean_ids(input.allowed_user_ids.clone().unwrap_or_else(|| old.allowed_user_ids.clone()));
+    Ok(WeChatConfig { base_url, cdn_base_url, token, enabled: true, allowed_user_ids })
+}
+
+#[tauri::command]
+pub async fn wechat_save_config(app: AppHandle, input: WeChatSaveInput) -> Result<WeChatStatusView, String> {
+    let old = load_wechat_config();
+    let cfg = build_wechat_config_from_input(&input, &old)?;
+    save_wechat_config_file(&cfg)?;
+    if cfg.allowed_user_ids.is_empty() {
+        crate::remote_hub::start_owner_bind_window("wechat");
+    } else {
+        crate::remote_hub::clear_owner_bind_window("wechat");
+    }
+    start_wechat_loop(app, cfg);
+    Ok(get_wechat_status())
+}
+
+pub(crate) struct CcWeixinExtract {
+    pub project_name: String,
+    pub account_id: String,
+    pub token: String,
+    pub base_url: String,
+}
+
+/// 纯函数：从 cc-connect TOML 找第一个带非空 token 的 `weixin` 平台。解析失败不回显错误原文（防引用含 secret 的行）。
+pub(crate) fn extract_cc_weixin_from_toml(raw: &str) -> Result<CcWeixinExtract, String> {
+    let v: toml::Value = toml::from_str(raw).map_err(|_| "cc-connect config.toml 不是有效 TOML".to_string())?;
+    let projects = v.get("projects").and_then(|p| p.as_array()).ok_or_else(|| "cc-connect 配置中没有 projects".to_string())?;
+    for proj in projects {
+        let pname = proj.get("name").and_then(|n| n.as_str()).unwrap_or("weixin").to_string();
+        let Some(plats) = proj.get("platforms").and_then(|p| p.as_array()) else { continue };
+        for pl in plats {
+            if pl.get("type").and_then(|t| t.as_str()) != Some("weixin") {
+                continue;
+            }
+            let opts = pl.get("options");
+            let token = opts.and_then(|o| o.get("token")).and_then(|t| t.as_str()).unwrap_or("").trim().to_string();
+            if token.is_empty() {
+                continue;
+            }
+            let raw_base = opts.and_then(|o| o.get("base_url")).and_then(|b| b.as_str()).unwrap_or("").trim();
+            let base_url = if raw_base.is_empty() || !is_official_weixin_host_url(raw_base) {
+                DEFAULT_BASE_URL.to_string()
+            } else {
+                raw_base.trim_end_matches('/').to_string()
+            };
+            let account_id = opts.and_then(|o| o.get("account_id")).and_then(|a| a.as_str()).unwrap_or("").trim().to_string();
+            return Ok(CcWeixinExtract { project_name: pname, account_id, token, base_url });
+        }
+    }
+    Err("未在 cc-connect 配置中找到带 token 的 weixin 平台，请改用手动粘贴 token".to_string())
+}
+
+fn find_cc_weixin_data_dir(home: &std::path::Path, ex: &CcWeixinExtract) -> Option<PathBuf> {
+    let root = home.join(".cc-connect").join("weixin").join(&ex.project_name);
+    if !ex.account_id.is_empty() {
+        let direct = root.join(&ex.account_id);
+        if direct.is_dir() {
+            return Some(direct);
+        }
+    }
+    let rd = std::fs::read_dir(&root).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() && (p.join("get_updates.buf").is_file() || p.join("context_tokens.json").is_file()) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct WeChatImportResult {
+    pub status: WeChatStatusView,
+    pub allowed_users_count: usize,
+    pub imported_cursor: bool,
+    pub warning: String,
+}
+
+#[tauri::command]
+pub async fn wechat_import_from_cc_connect(app: AppHandle) -> Result<WeChatImportResult, String> {
+    let home = crate::platform::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
+    let toml_path = home.join(".cc-connect").join("config.toml");
+    let raw = std::fs::read_to_string(&toml_path).map_err(|_| "未找到本机 ~/.cc-connect/config.toml，请在下方手动粘贴微信 token".to_string())?;
+    let ex = extract_cc_weixin_from_toml(&raw)?;
+
+    let mut ctx_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut sync_buf = String::new();
+    if let Some(data_dir) = find_cc_weixin_data_dir(&home, &ex) {
+        if let Ok(s) = std::fs::read_to_string(data_dir.join("context_tokens.json")) {
+            if let Ok(m) = serde_json::from_str::<BTreeMap<String, String>>(&s) {
+                ctx_map = m;
+            }
+        }
+        if let Ok(b) = std::fs::read_to_string(data_dir.join("get_updates.buf")) {
+            sync_buf = b.trim().to_string();
+        }
+    }
+
+    let owner_ids: Vec<String> = ctx_map.keys().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
+    let cfg = WeChatConfig {
+        base_url: ex.base_url,
+        cdn_base_url: DEFAULT_CDN_BASE_URL.to_string(),
+        token: ex.token,
+        enabled: true,
+        allowed_user_ids: owner_ids.clone(),
+    };
+    save_wechat_config_file(&cfg)?;
+
+    let imported_cursor = !sync_buf.is_empty();
+    if imported_cursor || !ctx_map.is_empty() {
+        let mut st = load_persisted_state();
+        if imported_cursor {
+            st.sync_buf = sync_buf;
+        }
+        for (k, v) in ctx_map {
+            st.context_tokens.insert(k, v);
+        }
+        save_persisted_state(&st);
+    }
+
+    if cfg.allowed_user_ids.is_empty() {
+        crate::remote_hub::start_owner_bind_window("wechat");
+    } else {
+        crate::remote_hub::clear_owner_bind_window("wechat");
+    }
+    start_wechat_loop(app, cfg.clone());
+
+    let warning = if cfg.allowed_user_ids.is_empty() {
+        format!("已从 cc-connect 项目「{}」导入微信凭证并开启 10 分钟本人锁定（请在微信给机器人发一条消息完成锁定）。注意：若 cc-connect 仍在运行同一个 weixin 平台会互抢消息，请自行在 cc-connect 停用该 weixin 平台（飞流不会修改 cc-connect 配置）。", ex.project_name)
+    } else {
+        format!("已从 cc-connect 项目「{}」导入微信凭证与游标，并按已知用户锁定 {} 个微信白名单。注意：若 cc-connect 仍在运行同一个 weixin 平台会互抢消息，请自行在 cc-connect 停用该 weixin 平台（飞流不会修改 cc-connect 配置）。", ex.project_name, cfg.allowed_user_ids.len())
+    };
+    Ok(WeChatImportResult { status: get_wechat_status(), allowed_users_count: cfg.allowed_user_ids.len(), imported_cursor, warning })
+}
+
 pub(crate) async fn send_wechat_text(user_id: &str, text: &str) -> Result<(), String> {
     let user_id = user_id.trim().to_string();
     if user_id.is_empty() {
@@ -707,5 +924,52 @@ mod tests {
         assert_eq!(m.from_user_id, "wx_user_1");
         assert_eq!(m.context_token, "ctx-tok-abc");
         assert_eq!(extract_text_from_items(&m.item_list), "你好飞流");
+    }
+
+    #[test]
+    fn wechat_config_input_validation_and_cc_toml_extraction() {
+        let mut input = WeChatSaveInput { token: "tok_abc_123".into(), ..Default::default() };
+        let cfg = build_wechat_config_from_input(&input, &WeChatConfig::default()).unwrap();
+        assert_eq!(cfg.base_url, DEFAULT_BASE_URL);
+        assert!(cfg.enabled && cfg.allowed_user_ids.is_empty());
+
+        // 非法域名拒绝（防 token 外泄到非官方域名）
+        input.base_url = Some("https://evil.example.com".into());
+        assert!(build_wechat_config_from_input(&input, &WeChatConfig::default()).is_err());
+        input.base_url = Some("https://ilinkai.weixin.qq.com/".into());
+        assert_eq!(build_wechat_config_from_input(&input, &WeChatConfig::default()).unwrap().base_url, "https://ilinkai.weixin.qq.com");
+
+        // 空 token 且旧配置也为空 → 报错且不包含 token 原文
+        let empty = WeChatSaveInput { token: "".into(), ..Default::default() };
+        let err = build_wechat_config_from_input(&empty, &WeChatConfig::default()).unwrap_err();
+        assert!(!err.contains("tok_abc_123"));
+
+        let toml_text = r#"
+[[projects]]
+name = "claude-cron"
+[[projects.platforms]]
+type = "feishu"
+[projects.platforms.options]
+app_id = "cli_x"
+
+[[projects]]
+name = "my-wx"
+[[projects.platforms]]
+type = "weixin"
+[projects.platforms.options]
+token = "wx_tok_secret_value_123"
+base_url = "https://ilinkai.weixin.qq.com"
+account_id = "acc@im.bot"
+"#;
+        let ex = extract_cc_weixin_from_toml(toml_text).unwrap();
+        assert_eq!(ex.project_name, "my-wx");
+        assert_eq!(ex.account_id, "acc@im.bot");
+        assert_eq!(ex.token, "wx_tok_secret_value_123");
+
+        // 解析失败不回显原始含 secret 内容
+        let bad = "token = \"super_secret_123\"\n[[projects\nbroken";
+        let err2 = extract_cc_weixin_from_toml(bad).err().expect("expected TOML parse error");
+        assert!(!err2.contains("super_secret_123"));
+        assert!(extract_cc_weixin_from_toml("projects = []").is_err());
     }
 }

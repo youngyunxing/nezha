@@ -1,4 +1,4 @@
-/* 远程入口（本地 cc-connect 微信同款桥 → 飞书）：无开关、无凭证表单 */
+/* 远程入口（微信 + 飞书直连统一入口 remote_hub）：已配置只读状态展示；仅未配置时显示首次配置表单 */
 .rb-panel-slot {
   display: flex;
   flex-direction: column;
@@ -163,4 +163,56 @@
 
 .rb-spin {
   animation: dp-spin 1s linear infinite;
+}
+
+.rb-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.rb-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-medium);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.rb-input:focus {
+  outline: 2px solid var(--accent-subtle);
+  border-color: var(--accent);
+}
+
+.rb-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.rb-divider {
+  border-top: 1px solid var(--border-dim);
+  margin: 2px 0;
+}
+
+.rb-notice {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-primary);
+  background: var(--accent-subtle);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+
+.rb-error-text {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--danger);
+  word-break: break-word;
 }

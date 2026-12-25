@@ -21,6 +21,7 @@ const MAX_PENDING_REPLIES: usize = 200;
 const PENDING_REPLY_SLOW_MS: i64 = 15 * 60 * 1000;
 const PENDING_REPLY_HARD_TIMEOUT_MS: i64 = 2 * 60 * 60 * 1000;
 const CLARIFY_TTL_MS: i64 = 10 * 60 * 1000;
+const OWNER_BIND_TTL_MS: i64 = 10 * 60 * 1000;
 const PERM_PEER_RECENT_MS: i64 = 30 * 60 * 1000;
 const PERM_NOTIFY_DEDUP_MS: i64 = 10 * 60 * 1000;
 
@@ -70,6 +71,9 @@ pub struct RemoteHubState {
     pub perm_notified: BTreeMap<String, i64>,
     #[serde(default)]
     pub pending_clarifies: Vec<PendingClarify>,
+    /// 首次配置本人白名单绑定窗口：channel（"wechat" / "feishu"）→ 过期时间戳(ms)；窗口内首条私聊/本人消息自动写入白名单并消费一次
+    #[serde(default)]
+    pub owner_bind_windows: BTreeMap<String, i64>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -213,6 +217,41 @@ pub(crate) fn apply_timeout_rules(
         true
     });
     (expired, slow)
+}
+
+// ── 首次本人白名单绑定窗口（TOFU：首次使用锁定第一个私聊用户，窗口 10min、只可消费一次） ──
+
+pub(crate) fn open_bind_window_in(st: &mut RemoteHubState, channel: &str, now: i64) {
+    st.owner_bind_windows.retain(|_, exp| *exp > now);
+    st.owner_bind_windows.insert(channel.to_string(), now.saturating_add(OWNER_BIND_TTL_MS));
+}
+
+pub(crate) fn clear_bind_window_in(st: &mut RemoteHubState, channel: &str) {
+    st.owner_bind_windows.remove(channel);
+}
+
+pub(crate) fn consume_bind_window_in(st: &mut RemoteHubState, channel: &str, now: i64) -> bool {
+    let valid = st.owner_bind_windows.get(channel).map(|exp| *exp > now).unwrap_or(false);
+    st.owner_bind_windows.retain(|_, exp| *exp > now);
+    if valid {
+        st.owner_bind_windows.remove(channel);
+    }
+    valid
+}
+
+pub(crate) fn start_owner_bind_window(channel: &str) {
+    let now = chrono::Local::now().timestamp_millis();
+    let _ = mutate_state(|st| open_bind_window_in(st, channel, now));
+}
+
+pub(crate) fn clear_owner_bind_window(channel: &str) {
+    let _ = mutate_state(|st| clear_bind_window_in(st, channel));
+}
+
+/// 原子消费一次绑定窗口（内部持短锁完成读+删+写，不跨 await；调用方不得在持有自身 rt 锁时调用）。
+pub(crate) fn consume_owner_bind_window(channel: &str) -> bool {
+    let now = chrono::Local::now().timestamp_millis();
+    mutate_state(|st| consume_bind_window_in(st, channel, now)).unwrap_or(false)
 }
 
 fn state_lock() -> &'static Mutex<()> {
@@ -749,6 +788,7 @@ pub async fn remote_hub_get_status() -> Result<Value, String> {
     let now = chrono::Local::now().timestamp_millis();
     let st = read_state();
     let (feishu_enabled, feishu_state, feishu_detail, feishu_last_in, _conn_at) = crate::feishu::feishu_connection_snapshot();
+    let (feishu_has_app_id, feishu_allowed_count) = crate::feishu::feishu_hub_config_flags();
     let input_count = crate::event_watcher::last_status().lock().values().filter(|s| s.as_str() == "input_required").count();
     Ok(json!({
         "mode": "unified-hub",
@@ -759,6 +799,13 @@ pub async fn remote_hub_get_status() -> Result<Value, String> {
             "connected": feishu_state == "connected",
             "detail": feishu_detail,
             "lastInboundAt": feishu_last_in,
+        },
+        "setup": {
+            "wechatAllowedUsersCount": crate::wechat::allowed_users_count(),
+            "feishuHasAppId": feishu_has_app_id,
+            "feishuAllowedUsersCount": feishu_allowed_count,
+            "wechatBindExpiresAt": st.owner_bind_windows.get("wechat").copied().filter(|exp| *exp > now),
+            "feishuBindExpiresAt": st.owner_bind_windows.get("feishu").copied().filter(|exp| *exp > now),
         },
         "pendingReplies": st.pending_replies.len(),
         "inputRequiredCount": input_count,
@@ -870,5 +917,28 @@ mod tests {
         let (expired2, slow2) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 20_000, &is_active);
         assert!(expired2.is_empty() && slow2.is_empty());
         assert_eq!(st.pending_replies.len(), 1);
+    }
+
+    #[test]
+    fn owner_bind_window_consumed_once_and_expires_cleanly() {
+        let mut st = RemoteHubState::default();
+        assert!(!consume_bind_window_in(&mut st, "wechat", 1000));
+        open_bind_window_in(&mut st, "wechat", 1000);
+        assert_eq!(st.owner_bind_windows.get("wechat"), Some(&(1000 + OWNER_BIND_TTL_MS)));
+        assert!(!consume_bind_window_in(&mut st, "feishu", 2000), "其他渠道窗口互不影响");
+        assert!(consume_bind_window_in(&mut st, "wechat", 2000), "窗口内首次消费成功");
+        assert!(!consume_bind_window_in(&mut st, "wechat", 2001), "消费一次后立即失效防抢绑");
+        // 过期窗口不可消费且被清理
+        open_bind_window_in(&mut st, "feishu", 1000);
+        assert!(!consume_bind_window_in(&mut st, "feishu", 1000 + OWNER_BIND_TTL_MS + 1));
+        assert!(st.owner_bind_windows.is_empty());
+        // serde camelCase 字段名验证
+        open_bind_window_in(&mut st, "wechat", 5000);
+        let raw = serde_json::to_string(&st).unwrap();
+        assert!(raw.contains("\"ownerBindWindows\""));
+        let back: RemoteHubState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.owner_bind_windows.get("wechat"), Some(&(5000 + OWNER_BIND_TTL_MS)));
+        clear_bind_window_in(&mut st, "wechat");
+        assert!(st.owner_bind_windows.is_empty());
     }
 }

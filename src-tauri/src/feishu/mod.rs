@@ -465,8 +465,46 @@ async fn project_name_by_id(project_id: Option<&str>) -> Option<String> {
 
 // ── 后台处理入站消息 ──────────────────────────────────────────────────────────
 
+/// 首次本人绑定（TOFU）：仅当统一入口模式白名单为空、处于 10 分钟绑定窗口内且为 p2p 单聊时，
+/// 原子消费窗口一次并把该发送者 open_id 落盘进 allowedUserOpenIds（0600）后更新内存缓存。
+async fn try_claim_feishu_owner_for_first_message(m: &model::InboundMessage) {
+    if !crate::remote_hub::consume_owner_bind_window("feishu") {
+        return;
+    }
+    let open_id = m.sender_open_id.trim().to_string();
+    if open_id.is_empty() {
+        return;
+    }
+    let saved = tokio::task::spawn_blocking(move || -> Result<FeishuConfig, String> {
+        let dir = config::feishu_dir_prod()?;
+        let mut cfg = config::load_config_in(&dir);
+        if !cfg.allowed_user_open_ids.iter().any(|u| u == &open_id) {
+            cfg.allowed_user_open_ids.push(open_id);
+        }
+        config::save_config_in(&dir, &cfg)?;
+        Ok(cfg)
+    })
+    .await;
+    if let Ok(Ok(new_cfg)) = saved {
+        {
+            let mut g = rt().lock();
+            g.config_cache = new_cfg.clone();
+        }
+        let _ = ws::send_text_message(
+            &new_cfg,
+            &m.chat_id,
+            "✅ 已自动将你的飞书账号锁定为本机器人的唯一授权用户（白名单仅你 1 人），现在直接发需求或图片即可。",
+        )
+        .await;
+    }
+}
+
 async fn process_inbound_message(app: AppHandle, m: model::InboundMessage) {
-    let cfg = rt().lock().config_cache.clone();
+    let mut cfg = rt().lock().config_cache.clone();
+    if cfg.unified_hub_mode && cfg.allowed_user_open_ids.is_empty() && m.chat_type == "p2p" {
+        try_claim_feishu_owner_for_first_message(&m).await;
+        cfg = rt().lock().config_cache.clone();
+    }
 
     if let Err(reason) = check_sender_allowed(&cfg, &m.sender_open_id, &m.chat_type, &m.chat_id) {
         {
@@ -1136,6 +1174,9 @@ pub struct FeishuSaveInput {
     pub allow_all_users_in_dm: bool,
     pub allowed_user_open_ids: Vec<String>,
     pub allowed_chat_ids: Vec<String>,
+    /// 首次接入配置传 Some(true) 启用统一入口纯文本模式；None 兼容旧调用沿用原值
+    #[serde(default)]
+    pub unified_hub_mode: Option<bool>,
 }
 
 impl Default for FeishuSaveInput {
@@ -1149,6 +1190,7 @@ impl Default for FeishuSaveInput {
             allow_all_users_in_dm: false,
             allowed_user_open_ids: Vec::new(),
             allowed_chat_ids: Vec::new(),
+            unified_hub_mode: None,
         }
     }
 }
@@ -1203,7 +1245,7 @@ pub async fn feishu_save_config(app: AppHandle, input: FeishuSaveInput) -> Resul
             allow_all_users_in_dm: input.allow_all_users_in_dm,
             allowed_user_open_ids: clean_id_list(&input.allowed_user_open_ids),
             allowed_chat_ids: clean_id_list(&input.allowed_chat_ids),
-            unified_hub_mode: old.unified_hub_mode,
+            unified_hub_mode: input.unified_hub_mode.unwrap_or(old.unified_hub_mode),
         };
         if cfg.enabled && cfg.app_secret.is_empty() {
             return Err("开启连接前请填写 App Secret（或已保存的密钥仍在，若清空请重填）".to_string());
@@ -1217,6 +1259,14 @@ pub async fn feishu_save_config(app: AppHandle, input: FeishuSaveInput) -> Resul
     {
         let mut g = rt().lock();
         g.config_cache = new_cfg.clone();
+    }
+    // 锁外维护首次本人绑定窗口（不持 rt 锁调用 remote_hub，避免锁顺序交叉）
+    if new_cfg.unified_hub_mode {
+        if new_cfg.allowed_user_open_ids.is_empty() {
+            crate::remote_hub::start_owner_bind_window("feishu");
+        } else {
+            crate::remote_hub::clear_owner_bind_window("feishu");
+        }
     }
     if new_cfg.enabled {
         start_connection_inner(app, new_cfg);
@@ -1530,6 +1580,12 @@ pub(crate) async fn download_feishu_image_for_hub(message_id: &str, file_key: &s
 }
 
 /// 返回内置飞书长连接状态快照（供统一远程状态视图展示，不含凭证）。
+/// 非敏感配置标记：是否已填 App ID、用户白名单人数（供远程入口面板判断是否展示首次配置表单）。
+pub(crate) fn feishu_hub_config_flags() -> (bool, usize) {
+    let g = rt().lock();
+    (!g.config_cache.app_id.trim().is_empty(), g.config_cache.allowed_user_open_ids.len())
+}
+
 pub(crate) fn feishu_connection_snapshot() -> (bool, String, String, Option<i64>, Option<i64>) {
     let g = rt().lock();
     let enabled = g.config_cache.enabled;

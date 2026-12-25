@@ -68,4 +68,65 @@ describe("远程入口面板（微信+飞书都直连统一入口，无开关无
       expect(invokeMock.mock.calls.filter(([c]) => c === "remote_hub_get_status").length).toBeGreaterThanOrEqual(2);
     });
   });
+
+  function unconfiguredStatus() {
+    const s = makeStatus(false, false);
+    s.wechat.enabled = false;
+    s.wechat.hasToken = false;
+    s.wechat.state = "disabled";
+    s.feishu.enabled = false;
+    s.feishu.state = "disabled";
+    return { ...s, setup: { wechatAllowedUsersCount: 0, feishuHasAppId: false, feishuAllowedUsersCount: 0, wechatBindExpiresAt: null, feishuBindExpiresAt: null } };
+  }
+
+  test("未配置时才显示首次配置表单，保存微信与飞书时调用对应命令并刷新状态", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "remote_hub_get_status") return unconfiguredStatus();
+      return { connected: true };
+    });
+    render(<RemoteBridgePanel />);
+    await screen.findByTestId("wechat-setup-card");
+    expect(screen.getByTestId("feishu-setup-card")).toBeTruthy();
+
+    fireEvent.change(screen.getByTestId("wechat-token-input"), { target: { value: "wx_tok_123" } });
+    fireEvent.click(screen.getByTestId("wechat-save-btn"));
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.some(([c, a]) => c === "wechat_save_config" && (a as { input?: { token?: string } })?.input?.token === "wx_tok_123")).toBe(true);
+    });
+
+    fireEvent.change(screen.getByTestId("feishu-app-id-input"), { target: { value: "cli_test123" } });
+    fireEvent.change(screen.getByTestId("feishu-app-secret-input"), { target: { value: "sec_test_456" } });
+    fireEvent.click(screen.getByTestId("feishu-save-btn"));
+    await waitFor(() => {
+      const call = invokeMock.mock.calls.find(([c]) => c === "feishu_save_config");
+      expect(call).toBeTruthy();
+      const input = (call?.[1] as { input?: Record<string, unknown> })?.input;
+      expect(input).toMatchObject({ appId: "cli_test123", appSecret: "sec_test_456", unifiedHubMode: true, enabled: true, allowAllUsersInDm: false });
+    });
+  });
+
+  test("从 cc-connect 导入微信按钮调用导入命令并展示结果提示（已配置后不再显示表单）", async () => {
+    let imported = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === "remote_hub_get_status") {
+        if (!imported) return unconfiguredStatus();
+        return { ...makeStatus(), setup: { wechatAllowedUsersCount: 1, feishuHasAppId: false, feishuAllowedUsersCount: 0 } };
+      }
+      if (cmd === "wechat_import_from_cc_connect") {
+        imported = true;
+        return { warning: "已从 cc-connect 导入并锁定 1 个用户", allowedUsersCount: 1 };
+      }
+      return null;
+    });
+    render(<RemoteBridgePanel />);
+    await screen.findByTestId("wechat-import-cc-btn");
+    fireEvent.click(screen.getByTestId("wechat-import-cc-btn"));
+    await waitFor(() => {
+      expect(invokeMock.mock.calls.some(([c]) => c === "wechat_import_from_cc_connect")).toBe(true);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("wechat-setup-card")).toBeNull();
+    });
+    expect(screen.getByText(/已锁定 1 个用户/)).toBeTruthy();
+  });
 });

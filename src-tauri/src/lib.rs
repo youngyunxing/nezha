@@ -349,6 +349,8 @@ pub fn run() {
             cc_bridge::cc_bridge_open_auth_page,
             remote_hub::remote_hub_get_status,
             remote_hub::remote_hub_execution_result,
+            wechat::wechat_save_config,
+            wechat::wechat_import_from_cc_connect,
             unified_session::unified_session_list_records,
             unified_session::unified_session_record_activity,
             feishu::feishu_get_config,
