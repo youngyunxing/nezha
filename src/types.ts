@@ -345,6 +345,17 @@ export interface UnifiedSessionRecord {
   finishedAt?: number | null;
 }
 
+/** `wechat::WeChatStatusView` 微信通道状态视图（不含 token） */
+export interface WeChatStatusView {
+  enabled: boolean;
+  hasToken: boolean;
+  connected: boolean;
+  state: string;
+  detail: string;
+  lastInboundAt?: number | null;
+  lastError?: string | null;
+}
+
 /** 本地 `cc-connect` 桥绑定进度快照（`cc_bridge.rs`，camelCase） */
 export interface CcBindSnapshot {
   inProgress: boolean;

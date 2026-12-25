@@ -100,6 +100,9 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
       sendFeedback: (requestId, correction) =>
         invoke("dispatcher_feedback", { requestId, correction }),
       notify: (message, tone) => argsRef.current.notify(message, tone),
+      reportRemoteResult: (report) => {
+        void invoke("remote_hub_execution_result", { report }).catch(() => {});
+      },
       onDispatchActivity: (ev) => {
         void invoke("unified_session_record_activity", { activity: ev }).catch(() => {});
       },
@@ -118,32 +121,44 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
   const executor = useMemo(() => new DispatchExecutor(deps), [deps]);
   const snapshot = useSyncExternalStore(executor.subscribe, executor.getSnapshot);
 
-  // Step 14：外部飞书入口下发已决策好的 RouteDecision → 由**同一个** DispatchExecutor 单例执行（不重复路由、不跳屏、不开桌面弹窗）
+  // 外部入口（飞书 Step14 直连事件 / 微信+飞书 remote_hub 统一入口）由同一个 DispatchExecutor 单例执行，不重复路由、不跳屏
   useEffect(() => {
     let disposed = false;
-    let unlisten: (() => void) | null = null;
+    const unlisteners: Array<() => void> = [];
     try {
-      const p = listen<{ decision?: RouteDecision; originChannel?: string }>("dispatcher:execute", (ev) => {
-        if (disposed) return;
-        const d = ev.payload?.decision;
-        if (d && d.requestId) {
-          void executor.executePrecomputedDecision(d, d.cleanPrompt ?? "", "feishu");
-        }
-      });
-      void Promise.resolve(p)
-        .then((fn) => {
-          if (disposed) fn();
-          else unlisten = fn;
-        })
-        .catch(() => {
-          /* 非 Tauri / 测试环境无事件桥时忽略 */
-        });
+      const attach = (p: Promise<() => void>) => {
+        void p
+          .then((fn) => {
+            if (disposed) fn();
+            else unlisteners.push(fn);
+          })
+          .catch(() => {});
+      };
+      attach(
+        listen<{ decision?: RouteDecision; originChannel?: string }>("dispatcher:execute", (ev) => {
+          if (disposed) return;
+          const d = ev.payload?.decision;
+          if (d && d.requestId) {
+            void executor.executePrecomputedDecision(d, d.cleanPrompt ?? "", "feishu");
+          }
+        }),
+      );
+      attach(
+        listen<{ decision?: RouteDecision; remote?: { channel: string; chatKey: string; userText: string; requestId: string } }>("remote-hub:execute", (ev) => {
+          if (disposed) return;
+          const d = ev.payload?.decision;
+          const r = ev.payload?.remote;
+          if (d && d.requestId && r) {
+            void executor.executeRemotePrecomputedDecision(d, r.userText || d.cleanPrompt || "", r);
+          }
+        }),
+      );
     } catch {
       /* 测试环境未 mock listen 时忽略 */
     }
     return () => {
       disposed = true;
-      if (unlisten) unlisten();
+      for (const fn of unlisteners) fn();
     };
   }, [executor]);
 
