@@ -581,7 +581,11 @@ interface RouteDecision {
   - 自动读取 `~/.cc-connect/config.toml`（`toml` crate 解析通用 `toml::Value`），取 `[management]` 的 `enabled`/`port`（默认 9820）/`token` 与 `[[projects]]` 列表；不弹任何配置框。
   - 目标项目解析：优先名为 `claude-weixin` 的项目，否则第一个平台含 `weixin` 的 `[[projects]]`（用户「给微信用的那个」所指对象）。目标项目与它的 `platforms` 中判断 `feishu_configured`（是否已配 `feishu`/`lark` 平台）。
   - `management.token` 只存在后端变量/参数里，**绝不放进 Serialize DTO、绝不写日志/telemetry**；所有管理 API 请求 URL 硬编码为 `http://127.0.0.1:<port>`（回环字面量，不接受前端 host），token 只走 `Authorization: Bearer` Header；`reqwest` 客户端固定 `.redirect(Policy::none())` 防 Bearer token 被重定向带走；错误一律 `.without_url()`。
-- **接入流程（用户唯一动作：飞书官方授权确认一次，无需手填任何凭证）**：
+- **备选接入方式（用户直接给出已有飞书应用 `app_id`/`app_secret`，免扫码建应用）**：当用户已有一个现成飞书机器人（例如名为「飞流」的机器人）并提供 `app_id` 与 `app_secret` 时，无需走扫码 `PersonalAgent` 建应用流程，直接：
+  1. 先只读核对 `config.toml` 所有项目的 platforms，确认该 `app_id` **未被其他项目占用**（若已挂在别的项目下，绝不重复 append 到目标项目，防止同 app_id 多 platform 共享长连接导致单聊重复回复），并确认 `~/.nezha/channels/feishu/config.json` 不存在或不是同一 `app_id`（防跨进程抢 WS）；
+  2. 备份原 `config.toml` 到私有 0600 目录并记录 cron 列表与平台基线后，调官方 `POST /api/v1/projects/{target}/add-platform`，body `{ type: "feishu", options: { app_id, app_secret, allow_from: "*" }, work_dir: "", agent_type: "" }`（`claude-weixin` 已有平台存在时 `work_dir`/`agent_type` 不会覆盖原 agent 配置，原 `weixin` 平台保留）；
+  3. 将 `config.toml` 权限收紧为 `0600`，调 `POST /api/v1/restart` 优雅自重启并验证 `uptime_seconds` 回落、`claude-weixin` 同时有 `weixin` 与 `feishu` 且 `connected=true`、cron 总数与启用数与重启前一致，再用飞书 `/auth/v3/tenant_access_token/internal` 与 `/bot/v3/info` 只读验证凭证有效。`app_secret` 只落 `~/.cc-connect/config.toml`（0600），绝不写进仓库代码、文档或 git 提交。
+- **接入流程（扫码方式，用户唯一动作：飞书官方授权确认一次，无需手填任何凭证）**：
   1. `cc_bridge_start_feishu_bind` 预检：`management` 可用、找到目标微信桥项目；若目标项目已配置飞书平台则直接提示已接入不重复覆盖（保护现有机器人配置）。`AtomicBool` 单飞防并发。
   2. 调 `POST /api/v1/setup/feishu/begin`（cc-connect 服务端走飞书官方 `accounts.feishu.cn` PersonalAgent 设备注册 `archetype=PersonalAgent`），拿 `{ device_code, qr_url, interval, expires_in }` 存内存 `BIND_STATE` 快照（不落盘、不写日志），emit `cc-bridge:bind-progress`。
   3. **打开官方授权页**（生成独立 `app_id`，不碰现有 6 个飞书 bot、不与其长连接抢消息）：前端点「打开飞书授权页」调 `cc_bridge_open_auth_page`——后端只打开 `BIND_STATE` 中由 `begin` 返回的那个 `qr_url`，并二次校验必须以 `https://accounts.feishu.cn/` 或 `https://accounts.larksuite.com/` 开头，用 Rust `tauri_plugin_opener` `open_url` 打开（不走 webview opener ACL scope，也不接受前端传任意 URL）。用户可在浏览器直接确认授权，或用飞书 App 扫页面上的官方二维码。
