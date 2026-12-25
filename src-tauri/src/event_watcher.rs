@@ -314,10 +314,12 @@ fn dispatch(app: &AppHandle, ev: &HookEvent) {
                 "agent",
                 serde_json::json!({ "chars": ev.prompt_chars }),
             );
+            crate::remote_hub::touch_pending_reply_activity(&ev.task_id);
             emit_active_status(app, ev, "running");
         }
         "PostToolUse" => {
             bump_activity_epoch(&ev.task_id);
+            crate::remote_hub::touch_pending_reply_activity(&ev.task_id);
             emit_active_status(app, ev, "running");
         }
         // Claude 以交互式 REPL 方式启动,一轮结束后进程不退出、停在等待用户

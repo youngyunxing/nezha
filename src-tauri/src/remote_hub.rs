@@ -20,6 +20,9 @@ use crate::dispatcher::types::DispatchRequest;
 const MAX_PENDING_REPLIES: usize = 200;
 const PENDING_REPLY_SLOW_MS: i64 = 15 * 60 * 1000;
 const PENDING_REPLY_HARD_TIMEOUT_MS: i64 = 2 * 60 * 60 * 1000;
+/// 绝对上限 6 小时：无论中途如何活跃，总时长超过 6h 仍未完成的期望一律清理，防无限延期。
+const PENDING_REPLY_ABSOLUTE_TIMEOUT_MS: i64 = 6 * 60 * 60 * 1000;
+const PENDING_ACTIVITY_TOUCH_THROTTLE_MS: i64 = 60 * 1000;
 /// 启动后会话恢复（--resume 拉起 PTY、落暂态 idle、等待首条 UserPromptSubmit）需要数秒到数十秒：
 /// 宽限期内只做 2h 硬超时与 15min 慢任务提醒，不做「非运行态满 15min」孤儿清理与僵尸审批结算，
 /// 防止恢复窗口误删 pendingReplies 并关掉统一会话卡片，导致后续真正完成时回复无处可发。
@@ -60,6 +63,9 @@ pub struct PendingReply {
     pub created_at: i64,
     #[serde(default)]
     pub slow_notified: bool,
+    /// 最近一次用户提交输入或工具执行成功的时间（无活动超时的计龄基准）；旧记录缺省回落 `created_at`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -223,6 +229,7 @@ pub(crate) fn apply_report_to_state(st: &mut RemoteHubState, report: &RemoteExec
         user_text: report.user_text.clone(),
         created_at: now,
         slow_notified: false,
+        last_activity_at: Some(now),
     };
     st.pending_replies.push(item.clone());
     Some(item)
@@ -283,9 +290,46 @@ pub(crate) fn peer_perm_candidate_tasks_in(st: &RemoteHubState, channel: &str, c
     out
 }
 
-/// 纯函数：超时治理。
-/// - 满 2h 硬上限：一律过期清理并通知（同时由调用方关闭统一会话卡片）；
-/// - 满 15 分钟：若任务正在等你批权限（`input_required`）或处于回复在途（`awaiting_review`，Stop 已触发、
+/// 纯函数：刷新某任务未完成期望的 `last_activity_at`（距上次刷新未满 `throttle_ms` 的不动），返回是否有变更。
+pub(crate) fn touch_pending_reply_activity_in(
+    st: &mut RemoteHubState,
+    task_id: &str,
+    now: i64,
+    throttle_ms: i64,
+) -> bool {
+    if task_id.trim().is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for p in st.pending_replies.iter_mut().filter(|p| p.task_id == task_id) {
+        let last = p.last_activity_at.unwrap_or(p.created_at);
+        if now.saturating_sub(last) >= throttle_ms {
+            p.last_activity_at = Some(now);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 供 `event_watcher` 在 `UserPromptSubmit`/`PostToolUse` 调用：先只读预检，命中可刷新项才拿锁写盘（平时零写盘）。
+pub(crate) fn touch_pending_reply_activity(task_id: &str) {
+    if task_id.trim().is_empty() {
+        return;
+    }
+    let now = chrono::Local::now().timestamp_millis();
+    let needs_write = read_state().pending_replies.iter().any(|p| {
+        p.task_id == task_id
+            && now.saturating_sub(p.last_activity_at.unwrap_or(p.created_at)) >= PENDING_ACTIVITY_TOUCH_THROTTLE_MS
+    });
+    if !needs_write {
+        return;
+    }
+    let _ = mutate_state(|st| touch_pending_reply_activity_in(st, task_id, now, PENDING_ACTIVITY_TOUCH_THROTTLE_MS));
+}
+
+/// 纯函数：超时治理（无活动时长 `idle_age` 按 `last_activity_at.unwrap_or(created_at)` 计；绝对时长 `abs_age` 按 `created_at` 计）。
+/// - 双硬上限：`idle_age` 超 2h（2h 无任何输入/工具活动）或 `abs_age` 超 6h（绝对总时长上限）：一律过期清理并通知；
+/// - 无活动满 15 分钟：若任务正在等你批权限（`input_required`）或处于回复在途（`awaiting_review`，Stop 已触发、
 ///   卡片回填与远程回传即将执行）则安静保留不打扰；若仍在 running 只推一次进度；
 ///   仅当宽限期结束（`allow_orphan_expire` 为 true）且已离开上述活跃/在途状态（如 `interrupted`/`done`）才清理孤儿期望并通知。
 pub(crate) fn apply_timeout_rules(
@@ -299,12 +343,13 @@ pub(crate) fn apply_timeout_rules(
     let mut expired = Vec::new();
     let mut slow = Vec::new();
     st.pending_replies.retain_mut(|p| {
-        let age = now.saturating_sub(p.created_at);
-        if age > PENDING_REPLY_HARD_TIMEOUT_MS {
+        let idle_age = now.saturating_sub(p.last_activity_at.unwrap_or(p.created_at));
+        let abs_age = now.saturating_sub(p.created_at);
+        if idle_age > PENDING_REPLY_HARD_TIMEOUT_MS || abs_age > PENDING_REPLY_ABSOLUTE_TIMEOUT_MS {
             expired.push(p.clone());
             return false;
         }
-        if age > PENDING_REPLY_SLOW_MS {
+        if idle_age > PENDING_REPLY_SLOW_MS {
             if is_task_waiting_user(&p.task_id) || is_task_delivering_reply(&p.task_id) {
                 return true;
             }
@@ -1446,7 +1491,7 @@ mod tests {
     use super::*;
 
     fn pr(id: &str, task: &str, ts: i64) -> PendingReply {
-        PendingReply { id: id.into(), channel: "wechat".into(), chat_key: "u".into(), task_id: task.into(), project_id: "p1".into(), user_text: id.into(), created_at: ts, slow_notified: false }
+        PendingReply { id: id.into(), channel: "wechat".into(), chat_key: "u".into(), task_id: task.into(), project_id: "p1".into(), user_text: id.into(), created_at: ts, slow_notified: false, last_activity_at: Some(ts) }
     }
 
     fn report(status: &str, task_id: Option<&str>) -> RemoteExecutionReport {
@@ -1598,6 +1643,48 @@ mod tests {
         let (expired2, slow2) = apply_timeout_rules(&mut st, PENDING_REPLY_SLOW_MS + 20_000, &is_running, &is_waiting_user, &is_delivering, true);
         assert!(expired2.is_empty() && slow2.is_empty());
         assert_eq!(st.pending_replies.len(), 2, "running 与 waiting-user 两个都保留");
+    }
+
+    #[test]
+    fn pending_reply_activity_refresh_extends_2h_idle_cap_but_never_past_6h_absolute() {
+        let now = 100_000_000i64;
+        let mut st = RemoteHubState::default();
+        // A：3h 前创建，但 20min 前刚有工具活动 → 不再按 created_at 误判超 2h；仍在 running 只推一次慢进度
+        let mut pa = pr("pa", "active-task", now - 3 * 60 * 60 * 1000);
+        pa.last_activity_at = Some(now - 20 * 60 * 1000);
+        st.pending_replies.push(pa);
+        // B：无活动已超 2h → 即便 running 也过期清理
+        let mut pb = pr("pb", "idle-2h-task", now - 3 * 60 * 60 * 1000);
+        pb.last_activity_at = Some(now - PENDING_REPLY_HARD_TIMEOUT_MS - 60_000);
+        st.pending_replies.push(pb);
+        // C：1min 前还在活跃，但总时长已超 6h 绝对上限 → 一律清理
+        let mut pc = pr("pc", "absolute-6h-task", now - PENDING_REPLY_ABSOLUTE_TIMEOUT_MS - 60_000);
+        pc.last_activity_at = Some(now - 60_000);
+        st.pending_replies.push(pc);
+        // D：旧记录无 last_activity_at（serde default None），回落 created_at 计龄
+        let mut pd = pr("pd", "legacy-task", now - PENDING_REPLY_HARD_TIMEOUT_MS - 1);
+        pd.last_activity_at = None;
+        st.pending_replies.push(pd);
+
+        let is_running = |t: &str| t == "active-task" || t == "idle-2h-task";
+        let never = |_t: &str| false;
+        let (expired, slow) = apply_timeout_rules(&mut st, now, &is_running, &never, &never, false);
+        let expired_ids: Vec<&str> = expired.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(expired_ids.len(), 3);
+        assert!(expired_ids.contains(&"pb") && expired_ids.contains(&"pc") && expired_ids.contains(&"pd"));
+        assert_eq!(slow.len(), 1);
+        assert_eq!(slow[0].id, "pa", "只有 20min 无活动的 active-task 收到一次慢进度提醒且保留期望");
+        assert_eq!(st.pending_replies.len(), 1);
+
+        // 纯节流刷新函数：60s 节流窗内不重复改，超过则更新 last_activity_at
+        assert!(touch_pending_reply_activity_in(&mut st, "active-task", now + 60_000, PENDING_ACTIVITY_TOUCH_THROTTLE_MS));
+        assert!(!touch_pending_reply_activity_in(&mut st, "active-task", now + 70_000, PENDING_ACTIVITY_TOUCH_THROTTLE_MS));
+        assert!(!touch_pending_reply_activity_in(&mut st, "no-pending-task", now + 300_000, PENDING_ACTIVITY_TOUCH_THROTTLE_MS));
+
+        // 新登记期望初始化 last_activity_at = created_at
+        let mut fresh = RemoteHubState::default();
+        let item = apply_report_to_state(&mut fresh, &report("sent", Some("t-new")), 12345).unwrap();
+        assert_eq!(item.last_activity_at, Some(12345));
     }
 
     #[test]
