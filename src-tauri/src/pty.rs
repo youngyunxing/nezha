@@ -802,15 +802,24 @@ fn build_claude_cmd(
         "ask" => {
             c.arg("--permission-mode");
             c.arg("default");
+            c.env("NEZHA_SMART_PERM", "0");
         }
         "auto_edit" => {
             c.arg("--permission-mode");
             c.arg("acceptEdits");
+            c.env("NEZHA_SMART_PERM", "0");
         }
         "full_access" => {
-            c.arg("--dangerously-skip-permissions");
+            // 智能放权（统一入口/微信/飞书/协同默认）：普通权限由 PreToolUse Hook 自动 allow 不弹窗，
+            // 只有删文件等敏感权限由 Hook 返回 ask 触发系统确认（input_required）供本人远程/桌面审批。
+            // 不再用 --dangerously-skip-permissions（那会连删文件都静默执行）。
+            c.arg("--permission-mode");
+            c.arg("default");
+            c.env("NEZHA_SMART_PERM", "1");
         }
-        _ => {}
+        _ => {
+            c.env("NEZHA_SMART_PERM", "0");
+        }
     }
     for arg in crate::model_provider::model_args(model) {
         c.arg(arg);
@@ -958,6 +967,23 @@ fn spawn_fork_task_process(
 mod fork_command_tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn full_access_uses_smart_permission_gate_instead_of_skip_all() {
+        let full = build_claude_cmd("claude", "full_access", None, None);
+        let argv: Vec<String> = full.get_argv().iter().map(|s| s.to_string_lossy().into_owned()).collect();
+        assert!(!argv.iter().any(|a| a == "--dangerously-skip-permissions"), "智能放权绝不跳过一切权限: {argv:?}");
+        let pos = argv.iter().position(|a| a == "--permission-mode").expect("has --permission-mode");
+        assert_eq!(argv.get(pos + 1).map(String::as_str), Some("default"));
+        assert_eq!(full.get_env("NEZHA_SMART_PERM"), Some(std::ffi::OsStr::new("1")));
+
+        for (mode, expected_flag, smart) in [("ask", "default", "0"), ("auto_edit", "acceptEdits", "0")] {
+            let c = build_claude_cmd("claude", mode, None, None);
+            let av: Vec<String> = c.get_argv().iter().map(|s| s.to_string_lossy().into_owned()).collect();
+            assert!(av.windows(2).any(|w| w[0] == "--permission-mode" && w[1] == expected_flag));
+            assert_eq!(c.get_env("NEZHA_SMART_PERM"), Some(std::ffi::OsStr::new(smart)));
+        }
+    }
 
     #[test]
     fn resume_initial_prompt_appends_clean_positional_arg_without_touching_flags() {

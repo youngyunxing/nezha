@@ -289,9 +289,19 @@ fn upsert_peer(channel: &str, chat_key: &str, context_token: Option<String>, now
     });
 }
 
-fn find_live_input_required_task() -> Option<(String, String)> {
+fn task_attention_kind(task_id: &str) -> String {
+    crate::event_watcher::attention_kind()
+        .lock()
+        .get(task_id)
+        .cloned()
+        .unwrap_or_else(|| "permission_prompt".to_string())
+}
+
+/// 收集当前所有 `input_required` 任务 `(task_id, label, attention_kind)`（按 task_id 排序保证确定性）。
+fn collect_live_attention_tasks() -> Vec<(String, String, String)> {
     let live_map = crate::event_watcher::last_status().lock().clone();
-    let mut candidates: Vec<(String, String)> = Vec::new();
+    let kind_map = crate::event_watcher::attention_kind().lock().clone();
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
     if let Ok(projects) = crate::storage::load_projects() {
         for p in projects {
             if let Ok(tasks) = crate::storage::load_project_tasks(p.id) {
@@ -301,30 +311,47 @@ fn find_live_input_required_task() -> Option<(String, String)> {
                     }
                     if live_map.get(&t.id).map(String::as_str) == Some("input_required") || (t.status == "input_required" && !live_map.contains_key(&t.id)) {
                         let label = t.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| truncate_chars(&t.prompt, 18).0);
-                        candidates.push((t.id, label));
+                        let kind = kind_map.get(&t.id).map(String::as_str).unwrap_or("permission_prompt").to_string();
+                        candidates.push((t.id, label, kind));
                     }
                 }
             }
         }
     }
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    candidates.into_iter().next()
+    candidates
 }
 
-fn task_is_still_input_required(task_id: &str) -> bool {
+fn find_live_permission_prompt_task() -> Option<(String, String)> {
+    collect_live_attention_tasks()
+        .into_iter()
+        .find(|(_, _, k)| k == "permission_prompt")
+        .map(|(id, label, _)| (id, label))
+}
+
+fn find_live_non_permission_attention_task() -> Option<(String, String)> {
+    collect_live_attention_tasks()
+        .into_iter()
+        .find(|(_, _, k)| k != "permission_prompt")
+        .map(|(id, label, _)| (id, label))
+}
+
+/// 实时仍是 `input_required` 且属于权限审批（`permission_prompt`），而非提问（`elicitation_dialog`）。
+fn task_is_still_permission_prompt(task_id: &str) -> bool {
     let live = crate::event_watcher::last_status().lock().get(task_id).cloned();
-    match live {
+    let still_ir = match live {
         Some(s) => s == "input_required",
         None => crate::storage::load_projects().ok().map(|ps| {
             ps.iter().any(|p| crate::storage::load_project_tasks(p.id.clone()).ok().map(|ts| ts.iter().any(|t| t.id == task_id && t.status == "input_required")).unwrap_or(false))
         }).unwrap_or(false),
-    }
+    };
+    still_ir && task_attention_kind(task_id) == "permission_prompt"
 }
 
 fn write_pty_approval_bytes(app: &AppHandle, task_id: &str, bytes: &[u8]) -> bool {
     use tauri::Manager;
-    // 写前最后一道状态硬门：非 input_required 绝不往终端写审批按键
-    if !task_is_still_input_required(task_id) {
+    // 写前最后一道硬门：非 input_required 或非权限审批（如提问菜单）绝不往终端写审批按键
+    if !task_is_still_permission_prompt(task_id) {
         return false;
     }
     let tm = app.state::<crate::TaskManager>();
@@ -372,10 +399,10 @@ pub(crate) async fn handle_incoming(
     upsert_peer(channel, chat_key, context_token, now);
     let text_trim = user_text.trim();
 
-    // 1) 纯文字远程权限审批（仅在有实时 input_required 任务时生效，否则按正常需求走统一入口）
+    // 1) 纯文字远程权限审批（仅对有实时 permission_prompt 权限确认的任务生效；提问菜单绝不写审批键）
     if !text_trim.is_empty() && image_paths.is_empty() {
         if let Some(intent) = parse_perm_intent(text_trim) {
-            if let Some((task_id, label)) = find_live_input_required_task() {
+            if let Some((task_id, label)) = find_live_permission_prompt_task() {
                 let bytes: &[u8] = match intent {
                     PermIntent::Allow => b"\r",
                     PermIntent::AllowAll => b"\x1b[B\r",
@@ -389,6 +416,13 @@ pub(crate) async fn handle_incoming(
                 }
                 let _ = send_remote_text(channel, chat_key, &format!("未能向会话「{label}」发送审批按键（可能已在桌面处理或终端未就绪），请重试或打开桌面确认。")).await;
                 return;
+            } else if let Some((_qid, qlabel)) = find_live_non_permission_attention_task() {
+                let _ = send_remote_text(
+                    channel,
+                    chat_key,
+                    &format!("会话「{qlabel}」正在向你提问/等你选择选项（不是权限审批）。为避免远程误选菜单，本条「允许/拒绝」未写入；请打开飞流桌面窗口选择选项。"),
+                ).await;
+                return;
             }
         }
     }
@@ -396,7 +430,7 @@ pub(crate) async fn handle_incoming(
     // 2) 基础帮助与状态指令（纯文本，不用卡片按钮）
     if image_paths.is_empty() {
         if text_trim == "/help" || text_trim == "帮助" {
-            let help = "你好！我是飞流统一入口远程助手（微信和飞书共用同一个统一入口）。\n\n直接说需求即可，我会自动转给对应会话、唤醒旧会话或新建会话，回复好了自动发回这里。\n小技巧：\n• 指定模型：直接说「用 Kimi」「用 DeepSeek」\n• 不用协同/协同：说「直接改」或「找人审查」\n• 自动提交代码：单独发「提交」\n• 权限审批：任务等你批权限时直接回「允许」「全部允许」或「拒绝」（不用点卡片按钮）\n• 查状态：发「状态」或 /status";
+            let help = "你好！我是飞流统一入口远程助手（微信和飞书共用同一个统一入口）。\n\n直接说需求即可，我会自动转给对应会话、唤醒旧会话或新建会话，回复好了自动发回这里。\n小技巧：\n• 权限规则：普通权限自动放行不打扰你；只有删文件等敏感权限才发你审批，回「允许」「全部允许」或「拒绝」即可\n• 指定模型：直接说「用 Kimi」「用 DeepSeek」\n• 不用协同/协同：说「直接改」或「找人审查」\n• 自动提交代码：单独发「提交」\n• 查状态：发「状态」或 /status";
             let _ = send_remote_text(channel, chat_key, help).await;
             return;
         }
@@ -533,7 +567,12 @@ pub async fn remote_hub_execution_result(app: AppHandle, report: RemoteExecution
 
     let mut msg = report.message.unwrap_or_else(|| "这条消息暂时无法自动下发，请在桌面查看目标会话。".to_string());
     if report.kind.as_deref() == Some("input_required") {
-        msg.push_str("\n\n你可以直接回复「允许」「全部允许」或「拒绝」远程处理权限（若卡在选项问题请打开桌面确认）。");
+        let is_perm = report.target_task_id.as_deref().map(task_attention_kind).as_deref().unwrap_or("permission_prompt") == "permission_prompt";
+        if is_perm {
+            msg.push_str("\n\n你可以直接回复「允许」「全部允许」或「拒绝」远程处理敏感权限。");
+        } else {
+            msg.push_str("\n\n该会话正在等你选择提问/选项（非权限审批），请打开飞流桌面选择后重发本条消息。");
+        }
         if let Some(tid) = report.target_task_id.as_deref() {
             let _ = mutate_state(|st| st.perm_notified.insert(tid.to_string(), now));
         }
@@ -589,6 +628,7 @@ pub(crate) fn on_task_input_required(task_id: &str) {
     if !should_notify {
         return;
     }
+    let kind = task_attention_kind(task_id);
     let task_id = task_id.to_string();
     tauri::async_runtime::spawn(async move {
         let peers = mutate_state(|st| {
@@ -600,15 +640,19 @@ pub(crate) fn on_task_input_required(task_id: &str) {
             return;
         }
         let label = resolve_task_label(&task_id, None);
-        let hint = tokio::task::spawn_blocking({
-            let tid = task_id.clone();
-            move || last_tool_target_hint(&tid)
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "权限请求或提问确认".to_string());
-        let msg = format!("「{label}」正在等你确认权限/操作（远程统一入口）。\n待处理：{hint}\n\n直接回复文字即可远程处理（不用点卡片按钮）：\n• 允许（批准本次）\n• 全部允许（后续同类一并放行）\n• 拒绝（拒绝本次）");
+        let msg = if kind == "permission_prompt" {
+            let hint = tokio::task::spawn_blocking({
+                let tid = task_id.clone();
+                move || last_tool_target_hint(&tid)
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "敏感命令或文件操作".to_string());
+            format!("🔒 敏感权限请求（普通权限已自动放行，只有删文件等敏感操作才找你）。\n「{label}」待处理：{hint}\n\n直接回复文字即可远程审批：\n• 允许（批准本次）\n• 全部允许（本次会话后续同类也放行）\n• 拒绝（拒绝本次）")
+        } else {
+            format!("❓ 提问待回答（非权限审批）\n「{label}」正在向你提问/等你选择选项。\n为避免远程误选菜单，请打开飞流桌面窗口选择选项；选择后任务会继续执行。")
+        };
         for p in peers {
             let _ = send_remote_text(&p.channel, &p.chat_key, &msg).await;
         }

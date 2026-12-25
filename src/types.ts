@@ -1047,7 +1047,7 @@ export interface SessionUsage {
 const PERM_LABELS: Record<PermissionMode, string> = {
   ask: "每次询问",
   auto_edit: "自动编辑",
-  full_access: "完全访问",
+  full_access: "智能放权",
 };
 
 export function permissionModeLabel(mode: PermissionMode, _agent?: AgentType): string {

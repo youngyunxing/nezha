@@ -445,9 +445,29 @@ pub(crate) fn last_status() -> &'static Mutex<HashMap<String, String>> {
     LAST_STATUS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 记录每个 task 当前 `input_required` 的具体类型：`permission_prompt`（权限审批）或 `elicitation_dialog`（提问/选项）。
+/// 供 remote_hub 区分远程文字审批（只许批权限）与提问（禁止远程按允许乱选菜单）。
+static ATTENTION_KIND: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+pub(crate) fn attention_kind() -> &'static Mutex<HashMap<String, String>> {
+    ATTENTION_KIND.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 纯函数：空 notification_type（旧版 hook 未上报）兼容归为 `permission_prompt`，其余保留原类型。
+pub(crate) fn normalize_attention_kind(raw: &str) -> &str {
+    if raw.trim().is_empty() {
+        "permission_prompt"
+    } else {
+        raw
+    }
+}
+
 /// 记录一次状态（含后端自己发的 spawn/idle），供退出时判断「是不是在干活时挂的」。
 /// 若相比上次记录的状态发生变化，顺带旁路记一条 telemetry `task.status_changed`。
 pub(crate) fn note_status(task_id: &str, status: &str) {
+    if status != "input_required" {
+        attention_kind().lock().remove(task_id);
+    }
     let prev = last_status()
         .lock()
         .insert(task_id.to_string(), status.to_string());
@@ -473,6 +493,14 @@ fn emit_active_status(app: &AppHandle, ev: &HookEvent, status: &str) {
     let tm = app.state::<TaskManager>();
     if !tm.child_handles.lock().contains_key(&ev.task_id) {
         return;
+    }
+    // 先刷新 attention_kind 再走同状态去重早退：连续两条 input_required（如先提问后权限）也要更新类型
+    if status == "input_required" {
+        attention_kind()
+            .lock()
+            .insert(ev.task_id.clone(), normalize_attention_kind(&ev.notification_type).to_string());
+    } else {
+        attention_kind().lock().remove(&ev.task_id);
     }
     let prev = {
         let mut last = last_status().lock();
@@ -549,6 +577,9 @@ mod tests {
     fn legacy_notification_without_type_keeps_old_attention_behavior() {
         let ev = hook_event("Notification");
         assert!(notification_requires_attention(&ev));
+        assert_eq!(normalize_attention_kind(""), "permission_prompt");
+        assert_eq!(normalize_attention_kind("permission_prompt"), "permission_prompt");
+        assert_eq!(normalize_attention_kind("elicitation_dialog"), "elicitation_dialog");
     }
 
     #[test]

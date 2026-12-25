@@ -297,6 +297,142 @@ function handleUserPromptSubmitContext(payload, sessionId) {
   }
 }
 
+// ── 智能放权门禁（普通权限自动 allow、敏感权限 ask 由本人批；提问与 MCP 不自动放行） ──
+// 纯函数无状态：每个 hook 进程独立计算并输出同一份决策，不依赖 wx 去重锁输赢。
+
+const SMART_ALLOW_TOOLS = new Set([
+  "Read",
+  "Glob",
+  "Grep",
+  "TodoWrite",
+  "BashOutput",
+  "WebSearch",
+  "WebFetch",
+  "Task",
+  "Skill",
+]);
+const SMART_FILE_WRITE_TOOLS = new Set(["Edit", "Write", "NotebookEdit"]);
+// 交互提问/计划确认：绝不自动 allow 跳过用户选择（返回 none 走原生交互与 input_required）
+const SMART_INTERACTIVE_TOOLS = new Set(["AskUserQuestion", "ExitPlanMode", "EnterPlanMode"]);
+
+export function isSensitiveWritePath(rawPath) {
+  const raw = String(rawPath || "")
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .replace(/\\/g, "/");
+  if (!raw) return false;
+  const home = String(process.env.HOME || homedir() || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "");
+  const full = raw.startsWith("~/") && home ? home + raw.slice(1) : raw;
+  const s = full.toLowerCase();
+  if (s === "/etc" || s.startsWith("/etc/") || s.startsWith("/private/etc/")) return true;
+  if (s === "/system" || s.startsWith("/system/")) return true;
+  for (const prefix of ["/usr/", "/bin/", "/sbin/", "/usr/local/etc/"]) {
+    if (s.startsWith(prefix)) return true;
+  }
+  if (/(^|\/)\.ssh(\/|$)/.test(s)) return true;
+  if (/(^|\/)\.gnupg(\/|$)/.test(s)) return true;
+  if (/(^|\/)\.aws\/credentials$/.test(s)) return true;
+  // 防自我提权：修改 Hook/权限配置文件必须本人确认
+  if (/(^|\/)\.claude\/settings(\.local)?\.json$/.test(s)) return true;
+  return false;
+}
+
+const BASH_RISK_RULES = [
+  // 删除文件/目录（锚定命令起始或分隔符边界，不误伤 grep rm file 之类参数文本）
+  {
+    re: /(?:^|[\n;&|(])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:rm|rmdir|unlink|shred|srm)(?:\s|$)/,
+    reason: "删除文件/目录属于敏感操作，需你确认",
+  },
+  { re: /\bfind\s+[^;&|]*\s-delete(?:\s|$)/, reason: "find -delete 批量删除文件需确认" },
+  {
+    re: /\bgit\s+(?:-C\s+\S+\s+)?clean\b[^;&|]*\s-[a-zA-Z]*f[a-zA-Z]*(?:\s|$)/,
+    reason: "git clean -f 强制删除未跟踪文件需确认",
+  },
+  {
+    re: /(?:shutil\.rmtree|os\.remove|os\.unlink|fs\.rmSync|fs\.unlinkSync|fs\.rm|fs\.unlink)\s*\(/,
+    reason: "脚本调用删除文件 API 需确认",
+  },
+  { re: /\bRemove-Item\b/i, reason: "删除文件命令 Remove-Item 需确认" },
+  // 磁盘与系统破坏
+  { re: /\bmkfs(?:\.[a-zA-Z0-9]+)?\b/, reason: "格式化文件系统属高危操作，需确认" },
+  { re: /\bdd\b[^;&|]*\bof=/, reason: "dd 覆写设备/文件属高危操作，需确认" },
+  {
+    re: /\bdiskutil\s+(?:eraseDisk|eraseVolume|reformat|zeroDisk|secureErase|partitionDisk)\b/i,
+    reason: "磁盘擦除/分区操作需确认",
+  },
+  // 提权
+  { re: /(?:^|[\n;&|(])\s*(?:sudo|su)(?:\s|$)/, reason: "提权操作（sudo/su）需确认" },
+  // Git 破坏历史/强删分支/丢弃工作区改动
+  { re: /\bgit\s+(?:-C\s+\S+\s+)?reset\b[^;&|]*--hard\b/, reason: "git reset --hard 会丢弃提交与工作区改动，需确认" },
+  {
+    re: /\bgit\s+(?:-C\s+\S+\s+)?push\b[^;&|]*(?:--force(?:-with-lease)?\b|\s-[a-zA-Z]*f(?:\s|$))/,
+    reason: "git 强制推送会覆盖远端历史，需确认",
+  },
+  { re: /\bgit\s+(?:-C\s+\S+\s+)?branch\b[^;&|]*\s-[a-zA-Z]*D(?:\s|$)/, reason: "git branch -D 强制删除分支需确认" },
+  {
+    re: /\bgit\s+(?:-C\s+\S+\s+)?checkout\s+(?:--(?:\s|$)|\.(?:\s|$))/,
+    reason: "git checkout 丢弃文件改动属敏感操作，需确认",
+  },
+  {
+    re: /\bgit\s+(?:-C\s+\S+\s+)?restore\b[^;&|]*(?:--worktree|\.(?:\s|$))/,
+    reason: "git restore 覆盖工作区改动需确认",
+  },
+  // 进程强杀（防误杀运行中 App、cc-connect 等服务）
+  { re: /\bpkill\b/, reason: "pkill 按名称批量杀进程需确认" },
+  { re: /\bkillall\b/, reason: "killall 杀同名全部进程需确认" },
+  { re: /\bkill\s+[^;&|]*(?:-9|-KILL)(?:\s|$)/, reason: "kill -9 强杀进程需确认" },
+  // 下载即执行
+  {
+    re: /\b(?:curl|wget)\b[^|;&]*\|\s*(?:sudo\s+)?(?:\S+\/)?(?:ba)?sh\b/,
+    reason: "下载远程脚本并直接执行属高危操作，需确认",
+  },
+  // Bash 重定向/tee 写系统或密钥路径
+  {
+    re: /(?:>>?\s*|tee\s+(?:-[a-zA-Z]+\s+)*)["']?(?:\/etc\/|\/private\/etc\/|\/System\/|~\/\.ssh\/|~\/\.gnupg\/|~\/\.aws\/credentials)/,
+    reason: "写入系统或密钥目录属敏感操作，需确认",
+  },
+];
+
+export function classifyBashRisk(command) {
+  const cmd = String(command || "").slice(0, 20000);
+  if (!cmd.trim()) return null;
+  for (const rule of BASH_RISK_RULES) {
+    if (rule.re.test(cmd)) return rule.reason;
+  }
+  return null;
+}
+
+export function decidePreToolPermission(toolName, toolInput) {
+  const name = String(toolName || "").trim();
+  const input = toolInput && typeof toolInput === "object" ? toolInput : {};
+  if (!name || SMART_INTERACTIVE_TOOLS.has(name)) return { decision: "none", reason: "" };
+  // MCP 工具交给配置/能力挂载 permissions.deny 与原生规则，绝不用 hook allow 覆盖
+  if (name.startsWith("mcp__")) return { decision: "none", reason: "" };
+
+  if (name === "Bash") {
+    const cmd = typeof input.command === "string" ? input.command : "";
+    if (!cmd.trim()) return { decision: "none", reason: "" };
+    const risk = classifyBashRisk(cmd);
+    if (risk) return { decision: "ask", reason: risk };
+    return { decision: "allow", reason: "普通命令权限已按飞流智能放权自动放行" };
+  }
+
+  if (SMART_FILE_WRITE_TOOLS.has(name)) {
+    const target = input.file_path || input.notebook_path || "";
+    if (isSensitiveWritePath(target)) {
+      return { decision: "ask", reason: "写入系统、密钥或权限配置路径属敏感操作，需确认" };
+    }
+    return { decision: "allow", reason: "普通文件编辑权限已按飞流智能放权自动放行" };
+  }
+
+  if (SMART_ALLOW_TOOLS.has(name)) {
+    return { decision: "allow", reason: "普通工具权限已按飞流智能放权自动放行" };
+  }
+  return { decision: "none", reason: "" };
+}
+
 const agentFromPayload = (payload) => {
   if (payload && (payload.hook_event_name || payload.transcript_path)) return "claude";
   return "other";
@@ -336,10 +472,75 @@ function finish() {
     if (ownerAgent && ownerAgent !== "shell" && agent !== ownerAgent) {
       process.exit(0);
     }
+    // 脚本头部契约守卫：非 Nezha 托管任务（缺 NEZHA_TASK_ID / NEZHA_EVENT_DIR）一律静默退出，绝不写盘或做权限决策
+    if (!taskId || !eventDir) {
+      process.exit(0);
+    }
 
     const ev = pick(payload, "hook_event_name", "hookEventName", "event");
     const sessionId =
       pick(payload, "session_id", "sessionId") || process.env.CLAUDE_CODE_SESSION_ID || "";
+
+    // PreToolUse 智能放权决策：纯函数无状态，双 settings 通道下各进程输出完全一致的决策，
+    // 不依赖 wx 锁输赢（避免输家 exit 0 或锁异常导致敏感 ask 决策丢失）；wx 锁只用于 events.jsonl 去重落盘。
+    if (ev === "PreToolUse") {
+      const smart = process.env.NEZHA_SMART_PERM === "1";
+      const perm = smart
+        ? decidePreToolPermission(payload.tool_name, payload.tool_input)
+        : { decision: "none", reason: "" };
+      let won = false;
+      try {
+        const preLockDir = join(eventDir, ".locks");
+        mkdirSync(preLockDir, { recursive: true });
+        const tuid =
+          typeof payload.tool_use_id === "string" && payload.tool_use_id ? payload.tool_use_id : "";
+        const fb =
+          "t_" +
+          sha256Hex(String(payload.tool_name || "") + JSON.stringify(payload.tool_input || {})).slice(0, 16);
+        writeFileSync(
+          join(preLockDir, sha256Hex(`${sessionId || taskId}:pretool:${tuid || fb}`) + ".lock"),
+          String(Date.now()),
+          { flag: "wx" },
+        );
+        won = true;
+      } catch {
+        won = false;
+      }
+      if (won) {
+        try {
+          const line =
+            JSON.stringify({
+              ts: Date.now(),
+              task_id: taskId,
+              agent,
+              event: ev,
+              session_id: sessionId,
+              transcript_path: pick(payload, "transcript_path", "transcriptPath"),
+              cwd: pick(payload, "cwd"),
+              tool_name: pick(payload, "tool_name", "toolName"),
+              permission_mode: pick(payload, "permission_mode", "permissionMode"),
+              notification_type: "",
+              prompt_chars: 0,
+            }) + "\n";
+          mkdirSync(eventDir, { recursive: true });
+          appendFileSync(join(eventDir, "events.jsonl"), line);
+        } catch {
+          // 事件日志写失败绝不阻塞权限决策输出
+        }
+      }
+      if (perm.decision === "allow" || perm.decision === "ask") {
+        process.stdout.write(
+          JSON.stringify({
+            hookSpecificOutput: {
+              hookEventName: "PreToolUse",
+              permissionDecision: perm.decision,
+              permissionDecisionReason: perm.reason,
+            },
+          }),
+        );
+      }
+      process.exit(0);
+    }
 
     // 1) 先抢 `wx` 独占锁：锁文件 writeFileSync 的 EEXIST → 确定有别的通道进程赢了，立即静默退出；
     //    目录创建或写锁的其他 IO 错误 → 降级只写 events.jsonl，不输出 additionalContext stdout（宁可少注一次不可重注）。
