@@ -51,7 +51,7 @@ import { useTerminalManager } from "./hooks/useTerminalManager";
 import { useDispatcher } from "./hooks/useDispatcher";
 import { useCollabWorkflow } from "./hooks/useCollabWorkflow";
 import type { WorkspaceMergeReport, CommitMergeReport } from "./types";
-import { matchProjectMention } from "./utils/collabLogic";
+import { collabStageLabel, matchProjectMention } from "./utils/collabLogic";
 import { CollabStatusBanner } from "./components/collab/CollabStatusBanner";
 import type { DispatchCreateTaskInput, ViewSnapshot } from "./utils/dispatchExecutor";
 import { DispatcherBanner } from "./components/dispatcher/DispatcherBanner";
@@ -2363,7 +2363,21 @@ function App() {
           collab.showRunInBanner(id);
         }}
         onFinishNow={collab.finishRunNow}
+        onSubmitFollowUp={collab.submitFollowUp}
       />
+      {collab.pillRun && (
+        <button
+          type="button"
+          className="cl-reopen-pill"
+          data-testid="collab-reopen-pill"
+          title={`协同目标：${collab.pillRun.objective}\n${collab.pillRun.statusNote}`}
+          onClick={() => {
+            if (collab.pillRun) collab.showRunInBanner(collab.pillRun.runId);
+          }}
+        >
+          协同进度：{collabStageLabel(collab.pillRun)} · 点击展开/参与
+        </button>
+      )}
       <DispatcherBanner
         banner={dispatcher.snapshot.banner}
         onRevert={() => void dispatcher.feedback("revert_jump")}

@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { invoke } from "@tauri-apps/api/core";
 import type { CollabPlan, CollabReview, CollabRunRecord, Project, SessionUsage, Task } from "../types";
 import { CollabRunner, type CollabStartConfig } from "../utils/collabRunner";
+import { buildBracketedPaste, PASTE_ENTER_DELAY_MS } from "../utils/dispatchExec";
+import { pickInitialCollabBannerRunId, pickLatestCollabRun } from "../utils/collabLogic";
 
 export interface UseCollabWorkflowArgs {
   tasks: Task[];
@@ -52,6 +54,28 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
           getProjects: () => argsRef.current.projects,
           submitNewTask: (input) => argsRef.current.submitNewTask(input),
           resumeTaskWithPrompt: (task, prompt) => argsRef.current.resumeTaskWithPrompt(task, prompt),
+          sendFollowUpToExecutor: async (task, prompt) => {
+            const latest = argsRef.current.tasks.find((t) => t.id === task.id) ?? task;
+            if (latest.status === "input_required") return false;
+            // 活着且空闲/待查看的原 PTY：直接 bracketed paste 进原进程（保留上下文与终端缓冲，不重启会话）
+            if (latest.status === "idle" || latest.status === "awaiting_review") {
+              const activeIds = await invoke<string[]>("get_active_task_ids").then((v) => v, () => [] as string[]);
+              if (activeIds.includes(task.id)) {
+                const okPaste = await invoke("send_input", { taskId: task.id, data: buildBracketedPaste(prompt) }).then(
+                  () => true,
+                  () => false,
+                );
+                if (!okPaste) return false;
+                await new Promise<void>((resolve) => setTimeout(resolve, PASTE_ENTER_DELAY_MS));
+                const nowT = argsRef.current.tasks.find((t) => t.id === task.id);
+                if (nowT?.status === "input_required") return false; // 粘贴与回车之间弹出权限：绝不代按回车
+                await invoke("send_input", { taskId: task.id, data: "\r" });
+                return true;
+              }
+            }
+            // 进程已退出/休眠（done/interrupted 等）：走 --resume + initialPrompt 唤醒续聊
+            return argsRef.current.resumeTaskWithPrompt(task, prompt);
+          },
           mergeWorktreesToWorkspace: (a) =>
             argsRef.current.mergeWorktreesToWorkspace
               ? argsRef.current.mergeWorktreesToWorkspace(a)
@@ -84,6 +108,11 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
       .then((list) => {
         if (!alive) return;
         runner.hydrate(Array.isArray(list) ? list : []);
+        // 重启/刷新后自动把最近一条活跃/暂停/失败的协同重新挂到进度卡上（修复旧版 bannerRunId 永远为 null 不显示的问题）
+        const initialId = pickInitialCollabBannerRunId(runner.getSnapshot());
+        if (initialId) {
+          setBannerRunId((cur) => cur ?? initialId);
+        }
       })
       .catch(() => {});
     return () => {
@@ -125,9 +154,12 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
     startFromConfirm,
     bannerRun: activeBannerRun,
     bannerVisible: Boolean(activeBannerRun && dismissedRunId !== activeBannerRun.runId),
+    // 横幅收起时给出最近一条协同作为右下角重开胶囊的数据源
+    pillRun: activeBannerRun && dismissedRunId !== activeBannerRun.runId ? null : pickLatestCollabRun(runs),
     showRunInBanner,
     dismissBanner,
     resumeRun: (runId: string, opts?: { skipPlanner?: boolean }) => runner.resumeRun(runId, opts),
+    submitFollowUp: (runId: string, instruction: string) => runner.submitUserFollowUp(runId, instruction),
     cancelRun: (runId: string) => void runner.cancelRun(runId),
     finishRunNow: (runId: string) => runner.finishRunNow(runId),
     jumpToTask: (projectId: string, taskId: string) => argsRef.current.jumpToTask(projectId, taskId),

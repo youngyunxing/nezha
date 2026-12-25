@@ -204,6 +204,36 @@ export function isCollabActiveStage(stage: string): stage is CollabActiveStage {
   return stage === "planning" || stage === "executing" || stage === "fixing" || stage === "reviewing";
 }
 
+/** 区分「真预算耗尽暂停」与「Planner/Reviewer 超时、恢复中断等非预算暂停」（共用 paused_budget stage 但 UI 不应误导为 Token 不足）。 */
+export function isBudgetPauseReason(reason: string | null | undefined): boolean {
+  const r = (reason ?? "").trim();
+  if (!r) return false;
+  return r.includes("时间预算已耗尽") || r.includes("Token 预算已耗尽") || r.includes("估算成本预算已达上限");
+}
+
+/** 用户在暂停/完成后追加的要求：包装为发给执行器的新一轮 prompt（不改原始 objective、不污染历史需求）。 */
+export function buildUserFollowUpPrompt(objective: string, instruction: string): string {
+  const ins = instruction.trim();
+  return (
+    `【用户追加要求（请优先响应本次新指示）】\n${ins}\n\n` +
+    `（背景：这是协同目标「${objective.trim().slice(0, 300)}」的后续调整。请在当前已有工作区与已完成成果基础上继续修改，保留无冲突部分；` +
+    `完成后运行相关测试/自测验证，改动保留在工作区供查看，**不要执行 git commit 或 git push**，最后用简洁中文说明本次改了什么与验证结果。）`
+  );
+}
+
+/** App 重启 hydrate 后自动展示哪条协同进度卡：优先最近更新的活跃推进/暂停/失败 run；纯 done/cancelled 历史不主动弹。 */
+export function pickInitialCollabBannerRunId(runs: readonly CollabRunRecord[]): string | null {
+  const sorted = [...runs].sort((a, b) => b.updatedAt - a.updatedAt);
+  const hit = sorted.find((r) => isCollabActiveStage(r.stage) || r.stage === "paused_budget" || r.stage === "failed");
+  return hit?.runId ?? null;
+}
+
+/** 收起进度卡后右下角「重开胶囊」展示的最近一条协同（按 updatedAt 降序取第一条）。 */
+export function pickLatestCollabRun(runs: readonly CollabRunRecord[]): CollabRunRecord | null {
+  if (runs.length === 0) return null;
+  return [...runs].sort((a, b) => b.updatedAt - a.updatedAt)[0] ?? null;
+}
+
 /** 页面重载/应用重启恢复时：把处于自动编排阶段的记录转为暂停待确认，绝不盲目重复拉起 PTY。 */
 export function recoverInterruptedRun(run: CollabRunRecord, nowMs: number): CollabRunRecord {
   if (!isCollabActiveStage(run.stage)) return run;

@@ -215,6 +215,84 @@ describe("CollabStatusBanner 协同状态卡", () => {
     expect(onResume).toHaveBeenCalledWith("run_ui_1", { skipPlanner: true });
   });
 
+  test("非预算暂停（Planner 超时）标明非预算并给出重试 Planner 与跳过按钮", () => {
+    const onResume = vi.fn();
+    const run = makeRun({
+      stage: "paused_budget",
+      pausedFromStage: "planning",
+      plan: null,
+      budgetPauseReason: "Planner 调用失败/超时：辅助模型调用超时（120 秒）",
+    });
+    render(
+      <CollabStatusBanner
+        run={run}
+        visible
+        tasks={[task]}
+        onClose={() => {}}
+        onJumpTask={() => {}}
+        onCancel={() => {}}
+        onResume={onResume}
+        onFinishNow={() => {}}
+      />,
+    );
+    expect(screen.getByTestId("collab-non-budget-tag").textContent).toContain("非预算暂停");
+    expect(screen.getByTestId("collab-budget-line").textContent).toContain("本次暂停非 Token/预算耗尽");
+    expect(screen.queryByText(/不会自动 merge/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "重试 Planner 规划" }));
+    expect(onResume).toHaveBeenCalledWith("run_ui_1");
+  });
+
+  test("完成后展示追加要求输入框：IME 组合态 Enter 不发，正常 Enter 调用回调并处理结果", async () => {
+    const onSubmitFollowUp = vi.fn(async (_id: string, _text: string) => ({ ok: true }));
+    const run = makeRun({ stage: "done" });
+    const idleTask: Task = { ...task, status: "idle" };
+    render(
+      <CollabStatusBanner
+        run={run}
+        visible
+        tasks={[idleTask]}
+        onClose={() => {}}
+        onJumpTask={() => {}}
+        onCancel={() => {}}
+        onResume={() => {}}
+        onFinishNow={() => {}}
+        onSubmitFollowUp={onSubmitFollowUp}
+      />,
+    );
+    const input = screen.getByTestId("collab-followup-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "把视频做成 30 秒口播版" } });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229, isComposing: true });
+    expect(onSubmitFollowUp).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(onSubmitFollowUp).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onSubmitFollowUp).toHaveBeenCalledTimes(1));
+    expect(onSubmitFollowUp).toHaveBeenCalledWith("run_ui_1", "把视频做成 30 秒口播版");
+    await waitFor(() => expect(input.value).toBe(""));
+  });
+
+  test("追加要求返回失败时在卡片内展示错误原因", async () => {
+    const onSubmitFollowUp = vi.fn(async () => ({ ok: false, error: "执行器正在弹权限菜单" }));
+    render(
+      <CollabStatusBanner
+        run={makeRun({ stage: "paused_budget" })}
+        visible
+        tasks={[task]}
+        onClose={() => {}}
+        onJumpTask={() => {}}
+        onCancel={() => {}}
+        onResume={() => {}}
+        onFinishNow={() => {}}
+        onSubmitFollowUp={onSubmitFollowUp}
+      />,
+    );
+    fireEvent.change(screen.getByTestId("collab-followup-input"), { target: { value: "继续" } });
+    fireEvent.click(screen.getByTestId("collab-followup-send"));
+    await waitFor(() => expect(screen.getByTestId("collab-followup-error").textContent).toContain("执行器正在弹权限菜单"));
+  });
+
   test("active 阶段取消按钮调用 onCancel，收起按钮调用 onClose 不取消", () => {
     const onCancel = vi.fn();
     const onClose = vi.fn();

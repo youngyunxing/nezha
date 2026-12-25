@@ -94,7 +94,7 @@ ErrorBoundary  (全局兜底)
             │   └── FileSearch   — 文件列表上方的「文件名 + 文件类型(多选)」两行搜索
             ├── GitChanges → GitDiffViewer     — 暂存/未暂存变更
             ├── GitHistory → GitDiffViewer     — 提交日志、提交差异查看器
-            ├── CollabStatusBanner（多模型协同默认开启、预算内免确认自动跑；底部进度卡在超预算暂停/完成时提供「继续/保留现场结束/取消」。由 `hooks/useCollabWorkflow.ts` + `utils/collabRunner.ts` 驱动；Executor/Worker 走 `App.tsx` 既有 `handleSubmitTask`/`resumeDispatchTask`；并行 worktree 跑完自动原子合入主工作区不 commit）
+            ├── CollabStatusBanner（多模型协同默认开启、预算内免确认自动跑；底部进度卡在暂停/失败/完成时提供断点继续、「追加要求」续聊输入框与「保留现场结束/取消」，运行/超预算可区分非预算超时暂停；重启自动恢复最近活跃/暂停 run，X 收起后右下角 `.cl-reopen-pill` 胶囊可重开，详见 `docs/dispatcher-prd.md` Step 13；由 `hooks/useCollabWorkflow.ts` + `utils/collabRunner.ts` 驱动；Executor/Worker 走 `App.tsx` 既有 `handleSubmitTask`/`resumeDispatchTask` 与活 PTY `send_input` 粘贴；并行 worktree 跑完自动原子合入主工作区不 commit）
             └── AutonomyPanel（`components/autonomy/`）— 当前含「规则 / 记录 / 能力 / 洞察 / 审计」Tab（记录 Tab 内含活文档白名单/还原/漂移体检，洞察 Tab 展示确定性聚合指标、复盘提案采纳/忽略与脱敏导出）；能力 Tab（`CapabilityTab.tsx`）默认 G0 确定性审计（无 G1 勾选开关），本机能力显示三层归属徽标与分类标签并支持纯 chips 分类筛选；样式在 `styles/autonomy.css`（`au-*` 前缀类，无 inline `style={{}}`）；Markdown 预览统一走 `utils/markdownSafe.ts`（Marked + DOMPurify）+ `MarkdownPreviewContent`
 ```
 

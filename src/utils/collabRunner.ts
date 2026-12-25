@@ -4,6 +4,7 @@ import {
   buildExecutorPrompt,
   buildFixPrompt,
   buildReviewerInvokeInput,
+  buildUserFollowUpPrompt,
   buildWorkerPrompt,
   checkBudgetWindowJs,
   computeEffectivePassJs,
@@ -56,6 +57,8 @@ export interface CollabRunnerCallbacks {
     permissionMode: string;
   }): Promise<string | null>;
   resumeTaskWithPrompt(task: Task, prompt: string): Promise<boolean>;
+  /** 可选：给用户追加要求用——活 PTY 安全粘贴、死进程 resume；未注入时回落 resumeTaskWithPrompt。 */
+  sendFollowUpToExecutor?(task: Task, prompt: string): Promise<boolean>;
   cancelTask(task: Task): Promise<void>;
   /** 协同结束时把并行 worktree 改动自动原子合入主工作区（不 commit、不动 HEAD） */
   mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[] }) => Promise<{ summary: string }>;
@@ -291,6 +294,72 @@ export class CollabRunner {
     );
     void this.stepRun(runId, ctrl).catch((e) => this.failRun(runId, ctrl, `恢复编排异常：${errText(e)}`));
     return true;
+  }
+
+  /**
+   * 用户在非自动推进阶段（暂停/失败/完成/取消）追加一句话要求，发给 Executor 继续新一轮并照常走 Reviewer。
+   * 保护：活跃推进中拒绝；input_required 权限菜单绝不写 PTY；并行多 worker 不做单点写入（让用户进对应窗口续聊）。
+   */
+  async submitUserFollowUp(runId: string, instruction: string): Promise<{ ok: boolean; error?: string }> {
+    const cleanIns = instruction.trim();
+    if (!cleanIns) return { ok: false, error: "请先填写要补充的要求。" };
+    const cur = this.getRun(runId);
+    if (!cur) return { ok: false, error: "找不到这条协同记录。" };
+    if (isCollabActiveStage(cur.stage)) {
+      return { ok: false, error: "协同正在自动推进中；如需手动接管对话，请先点「保留现场结束编排」。" };
+    }
+    if (cur.parallelWorkers && cur.workerTaskIds.length > 1) {
+      return { ok: false, error: "并行多子任务请点上方对应子任务芯片进入各自会话窗口补充要求，避免一条指令同时改多个 worktree。" };
+    }
+    const targetId = cur.executorTaskId ?? cur.workerTaskIds[0] ?? null;
+    const task = targetId ? this.callbacks.getTasks().find((t) => t.id === targetId) : undefined;
+    if (!targetId || !task) {
+      return { ok: false, error: "执行器会话尚未创建（可点上方继续/重试规划，或点「跳过 Planner 直接执行」先跑起来）。" };
+    }
+    if (task.status === "input_required") {
+      return { ok: false, error: "执行器正在弹权限/提问菜单，请先点上方执行器卡片去窗口处理后再发追加要求。" };
+    }
+
+    const prompt = buildUserFollowUpPrompt(cur.objective, cleanIns);
+    const sender = this.callbacks.sendFollowUpToExecutor
+      ? this.callbacks.sendFollowUpToExecutor(task, prompt)
+      : this.callbacks.resumeTaskWithPrompt(task, prompt);
+    let ok: boolean;
+    try {
+      ok = await sender;
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      return { ok: false, error: "追加要求未能送达执行器（终端可能未就绪或刚弹出权限确认），请点上方执行器卡片到窗口确认后重试。" };
+    }
+
+    // 下发成功后才改状态与切新循环（下发失败保持原暂停/完成状态，绝不假跑）
+    const now = this.clock.now();
+    const ctrl = Symbol(`${runId}-user-followup`);
+    this.ctrlMap.set(runId, ctrl);
+    this.mergeTriggeredRuns.delete(runId); // 新一轮可能产生新改动；后端按 sha256 幂等跳过已合 patch
+    const limits = checkBudgetWindowJs(cur.limits, cur.budgetWindowStartedAt || cur.startedAt, now, cur.usedTotalTokens)
+      ? extendLimitsForResumeJs(cur.limits)
+      : cur.limits;
+    this.patch(
+      runId,
+      null,
+      (r) => ({
+        ...r,
+        limits,
+        stage: "executing",
+        stageStartedAt: now,
+        executorStartedAt: now,
+        budgetWindowStartedAt: now,
+        budgetPauseReason: null,
+        pausedFromStage: null,
+        error: null,
+        statusNote: "已收到你的追加要求并交给执行器，正在执行新一轮…",
+      }),
+    );
+    void this.stepRun(runId, ctrl).catch((e) => this.failRun(runId, ctrl, `追加要求编排异常：${errText(e)}`));
+    return { ok: true };
   }
 
   private pauseRun(runId: string, ctrl: symbol, fromStage: string, reason: string) {

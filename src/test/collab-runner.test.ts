@@ -2,9 +2,13 @@ import { describe, expect, test, vi } from "vitest";
 import type { CollabPlan, CollabReview, CollabRunRecord, Project, Task, TaskStatus } from "../types";
 import {
   buildExecutorPrompt,
+  buildUserFollowUpPrompt,
   computeEffectivePassJs,
   evaluateExecutorTurn,
+  isBudgetPauseReason,
   matchProjectMention,
+  pickInitialCollabBannerRunId,
+  pickLatestCollabRun,
   recoverInterruptedRun,
   resolveResumeStage,
   stripCollabFlags,
@@ -150,6 +154,96 @@ const baseStart = {
 };
 
 describe("collabLogic 纯函数边界", () => {
+  test("预算暂停与非预算暂停区分、重启横幅选择与追加 prompt 构造", () => {
+    expect(isBudgetPauseReason("Token 预算已耗尽（100 ≥ 100），已暂停协同")).toBe(true);
+    expect(isBudgetPauseReason("时间预算已耗尽（30 分钟），已暂停协同并保留当前进度")).toBe(true);
+    expect(isBudgetPauseReason("估算成本预算已达上限（估算 $5.00 ≥ 上限 $5.00）")).toBe(true);
+    expect(isBudgetPauseReason("Planner 调用失败/超时：辅助模型调用超时（120 秒）")).toBe(false);
+    expect(isBudgetPauseReason("页面重新加载或应用重启中断了自动编排")).toBe(false);
+    expect(isBudgetPauseReason(null)).toBe(false);
+
+    const a = { ...makeInitialForTest("done"), runId: "r-done", updatedAt: 300 };
+    const b = { ...makeInitialForTest("paused_budget"), runId: "r-paused", updatedAt: 200 };
+    const c = { ...makeInitialForTest("done"), runId: "r-done2", updatedAt: 100 };
+    expect(pickInitialCollabBannerRunId([a, b, c])).toBe("r-paused");
+    expect(pickLatestCollabRun([b, a])).toBe(a);
+    expect(pickInitialCollabBannerRunId([a, c])).toBeNull();
+    expect(pickLatestCollabRun([])).toBeNull();
+
+    const p = buildUserFollowUpPrompt("做小红书视频", "封面换成橙底白字");
+    expect(p).toContain("封面换成橙底白字");
+    expect(p).toContain("做小红书视频");
+    expect(p).toContain("不要执行 git commit");
+  });
+
+  test("submitUserFollowUp 在完成后把追加要求发给原 Executor 并跑完新一轮 Reviewer", async () => {
+    const h = makeHarness({ completeAfterSleeps: 4 });
+    const rec = makeInitialForTest("done");
+    rec.executorTaskId = "t-exec";
+    rec.reviews = [mkReview("pass")];
+    h.runner.hydrate([rec]);
+    const task = makeTask("t-exec", "p1", "idle");
+    h.tasks.push(task);
+
+    const res = await h.runner.submitUserFollowUp("run_t1", "小红书标题再口语化一点");
+    expect(res).toEqual({ ok: true });
+    expect(h.resumedPrompts).toHaveLength(1);
+    expect(h.resumedPrompts[0]).toContain("小红书标题再口语化一点");
+    expect(task.status).toBe("running");
+    expect(h.runner.getRun("run_t1")!.stage).toBe("executing");
+
+    await settle(120);
+    const finalRun = h.runner.getRun("run_t1")!;
+    expect(finalRun.stage).toBe("done");
+    expect(finalRun.reviews.length).toBe(2);
+    expect(finalRun.budgetPauseReason).toBeNull();
+  });
+
+  test("submitUserFollowUp 拦截 input_required/活跃态/并行多任务且发送失败不改状态", async () => {
+    const h = makeHarness();
+    const rec = makeInitialForTest("done");
+    rec.executorTaskId = "t-exec";
+    h.runner.hydrate([rec]);
+    const task = makeTask("t-exec", "p1", "input_required");
+    h.tasks.push(task);
+
+    const r1 = await h.runner.submitUserFollowUp("run_t1", "继续改");
+    expect(r1.ok).toBe(false);
+    expect(r1.error).toContain("权限");
+    expect(h.runner.getRun("run_t1")!.stage).toBe("done");
+    expect(h.resumedPrompts).toHaveLength(0);
+
+    // 活跃推进中拒绝
+    task.status = "idle";
+    const h2 = makeHarness({ completeAfterSleeps: 500 });
+    const rid2 = h2.runner.startRun(baseStart);
+    await settle(10);
+    const r2 = await h2.runner.submitUserFollowUp(rid2, "插话");
+    expect(r2.ok).toBe(false);
+    expect(r2.error).toContain("自动推进中");
+    h2.runner.finishRunNow(rid2);
+
+    // 并行多 worker 拒绝单点写入
+    const h3 = makeHarness();
+    const rec3 = makeInitialForTest("paused_budget");
+    rec3.parallelWorkers = true;
+    rec3.workerTaskIds = ["w1", "w2"];
+    rec3.executorTaskId = "w1";
+    h3.runner.hydrate([rec3]);
+    const r3 = await h3.runner.submitUserFollowUp("run_t1", "一起改");
+    expect(r3.ok).toBe(false);
+    expect(r3.error).toContain("并行多子任务");
+
+    // 发送回调返回 false → 保持原 done 不进入 executing
+    const h4 = makeHarness();
+    h4.callbacks.sendFollowUpToExecutor = vi.fn(async () => false);
+    h4.runner.hydrate([rec]);
+    const r4 = await h4.runner.submitUserFollowUp("run_t1", "改封面");
+    expect(r4.ok).toBe(false);
+    expect(h4.runner.getRun("run_t1")!.stage).toBe("done");
+    expect(h4.callbacks.resumeTaskWithPrompt).not.toHaveBeenCalled();
+  });
+
   test("stripCollabFlags 剥离 /collab 与 --workflow 且保留正文与换行", () => {
     const r = stripCollabFlags("/collab 重构并发模块 --workflow\n保持 API 兼容");
     expect(r.hasFlag).toBe(true);

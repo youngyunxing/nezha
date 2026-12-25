@@ -1,7 +1,7 @@
-import { useState } from "react";
-import { ExternalLink, Loader2, PauseCircle, X } from "lucide-react";
+import { useEffect, useState, type KeyboardEvent } from "react";
+import { ExternalLink, Loader2, PauseCircle, Send, X } from "lucide-react";
 import type { CollabRunRecord, Task } from "../../types";
-import { isCollabActiveStage, collabStageLabel } from "../../utils/collabLogic";
+import { isBudgetPauseReason, isCollabActiveStage, collabStageLabel } from "../../utils/collabLogic";
 
 const STATUS_ZH: Record<string, string> = {
   running: "运行中",
@@ -23,6 +23,7 @@ export function CollabStatusBanner({
   onCancel,
   onResume,
   onFinishNow,
+  onSubmitFollowUp,
 }: {
   run: CollabRunRecord | null;
   visible: boolean;
@@ -32,15 +33,28 @@ export function CollabStatusBanner({
   onCancel: (runId: string) => void;
   onResume: (runId: string, opts?: { skipPlanner?: boolean }) => void;
   onFinishNow: (runId: string) => void;
+  onSubmitFollowUp?: (runId: string, instruction: string) => Promise<{ ok: boolean; error?: string }>;
 }) {
   const [showPlan, setShowPlan] = useState(false);
   const [showReview, setShowReview] = useState(true);
+  const [followupDraft, setFollowupDraft] = useState("");
+  const [followupBusy, setFollowupBusy] = useState(false);
+  const [followupError, setFollowupError] = useState<string | null>(null);
+  const runIdKey = run?.runId ?? null;
+
+  useEffect(() => {
+    setFollowupDraft("");
+    setFollowupBusy(false);
+    setFollowupError(null);
+  }, [runIdKey]);
 
   if (!visible || !run) return null;
 
   const active = isCollabActiveStage(run.stage);
   const paused = run.stage === "paused_budget";
   const failed = run.stage === "failed";
+  const budgetPaused = paused && isBudgetPauseReason(run.budgetPauseReason);
+  const nonBudgetPaused = paused && !isBudgetPauseReason(run.budgetPauseReason);
   const lastReview = run.reviews[run.reviews.length - 1] ?? null;
 
   const linkedIds: string[] = [];
@@ -50,11 +64,49 @@ export function CollabStatusBanner({
   const linkedTasks = linkedIds.map((id) => tasks.find((t) => t.id === id)).filter((t): t is Task => Boolean(t));
 
   const canSkipPlanner = paused && run.pausedFromStage === "planning" && !run.plan;
-  const resumeLabel = paused && (run.budgetPauseReason?.includes("预算") || run.budgetPauseReason?.includes("Token"))
+  const resumeLabel = budgetPaused
     ? "追加预算并继续"
-    : failed
-      ? "尝试从断点继续"
-      : "继续协同";
+    : paused && run.pausedFromStage === "planning"
+      ? "重试 Planner 规划"
+      : paused && run.pausedFromStage === "reviewing"
+        ? "重试 Reviewer 审查"
+        : paused && run.pausedFromStage === "fixing"
+          ? "重试下发修复"
+          : failed
+            ? "尝试从断点继续"
+            : "继续协同";
+
+  // 非自动推进阶段 + 有单一 Executor 目标 + 传入了追加回调 → 显示「追加要求」交互框
+  const hasSingleExecutorTarget = Boolean(run.executorTaskId) || (!run.executorTaskId && run.workerTaskIds.length === 1);
+  const canShowFollowup = !active && hasSingleExecutorTarget && !(run.parallelWorkers && run.workerTaskIds.length > 1);
+  const showParallelFollowupHint =
+    !active && run.parallelWorkers && run.workerTaskIds.length > 1 && Boolean(onSubmitFollowUp);
+
+  const sendFollowup = async () => {
+    const text = followupDraft.trim();
+    if (!text || followupBusy || !onSubmitFollowUp) return;
+    setFollowupBusy(true);
+    setFollowupError(null);
+    try {
+      const res = await onSubmitFollowUp(run.runId, text);
+      if (res.ok) {
+        setFollowupDraft("");
+      } else {
+        setFollowupError(res.error ?? "发送失败，请稍后再试");
+      }
+    } catch (e) {
+      setFollowupError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setFollowupBusy(false);
+    }
+  };
+
+  const onFollowupKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    // Enter 直接发送，Shift+Enter 换行；中文输入法组合态与长按 repeat 绝不发送
+    if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
+    e.preventDefault();
+    void sendFollowup();
+  };
 
   return (
     <div className="cl-banner" data-testid="collab-status-banner" data-stage={run.stage}>
@@ -64,6 +116,11 @@ export function CollabStatusBanner({
             {active ? <Loader2 size={11} className="au-spin" /> : paused ? <PauseCircle size={11} /> : null}
             {collabStageLabel(run)}
           </span>
+          {nonBudgetPaused && (
+            <span className="au-pill cl-tag-gap" data-tone="warn" data-testid="collab-non-budget-tag">
+              非预算暂停
+            </span>
+          )}
         </div>
         <button type="button" className="au-icon-btn" aria-label="收起协同卡片（不取消任务）" onClick={onClose}>
           <X size={13} />
@@ -77,30 +134,36 @@ export function CollabStatusBanner({
         {run.error ? `错误：${run.error}` : run.budgetPauseReason ? run.budgetPauseReason : run.statusNote}
       </div>
 
-      <div className="au-muted">
-        预算：token {run.usedTotalTokens.toLocaleString()} / {run.limits.maxTotalTokens.toLocaleString()} · 最多修复 {run.limits.maxFixRounds} 轮（已修{" "}
+      <div className="au-muted" data-testid="collab-budget-line">
+        token（仅计执行器/子任务会话）{run.usedTotalTokens.toLocaleString()} / {run.limits.maxTotalTokens.toLocaleString()} · 最多修复 {run.limits.maxFixRounds} 轮（已修{" "}
         {run.fixRoundsCompleted}）· 限时 {run.limits.maxDurationMinutes} 分钟
+        {nonBudgetPaused ? "（本次暂停非 Token/预算耗尽）" : ""}
       </div>
 
       {linkedTasks.length > 0 && (
-        <div className="cl-task-group" data-testid="collab-linked-tasks">
-          {linkedTasks.map((t, idx) => (
-            <button
-              key={t.id}
-              type="button"
-              className="au-chip"
-              title={`打开任务会话：${t.prompt.slice(0, 80)}`}
-              onClick={() => onJumpTask(run.projectId, t.id)}
-            >
-              {run.parallelWorkers ? `子任务 ${idx + 1}` : run.fixRoundsCompleted > 0 && t.id === run.executorTaskId ? "执行器" : "执行器"}
-              ：{t.name || t.prompt.slice(0, 10)}（{STATUS_ZH[t.status] ?? t.status}）
-              <ExternalLink size={10} />
-            </button>
-          ))}
-        </div>
+        <>
+          <div className="cl-task-group" data-testid="collab-linked-tasks">
+            {linkedTasks.map((t, idx) => (
+              <button
+                key={t.id}
+                type="button"
+                className="au-chip"
+                title={`打开任务会话查看实时输出：${t.prompt.slice(0, 80)}`}
+                onClick={() => onJumpTask(run.projectId, t.id)}
+              >
+                {run.parallelWorkers && t.id !== run.executorTaskId ? `子任务 ${idx}` : run.parallelWorkers ? "主执行器" : "执行器"}
+                ：{t.name || t.prompt.slice(0, 10)}（{STATUS_ZH[t.status] ?? t.status}）
+                <ExternalLink size={10} />
+              </button>
+            ))}
+          </div>
+          <div className="au-muted cl-hint">
+            点任务芯片打开对应 Claude 终端看实时输出；想手动聊请先点「保留现场结束编排」，或直接用下方追加框。
+          </div>
+        </>
       )}
       {run.parallelWorkers && linkedTasks.length > 0 && (
-        <div className="au-muted">各 worktree 分支已就绪，检查 diff 与审查报告后请到对应任务页手动合并（不会自动 merge）。</div>
+        <div className="au-muted">并行 worktree 跑完会自动原子合入主工作区（不 commit）；只有你说「提交」才会 git commit。</div>
       )}
 
       {run.plan && (
@@ -185,6 +248,45 @@ export function CollabStatusBanner({
           </button>
         )}
       </div>
+
+      {canShowFollowup && onSubmitFollowUp && (
+        <div className="cl-followup-box" data-testid="collab-followup-box">
+          <textarea
+            className="cl-followup-input"
+            rows={2}
+            placeholder={
+              run.stage === "done"
+                ? "这一轮做完了，还想让它调整什么？直接写在这里（Enter 发送）…"
+                : "补充想法或修改意见，发给执行器继续跑（Enter 发送）…"
+            }
+            value={followupDraft}
+            onChange={(e) => setFollowupDraft(e.target.value)}
+            onKeyDown={onFollowupKeyDown}
+            disabled={followupBusy}
+            data-testid="collab-followup-input"
+          />
+          <div className="cl-followup-foot">
+            <span className="au-muted cl-hint">保留原会话上下文，完成后照常走独立审查</span>
+            <button
+              type="button"
+              className="au-btn au-btn-primary"
+              onClick={() => void sendFollowup()}
+              disabled={followupBusy || !followupDraft.trim()}
+              data-testid="collab-followup-send"
+            >
+              <Send size={11} /> {followupBusy ? "发送中…" : "发给执行器继续"}
+            </button>
+          </div>
+          {followupError && (
+            <div className="cl-followup-error" role="alert" data-testid="collab-followup-error">
+              {followupError}
+            </div>
+          )}
+        </div>
+      )}
+      {showParallelFollowupHint && (
+        <div className="au-muted cl-hint">并行多子任务：点上方某个子任务芯片进其终端窗口直接补充要求，避免一条指令同时改多个 worktree。</div>
+      )}
     </div>
   );
 }
