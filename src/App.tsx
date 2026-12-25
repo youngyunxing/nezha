@@ -1994,6 +1994,31 @@ function App() {
     };
   }, []);
 
+  /** 统一会话面板点击历史记录：切到左侧/主工作区对应会话窗口（活跃进 RunningView 终端，done 进回放，纯历史走 LocalSessionView） */
+  function handleOpenUnifiedSessionTarget(target: import("./components/unified/UnifiedSessionPanel").UnifiedSessionOpenTarget) {
+    userNavEpochRef.current += 1;
+    const project = projectsRefForDispatch.current.find((p) => p.id === target.projectId);
+    const task = target.taskId ? tasks.find((t) => t.id === target.taskId && !t.deleted) : undefined;
+    if (task) {
+      navigateToDispatchTask(project?.id ?? task.projectId, task.id);
+      return;
+    }
+    if (!project) return;
+    if (target.sessionId && target.sessionPath) {
+      handleSelectLocalSession(project, {
+        sessionId: target.sessionId,
+        sessionPath: target.sessionPath,
+        preview: target.userText.slice(0, 80),
+        updatedAt: target.updatedAt,
+        sizeBytes: 0,
+      });
+    } else {
+      setActiveProject(project);
+      mountProject(project.id);
+    }
+    window.dispatchEvent(new CustomEvent("nezha:navigate-to-task", { detail: { projectId: project.id } }));
+  }
+
   const navigateToDispatchTask = useCallback(
     (projectId: string, taskId: string) => {
       const project = projectsRefForDispatch.current.find((p) => p.id === projectId);
@@ -2307,6 +2332,7 @@ function App() {
               monoFontFamily={monoFontFamily}
               onMonoFontFamilyChange={setMonoFontFamily}
               dispatcher={dispatcher}
+              onOpenUnifiedRecord={handleOpenUnifiedSessionTarget}
               onUserNavigate={notifyUserNavigate}
             />
           );

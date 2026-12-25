@@ -25,6 +25,7 @@ mod session;
 mod session_idle;
 mod storage;
 mod telemetry;
+mod unified_session;
 mod worktree_sync;
 
 use session::ClaudeSessionInfo;
@@ -342,6 +343,8 @@ pub fn run() {
             cc_bridge::cc_bridge_get_status,
             cc_bridge::cc_bridge_start_feishu_bind,
             cc_bridge::cc_bridge_open_auth_page,
+            unified_session::unified_session_list_records,
+            unified_session::unified_session_record_activity,
             feishu::feishu_get_config,
             feishu::feishu_save_config,
             feishu::feishu_connect,

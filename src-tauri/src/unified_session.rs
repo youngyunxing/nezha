@@ -1,0 +1,531 @@
+//! 统一会话历史记录（`docs/dispatcher-prd.md` §5.1 FR-3b）：
+//! - 落盘 `~/.nezha/unified-session/records.json`（0700/0600 原子写，最多 200 条）；
+//! - 前端统一入口派发经 `unified_session_record_activity` 写入排队/等待回复记录（按 `requestId` 幂等）；
+//! - 会话一轮结束（`Stop` 输出安静后 emit `awaiting_review`）由 `record_stopped_turn` 用 `extract_task_facts`
+//!   提取本轮原始用户输入（引用原话）与最终回复，回填给该任务最早匹配待回复记录（FIFO 一一对应）；
+//!   非统一入口（用户直接在终端输入）的轮次也自动生成一条「引用原话 + 回复」记录；
+//! - 每次变更 emit `unified-session:changed` 通知前端刷新。
+
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter};
+
+use crate::autonomy::store::{hash16_hex, read_json_from, truncate_chars, write_json_atomic};
+
+const MAX_RECORDS: usize = 200;
+const MAX_USER_CHARS: usize = 600;
+const MAX_REPLY_CHARS: usize = 3000;
+const DUP_REPLY_WINDOW_MS: i64 = 120_000;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedSessionRecord {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub task_title: String,
+    pub user_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_path: Option<String>,
+    pub status: String,
+    pub source: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedActivityInput {
+    pub kind: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub task_label: Option<String>,
+}
+
+pub(crate) struct TurnReplyInput {
+    task_id: String,
+    project_id: Option<String>,
+    task_title: String,
+    session_id: Option<String>,
+    session_path: Option<String>,
+    orig_user: String,
+    reply_text: String,
+}
+
+fn store_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
+fn records_file_path() -> Result<PathBuf, String> {
+    let home = crate::platform::home_dir().ok_or_else(|| "no home dir".to_string())?;
+    let dir = home.join(".nezha").join("unified-session");
+    crate::autonomy::store::ensure_private_dir(&dir)?;
+    Ok(dir.join("records.json"))
+}
+
+fn sort_newest_first(list: &mut Vec<UnifiedSessionRecord>) {
+    list.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+}
+
+fn prune_and_save(path: &Path, list: &mut Vec<UnifiedSessionRecord>) -> Result<(), String> {
+    sort_newest_first(list);
+    if list.len() > MAX_RECORDS {
+        list.truncate(MAX_RECORDS);
+    }
+    write_json_atomic(path, list)
+}
+
+/// 规范化 prompt 用于跨「前端派发文本」与「JSONL 用户消息」匹配：剥离 `[from: ...]` 前缀、压缩空白。
+pub(crate) fn normalize_prompt_match(s: &str) -> String {
+    let mut t = s.trim();
+    for _ in 0..2 {
+        if t.starts_with("[from: ") {
+            if let Some(nl) = t.find('\n') {
+                t = t[nl + 1..].trim();
+            } else {
+                break;
+            }
+        }
+    }
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn prompt_texts_match(a: &str, b: &str) -> bool {
+    let na = normalize_prompt_match(a);
+    let nb = normalize_prompt_match(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    let ca: String = na.chars().take(120).collect();
+    let cb: String = nb.chars().take(120).collect();
+    ca == cb
+}
+
+fn clean_user_text(raw: &str) -> String {
+    let clean = crate::telemetry::redact::redact_text(raw);
+    truncate_chars(clean.trim(), MAX_USER_CHARS).0
+}
+
+fn clean_reply_text(raw: &str) -> String {
+    truncate_chars(raw.trim(), MAX_REPLY_CHARS).0
+}
+
+fn fallback_title(project_id: Option<&str>) -> String {
+    project_id.map(|s| format!("会话 {s}")).unwrap_or_else(|| "会话".to_string())
+}
+
+/// 纯函数：应用前端派发活动（queued / delivered / waiting_reply / auto_collab），返回是否有记录变更。
+pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &UnifiedActivityInput, now: i64) -> bool {
+    let req_id = a.request_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let user_text = clean_user_text(&a.prompt);
+    let title = a
+        .task_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 40).0)
+        .unwrap_or_else(|| fallback_title(a.project_id.as_deref()));
+
+    match a.kind.as_str() {
+        "queued" => {
+            if let Some(rid) = req_id.as_deref() {
+                if list.iter().any(|r| r.request_id.as_deref() == Some(rid)) {
+                    return false;
+                }
+            }
+            list.push(UnifiedSessionRecord {
+                id: format!("us_{}", &hash16_hex(&format!("{req_id:?}:{now}"))[..12]),
+                request_id: req_id,
+                task_id: a.task_id.clone(),
+                project_id: a.project_id.clone(),
+                task_title: title,
+                user_text,
+                reply_text: None,
+                session_id: None,
+                session_path: None,
+                status: "queued".into(),
+                source: "unified".into(),
+                created_at: now,
+                updated_at: now,
+                finished_at: None,
+            });
+            true
+        }
+        "delivered" | "waiting_reply" => {
+            // 先按 requestId 精确找到 queued 记录原地更新（保证 3 条排队各自对应自己的记录）
+            let mut found_idx = req_id.as_deref().and_then(|rid| list.iter().position(|r| r.request_id.as_deref() == Some(rid)));
+            if found_idx.is_none() {
+                // 兜底：该 task 下最老的匹配 prompt 的 queued 记录
+                found_idx = list
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        r.status == "queued"
+                            && a.task_id.is_some()
+                            && r.task_id.as_deref() == a.task_id.as_deref()
+                            && prompt_texts_match(&r.user_text, &user_text)
+                    })
+                    .map(|(i, _)| i)
+                    .min_by_key(|i| list[*i].created_at);
+            }
+            if let Some(idx) = found_idx {
+                let r = &mut list[idx];
+                r.status = "waiting_reply".into();
+                r.updated_at = now;
+                if a.task_id.is_some() {
+                    r.task_id = a.task_id.clone();
+                }
+                if a.project_id.is_some() {
+                    r.project_id = a.project_id.clone();
+                }
+                if !user_text.is_empty() {
+                    r.user_text = user_text;
+                }
+                return true;
+            }
+            if !user_text.is_empty() {
+                list.push(UnifiedSessionRecord {
+                    id: format!("us_{}", &hash16_hex(&format!("d:{req_id:?}:{now}:{}", user_text.len()))[..12]),
+                    request_id: req_id,
+                    task_id: a.task_id.clone(),
+                    project_id: a.project_id.clone(),
+                    task_title: title,
+                    user_text,
+                    reply_text: None,
+                    session_id: None,
+                    session_path: None,
+                    status: "waiting_reply".into(),
+                    source: "unified".into(),
+                    created_at: now,
+                    updated_at: now,
+                    finished_at: None,
+                });
+                return true;
+            }
+            false
+        }
+        "auto_collab" => {
+            if let Some(rid) = req_id.as_deref() {
+                if list.iter().any(|r| r.request_id.as_deref() == Some(rid)) {
+                    return false;
+                }
+            }
+            list.push(UnifiedSessionRecord {
+                id: format!("us_{}", &hash16_hex(&format!("c:{req_id:?}:{now}"))[..12]),
+                request_id: req_id,
+                task_id: None,
+                project_id: a.project_id.clone(),
+                task_title: if title.starts_with("会话 ") { "多模型协同".into() } else { title },
+                user_text,
+                reply_text: Some("已自动进入多模型协同（Planner → Executor → 交叉 Reviewer），进度见底部协同进度卡；点此条可打开目标项目。".into()),
+                session_id: None,
+                session_path: None,
+                status: "collab".into(),
+                source: "unified".into(),
+                created_at: now,
+                updated_at: now,
+                finished_at: Some(now),
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// 纯函数：某会话一轮结束回填回复。FIFO 严格配对：优先找 prompt 匹配的最早未完成记录，其次最早的 `waiting_reply`；
+/// 无对应统一入口记录时（用户直接在终端输入）新建 `source="terminal"` 记录。
+pub(crate) fn record_turn_reply_in(list: &mut Vec<UnifiedSessionRecord>, t: &TurnReplyInput, now: i64) -> bool {
+    let orig = clean_user_text(&t.orig_user);
+    if orig.is_empty() {
+        return false;
+    }
+    let reply = clean_reply_text(&t.reply_text);
+    let reply_final = if reply.is_empty() { "（本轮已结束，详细输出请点击查看会话窗口。）".to_string() } else { reply };
+
+    // 去重：同任务、同原话、同回复，且刚完成（120s 内）→ 同一轮重复 Stop，跳过
+    let dup = list.iter().any(|r| {
+        r.status == "completed"
+            && r.task_id.as_deref() == Some(t.task_id.as_str())
+            && r.finished_at.map(|ft| now.saturating_sub(ft) < DUP_REPLY_WINDOW_MS).unwrap_or(false)
+            && prompt_texts_match(&r.user_text, &orig)
+            && r.reply_text.as_deref() == Some(reply_final.as_str())
+    });
+    if dup {
+        return false;
+    }
+
+    // 1) prompt 文本匹配的最早未完成记录（queued 或 waiting_reply）
+    let mut target_idx: Option<usize> = list
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            (r.status == "queued" || r.status == "waiting_reply")
+                && r.task_id.as_deref() == Some(t.task_id.as_str())
+                && prompt_texts_match(&r.user_text, &orig)
+        })
+        .map(|(i, _)| i)
+        .min_by_key(|i| list[*i].created_at);
+
+    // 2) 兜底：该任务最早的 waiting_reply（覆盖 bracketed paste / 微差前缀情况）
+    if target_idx.is_none() {
+        target_idx = list
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.status == "waiting_reply" && r.task_id.as_deref() == Some(t.task_id.as_str()))
+            .map(|(i, _)| i)
+            .min_by_key(|i| list[*i].created_at);
+    }
+
+    if let Some(idx) = target_idx {
+        let r = &mut list[idx];
+        r.reply_text = Some(reply_final);
+        r.status = "completed".into();
+        r.finished_at = Some(now);
+        r.updated_at = now;
+        if !t.session_id.as_deref().unwrap_or("").is_empty() {
+            r.session_id = t.session_id.clone();
+        }
+        if !t.session_path.as_deref().unwrap_or("").is_empty() {
+            r.session_path = t.session_path.clone();
+        }
+        if r.project_id.is_none() {
+            r.project_id = t.project_id.clone();
+        }
+        return true;
+    }
+
+    list.push(UnifiedSessionRecord {
+        id: format!("us_{}", &hash16_hex(&format!("t:{}:{now}:{}", t.task_id, orig.len()))[..12]),
+        request_id: None,
+        task_id: Some(t.task_id.clone()),
+        project_id: t.project_id.clone(),
+        task_title: t.task_title.clone(),
+        user_text: orig,
+        reply_text: Some(reply_final),
+        session_id: t.session_id.clone(),
+        session_path: t.session_path.clone(),
+        status: "completed".into(),
+        source: "terminal".into(),
+        created_at: now,
+        updated_at: now,
+        finished_at: Some(now),
+    });
+    true
+}
+
+fn mutate_records<F: FnOnce(&mut Vec<UnifiedSessionRecord>) -> bool>(f: F) -> Result<bool, String> {
+    let _guard = store_lock().lock();
+    let path = records_file_path()?;
+    let mut list: Vec<UnifiedSessionRecord> = read_json_from(&path, Vec::new());
+    let changed = f(&mut list);
+    if changed {
+        prune_and_save(&path, &mut list)?;
+    }
+    Ok(changed)
+}
+
+fn notify_changed(app: &AppHandle) {
+    let _ = app.emit("unified-session:changed", ());
+}
+
+#[tauri::command]
+pub async fn unified_session_list_records(limit: Option<usize>) -> Result<Vec<UnifiedSessionRecord>, String> {
+    tokio::task::spawn_blocking(move || {
+        let _guard = store_lock().lock();
+        let path = records_file_path()?;
+        let mut list: Vec<UnifiedSessionRecord> = read_json_from(&path, Vec::new());
+        sort_newest_first(&mut list);
+        let cap = limit.unwrap_or(100).min(MAX_RECORDS);
+        list.truncate(cap);
+        Ok(list)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn unified_session_record_activity(app: AppHandle, activity: UnifiedActivityInput) -> Result<(), String> {
+    let now = chrono::Local::now().timestamp_millis();
+    let changed = tokio::task::spawn_blocking(move || mutate_records(|list| apply_activity_in(list, &activity, now)))
+        .await
+        .map_err(|e| e.to_string())??;
+    if changed {
+        notify_changed(&app);
+    }
+    Ok(())
+}
+
+/// 在 `Stop` 输出安静、状态落为 `awaiting_review` 后调用（后台线程执行，绝不阻塞 event_watcher）。
+pub(crate) fn record_stopped_turn(app: &AppHandle, task_id: &str, session_id_hint: &str, transcript_path_hint: &str) {
+    if task_id.trim().is_empty() {
+        return;
+    }
+    // 解析任务归属、标题与 JSONL 路径
+    let mut project_id: Option<String> = None;
+    let mut task_title = fallback_title(None);
+    let mut task_session_id: Option<String> = None;
+    let mut task_session_path: Option<String> = None;
+
+    if let Ok(projects) = crate::storage::load_projects() {
+        for p in &projects {
+            if let Ok(tasks) = crate::storage::load_project_tasks(p.id.clone()) {
+                if let Some(t) = tasks.into_iter().find(|t| t.id == task_id) {
+                    project_id = Some(p.id.clone());
+                    task_title = t.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| truncate_chars(&t.prompt, 24).0);
+                    task_session_id = t.claude_session_id.clone();
+                    task_session_path = t.claude_session_path.clone();
+                    break;
+                }
+            }
+        }
+    }
+
+    let path = if !transcript_path_hint.is_empty() && Path::new(transcript_path_hint).is_file() {
+        transcript_path_hint.to_string()
+    } else {
+        task_session_path.clone().unwrap_or_default()
+    };
+    if path.is_empty() || !Path::new(&path).is_file() {
+        return;
+    }
+
+    let Ok(facts) = crate::session::extract_task_facts(&path) else { return };
+    let orig_user = facts.user_messages.last().cloned().unwrap_or_default();
+    if orig_user.trim().is_empty() {
+        return;
+    }
+
+    let sid = if session_id_hint.trim().is_empty() { task_session_id } else { Some(session_id_hint.to_string()) };
+    let title_fallback = fallback_title(project_id.as_deref());
+    let input = TurnReplyInput {
+        task_id: task_id.to_string(),
+        project_id: project_id.clone(),
+        task_title: if task_title.is_empty() { title_fallback } else { task_title },
+        session_id: sid.filter(|s| !s.trim().is_empty()),
+        session_path: Some(path),
+        orig_user,
+        reply_text: facts.final_assistant_text,
+    };
+    let now = chrono::Local::now().timestamp_millis();
+    if let Ok(true) = mutate_records(|list| record_turn_reply_in(list, &input, now)) {
+        notify_changed(app);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn act(kind: &str, rid: &str, task: &str, prompt: &str) -> UnifiedActivityInput {
+        UnifiedActivityInput {
+            kind: kind.into(),
+            request_id: Some(rid.into()),
+            prompt: prompt.into(),
+            task_id: if task.is_empty() { None } else { Some(task.into()) },
+            project_id: Some("p1".into()),
+            task_label: Some("测试会话".into()),
+        }
+    }
+
+    fn by_rid<'a>(list: &'a [UnifiedSessionRecord], rid: &str) -> &'a UnifiedSessionRecord {
+        list.iter().find(|r| r.request_id.as_deref() == Some(rid)).unwrap()
+    }
+
+    #[test]
+    fn three_queued_questions_pair_fifo_one_to_one_without_mixing() {
+        let mut list: Vec<UnifiedSessionRecord> = Vec::new();
+        // 用户连说 3 件事到同一个会话 t1：第 1 件先发（waiting_reply），第 2、3 件还在排队
+        assert!(apply_activity_in(&mut list, &act("queued", "r1", "t1", "第一件事：改标题"), 100));
+        assert!(apply_activity_in(&mut list, &act("delivered", "r1", "t1", "第一件事：改标题"), 200));
+        assert!(apply_activity_in(&mut list, &act("queued", "r2", "t1", "第二件事：补单测"), 300));
+        assert!(apply_activity_in(&mut list, &act("queued", "r3", "t1", "第三件事：更新文档"), 400));
+
+        // 第 1 轮 Stop 回复回来：只能回填 r1，r2/r3 保持排队不动！
+        let t1 = TurnReplyInput {
+            task_id: "t1".into(), project_id: Some("p1".into()), task_title: "测试会话".into(),
+            session_id: Some("sid-1".into()), session_path: Some("/tmp/s1.jsonl".into()),
+            orig_user: "第一件事：改标题".into(), reply_text: "标题已改好。".into(),
+        };
+        assert!(record_turn_reply_in(&mut list, &t1, 10_000));
+        assert_eq!(by_rid(&list, "r1").status, "completed");
+        assert_eq!(by_rid(&list, "r1").reply_text.as_deref(), Some("标题已改好。"));
+        assert_eq!(by_rid(&list, "r2").status, "queued");
+        assert!(by_rid(&list, "r2").reply_text.is_none());
+        assert_eq!(by_rid(&list, "r3").status, "queued");
+
+        // 队列排空第 2 件（delivered），随后第 2 轮 Stop 回复
+        assert!(apply_activity_in(&mut list, &act("delivered", "r2", "t1", "第二件事：补单测"), 20_000));
+        let t2 = TurnReplyInput { orig_user: "第二件事：补单测".into(), reply_text: "单测已补齐并通过。".into(), ..t1_clone(&t1) };
+        assert!(record_turn_reply_in(&mut list, &t2, 30_000));
+        assert_eq!(by_rid(&list, "r2").reply_text.as_deref(), Some("单测已补齐并通过。"));
+        assert!(by_rid(&list, "r3").reply_text.is_none());
+
+        // 第 3 件
+        assert!(apply_activity_in(&mut list, &act("delivered", "r3", "t1", "第三件事：更新文档"), 40_000));
+        let t3 = TurnReplyInput { orig_user: "第三件事：更新文档".into(), reply_text: "文档已更新。".into(), ..t1_clone(&t1) };
+        assert!(record_turn_reply_in(&mut list, &t3, 50_000));
+        assert_eq!(by_rid(&list, "r3").status, "completed");
+        assert_eq!(list.len(), 3, "exactly 3 records for 3 questions, never duplicated");
+    }
+
+    fn t1_clone(t: &TurnReplyInput) -> TurnReplyInput {
+        TurnReplyInput {
+            task_id: t.task_id.clone(),
+            project_id: t.project_id.clone(),
+            task_title: t.task_title.clone(),
+            session_id: t.session_id.clone(),
+            session_path: t.session_path.clone(),
+            orig_user: t.orig_user.clone(),
+            reply_text: t.reply_text.clone(),
+        }
+    }
+
+    #[test]
+    fn direct_terminal_turn_creates_record_with_quoted_original_and_dedups_repeat_stop() {
+        let mut list: Vec<UnifiedSessionRecord> = Vec::new();
+        let t = TurnReplyInput {
+            task_id: "t9".into(), project_id: Some("p2".into()), task_title: "终端直聊".into(),
+            session_id: Some("sid-9".into()), session_path: Some("/tmp/s9.jsonl".into()),
+            orig_user: "[from: ou_123]\n直接帮我把这个 bug 修了".into(),
+            reply_text: "已经修好并通过编译。".into(),
+        };
+        assert!(record_turn_reply_in(&mut list, &t, 5_000));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].source, "terminal");
+        assert_eq!(list[0].status, "completed");
+        // 同一轮重复 Stop 在窗口期内被去重
+        assert!(!record_turn_reply_in(&mut list, &t, 6_000));
+        assert_eq!(list.len(), 1);
+    }
+
+    #[test]
+    fn prompt_match_strips_from_prefix_and_whitespace() {
+        assert!(prompt_texts_match("[from: ou_abc]\n修复   登录 bug", "修复 登录 bug"));
+        assert!(!prompt_texts_match("修 A", "修 B"));
+        assert!(!prompt_texts_match("", "修 B"));
+    }
+}

@@ -327,6 +327,24 @@ export interface RecentDispatch {
   reason: string;
 }
 
+/** `unified_session_list_records` 返回的统一会话问答记录（`unified_session.rs`，camelCase） */
+export interface UnifiedSessionRecord {
+  id: string;
+  requestId?: string | null;
+  taskId?: string | null;
+  projectId?: string | null;
+  taskTitle: string;
+  userText: string;
+  replyText?: string | null;
+  sessionId?: string | null;
+  sessionPath?: string | null;
+  status: string;
+  source: string;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number | null;
+}
+
 /** 本地 `cc-connect` 桥绑定进度快照（`cc_bridge.rs`，camelCase） */
 export interface CcBindSnapshot {
   inProgress: boolean;

@@ -366,6 +366,14 @@ fn handle_stop_after_output_quiet(app: &AppHandle, ev: &HookEvent) {
         emit_active_status(&app, &ev, "awaiting_review");
         // Stop 收尾后注册空闲 worklog 防抖（交互式会话进程未退出，default 600s 无新事件再生成）。
         crate::autonomy::worklog::on_task_stop_idle(&ev.cwd, &ev.task_id);
+        // 统一会话记录：把「引用用户原始输入 + 本轮回复」回填到右栏统一会话记录（独立线程跑 JSONL 解析，不阻塞状态机）
+        let app_for_us = app.clone();
+        let tid_for_us = ev.task_id.clone();
+        let sid_for_us = ev.session_id.clone();
+        let tp_for_us = ev.transcript_path.clone();
+        thread::spawn(move || {
+            crate::unified_session::record_stopped_turn(&app_for_us, &tid_for_us, &sid_for_us, &tp_for_us);
+        });
     });
 }
 

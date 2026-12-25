@@ -193,7 +193,14 @@
 
 ### 5.1 统一入口
 
-- FR-1：桌面统一入口是**会话列表底部常驻输入框**（`DispatcherInlineBar`，固定在左侧 `TaskPanel` 会话滚动区下方，不挤占终端高度、不弹模态窗口）；全局 `⌘K` 直接聚焦该输入框（不打开弹窗、不切换弹窗开关）。自动跳转**恒开启且界面无开关**；需要确认候选、查看排队或错误提示时，仅在输入框上方弹出轻量浮卡，提交后仍不遮挡会话。
+- FR-1（2026-12-25 右侧「统一会话」面板修订）：统一入口放在**右侧工具栏第一个图标「统一会话」**（位于文件浏览器 `files` 按钮上面、也在大脑 `autonomy` 按钮上方）对应的右侧 `UnifiedSessionPanel` 中；点开右侧按钮进入面板后**默认就是统一会话输入框**（自动聚焦可打字），左栏底部不再重复放输入框，也不弹模态窗口。全局 `⌘K` 触发 `nezha:open-unified-session`：自动展开右侧统一会话面板并聚焦输入框。自动跳转**恒开启且界面无开关**。
+- FR-3b（统一会话历史记录与「引用原话 + 回复」回填）：右侧面板输入框下方显示**统一会话记录时间线**（最新在上），持久化在 `~/.nezha/unified-session/records.json`（0700/0600，最多保留 200 条，`requestId` 幂等）：
+  - 每条卡片上方为「引用你的原话」（`userText`）与目标项目/会话标题、时间、状态徽标；下方为助手回复文本（`replyText`）；
+  - **每轮会话结束（`Stop` 且 PTY 输出安静后 emit `awaiting_review` 的时刻，`event_watcher` 触发 `unified_session::record_stopped_turn`）**：后端用 `session::extract_task_facts` 从 Claude JSONL 取本轮**真实最后一条用户输入**（引用原话）与 `final_assistant_text`（回复）：
+    - 若该 `taskId` 有未完成的统一会话派发记录（优先匹配 prompt 文本前缀一致的，其次最早 `waiting_reply`）→ 回填到该条并置 `status = "completed"`；FIFO 严格一一对应（Q1 完成只回填 Q1，不会错配给后排的 Q3）；
+    - 若没有（例如用户直接在终端里手动聊了一轮）→ 自动新建一条 `source = "terminal"` 的「引用用户原话 + 回复」记录；同任务同问同答 120 秒内去重防重复 Stop 双写；
+  - **排队可视化**：`DispatchExecutor` 通过 `onDispatchActivity` 把 `queued`（入队）/`delivered`（发送）/`waiting_reply`（新建或恢复等待回复）/`auto_collab` 实时写入统一会话记录；前端把 `snapshot.queue` 里的排队项与持久化记录按 `requestId` 合并成**同一条时间线**，依次显示「排队第 N 位（等上一条回复完自动发）」「回复中…」「已完成（带回复内容）」，`queueNote`（如 `input_required` 权限审批挂起提示）直接显示在时间线上方，排队项可点取消；
+  - **点击某条记录 → 左侧/主工作区显示对应会话窗口**：目标是非删除任务（活跃或已停休眠）→ 切到该项目并选中任务，`RunningView` 原生在活跃时显示实时终端、非活跃/`done` 时显示 `SessionView` 完整 JSONL 回放（含恢复按钮）；目标是无未删任务但带 `sessionPath` 的历史会话 → 主舞台以 `LocalClaudeSession` 打开 `LocalSessionView` 回放窗口（带恢复按钮）。点击后右侧统一会话面板保持打开方便连续查看。
 - FR-2：支持显式短路：
   - `@项目` / `@项目别名`
   - `#会话`

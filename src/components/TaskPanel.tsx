@@ -3,8 +3,6 @@ import { Pencil, Plus, Search, Terminal } from "lucide-react";
 import type { LocalClaudeSession, Project, Task, TaskDisplayWindow } from "../types";
 import { ProjectAvatar } from "./ProjectAvatar";
 import { TaskList } from "./task-panel/TaskList";
-import { DispatcherInlineBar } from "./dispatcher/DispatcherInlineBar";
-import type { useDispatcher } from "../hooks/useDispatcher";
 import { useI18n } from "../i18n";
 import claudeLogo from "../assets/claude.svg";
 
@@ -36,10 +34,6 @@ export function TaskPanel({
   onRenamingTaskIdChange,
   taskDisplayWindow,
   onTaskDisplayWindowChange,
-  dispatcher,
-  allTasks,
-  allProjects,
-  panelVisible,
 }: {
   project: Project;
   tasks: Task[];
@@ -73,11 +67,6 @@ export function TaskPanel({
   onRenamingTaskIdChange: (id: string | null) => void;
   taskDisplayWindow: TaskDisplayWindow;
   onTaskDisplayWindowChange: (window: TaskDisplayWindow) => void;
-  /** 全局统一入口单例（挂在 App 根层），传入时在本会话列表底部渲染常驻输入框 */
-  dispatcher?: ReturnType<typeof useDispatcher>;
-  allTasks?: Task[];
-  allProjects?: Project[];
-  panelVisible?: boolean;
 }) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -214,15 +203,6 @@ export function TaskPanel({
         onRenamingTaskIdChange={onRenamingTaskIdChange}
         onTaskDisplayWindowChange={onTaskDisplayWindowChange}
       />
-      {dispatcher && (
-        <DispatcherInlineBar
-          dispatcher={dispatcher}
-          projectId={project.id}
-          active={panelVisible ?? true}
-          tasks={allTasks ?? tasks}
-          projects={allProjects ?? [project]}
-        />
-      )}
     </div>
   );
 }

@@ -93,6 +93,15 @@ export interface DispatcherDeps {
   notify: (message: string, tone: "success" | "warning" | "error" | "info") => void;
   /** 默认开启的自动多模型协同入口：返回 true 表示已由协同接管该需求，不再走单会话派发 */
   autoCollab?: (args: { decision: RouteDecision; prompt: string; modelId?: string }) => Promise<boolean>;
+  /** 统一会话记录活动（排队 / 已发送 / 等待回复 / 自动协同），旁路写后端持久化时间线 */
+  onDispatchActivity?: (ev: {
+    kind: "queued" | "delivered" | "waiting_reply" | "auto_collab";
+    requestId: string;
+    prompt: string;
+    taskId?: string;
+    projectId?: string;
+    taskLabel?: string;
+  }) => void;
 }
 
 const DEFAULT_TIMING: DispatchTiming = {
@@ -306,6 +315,14 @@ export class DispatchExecutor {
     if (next.length !== this.snap.queue.length) this.patch({ queue: next });
   }
 
+  private emitActivity(ev: Parameters<NonNullable<DispatcherDeps["onDispatchActivity"]>>[0]) {
+    try {
+      this.deps.onDispatchActivity?.(ev);
+    } catch {
+      // 统一会话记录是旁路记录，失败绝不影响派发执行
+    }
+  }
+
   private patchChannel(ctx: { channel: string }, value: Partial<DispatchSnapshot>) {
     if (ctx.channel === "desktop") this.patch(value);
   }
@@ -351,6 +368,7 @@ export class DispatchExecutor {
             })
             .then(Boolean, () => false);
           if (accepted) {
+            this.emitActivity({ kind: "auto_collab", requestId: d.requestId, prompt: clean, projectId: collabPid, taskLabel: "多模型协同" });
             this.patchChannel(ctx, {
               phase: "idle",
               decision: null,
@@ -412,6 +430,7 @@ export class DispatchExecutor {
       this.notifyChannel(ctx, "新建会话失败，请检查项目目录或权限设置。", "error");
       return;
     }
+    this.emitActivity({ kind: "waiting_reply", requestId: d.requestId, prompt: clean, taskId: newTaskId, projectId: pid, taskLabel: d.taskName });
     this.afterSuccess({ requestId: d.requestId, action: "create_new", result: "created", durationMs: this.timing.now() - startedAt, projectId: pid, taskId: newTaskId, ctx });
   }
 
@@ -477,6 +496,7 @@ export class DispatchExecutor {
         this.notifyChannel(ctx, "唤醒会话失败，请手动恢复重试。", "error");
         return;
       }
+      this.emitActivity({ kind: "waiting_reply", requestId: d.requestId, prompt: clean, taskId: tid, projectId: fresh.projectId, taskLabel: fresh.name });
       this.afterSuccess({ requestId: d.requestId, action: "resume_inactive", result: "resumed_with_prompt", durationMs: this.timing.now() - startedAt, projectId: fresh.projectId, taskId: tid, ctx });
       return;
     }
@@ -494,6 +514,7 @@ export class DispatchExecutor {
         this.notifyChannel(ctx, "目标会话正在等待权限确认，未自动提交。", "warning");
         return;
       }
+      this.emitActivity({ kind: "delivered", requestId: d.requestId, prompt: clean, taskId: tid, projectId: fresh!.projectId, taskLabel: fresh!.name });
       this.afterSuccess({ requestId: d.requestId, action: "continue_active", result: "sent", durationMs: this.timing.now() - startedAt, projectId: fresh!.projectId, taskId: tid, ctx });
       return;
     }
@@ -598,6 +619,7 @@ export class DispatchExecutor {
       channel: input.channel ?? "desktop",
     };
     this.patch({ queue: [...this.snap.queue, item] });
+    this.emitActivity({ kind: "queued", requestId: input.requestId, prompt: input.prompt, taskId: input.taskId, projectId: input.projectId });
     return this.snap.queue.filter((q) => q.taskId === input.taskId).length;
   }
 
@@ -678,6 +700,7 @@ export class DispatchExecutor {
           this.patch({ queue: this.snap.queue.filter((q) => q.id !== item.id) });
           const startedAt = this.timing.now();
           const ok = await this.deps.resumeWithPrompt(current, item.prompt, undefined, item.channel ?? "desktop").then(Boolean, () => false);
+          if (ok) this.emitActivity({ kind: "waiting_reply", requestId: item.requestId, prompt: item.prompt, taskId: tid, projectId: item.projectId, taskLabel: item.label });
           this.latches.set(tid, this.timing.now());
           const timer = this.timing.schedule(() => {
             this.latchTimers.delete(tid);
@@ -718,6 +741,7 @@ export class DispatchExecutor {
           this.patch({ queue: this.snap.queue.filter((q) => q.id !== item.id) });
           const startedAt = this.timing.now();
           const r = await this.deliverPasteNow(current, item.prompt, item.channel ?? "desktop");
+          this.emitActivity({ kind: "delivered", requestId: item.requestId, prompt: item.prompt, taskId: tid, projectId: item.projectId, taskLabel: item.label });
           this.latches.set(tid, this.timing.now());
           const timer = this.timing.schedule(() => {
             this.latchTimers.delete(tid);

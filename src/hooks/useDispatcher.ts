@@ -100,6 +100,9 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
       sendFeedback: (requestId, correction) =>
         invoke("dispatcher_feedback", { requestId, correction }),
       notify: (message, tone) => argsRef.current.notify(message, tone),
+      onDispatchActivity: (ev) => {
+        void invoke("unified_session_record_activity", { activity: ev }).catch(() => {});
+      },
       autoCollab: async (a) => {
         if (!argsRef.current.autoCollab) return false;
         try {
@@ -192,12 +195,13 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     if (open) void refreshRecent();
   }, [open, refreshRecent]);
 
-  // 全局 ⌘K：window capture 阶段监听，优先于 xterm 内部按键处理；聚焦会话下方常驻输入框，不弹模态窗。
+  // 全局 ⌘K：window capture 阶段监听，优先于 xterm 内部按键处理；展开右侧「统一会话」面板并聚焦输入框，不弹模态窗。
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!isDispatcherToggleShortcut(e)) return;
       e.preventDefault();
       e.stopPropagation();
+      window.dispatchEvent(new CustomEvent("nezha:open-unified-session"));
       window.dispatchEvent(new CustomEvent("nezha:focus-dispatch-input"));
     };
     window.addEventListener("keydown", onKeyDown, true);

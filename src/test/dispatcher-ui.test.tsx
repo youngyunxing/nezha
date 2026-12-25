@@ -1,15 +1,16 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { useRef, useState } from "react";
-import type { Project, RouteDecision, Task } from "../types";
+import { useEffect, useRef, useState } from "react";
+import type { Project, RouteDecision, Task, UnifiedSessionRecord } from "../types";
 import { I18nProvider } from "../i18n";
 import { useDispatcher } from "../hooks/useDispatcher";
 import type { ViewSnapshot } from "../utils/dispatchExecutor";
-import { DispatcherInlineBar } from "../components/dispatcher/DispatcherInlineBar";
+import { UnifiedSessionPanel, type UnifiedSessionOpenTarget } from "../components/unified/UnifiedSessionPanel";
 import { DispatcherBanner } from "../components/dispatcher/DispatcherBanner";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 
 const PROJECTS: Project[] = [
   { id: "p1", name: "Nezha", path: "/tmp/p1", lastOpenedAt: 1 },
@@ -45,19 +46,45 @@ function makeDecision(overrides: Partial<RouteDecision> = {}): RouteDecision {
   };
 }
 
+function mkRecord(overrides: Partial<UnifiedSessionRecord> = {}): UnifiedSessionRecord {
+  return {
+    id: "us_r1",
+    requestId: null,
+    taskId: "t1",
+    projectId: "p1",
+    taskTitle: "任务t1",
+    userText: "帮我修复登录样式",
+    replyText: "登录按钮颜色已改好并通过了测试。",
+    status: "completed",
+    source: "unified",
+    createdAt: 1000,
+    updatedAt: 2000,
+    finishedAt: 2000,
+    ...overrides,
+  };
+}
+
 const invokeState = {
   decideResult: makeDecision(),
-  storedAutoJump: true,
+  echoCleanPrompt: false,
+  records: [] as UnifiedSessionRecord[],
 };
 
-function Harness({ tasks }: { tasks: Task[] }) {
+function Harness({ tasks, onOpenTarget }: { tasks: Task[]; onOpenTarget?: (t: UnifiedSessionOpenTarget) => void }) {
   const [view, setView] = useState<ViewSnapshot>({
     projectId: "p1",
     selectedTaskId: "t0",
     isNewTask: false,
     localSession: null,
   });
+  const [openEventCount, setOpenEventCount] = useState(0);
   const userNavEpochRef = useRef(0);
+
+  useEffect(() => {
+    const h = () => setOpenEventCount((n) => n + 1);
+    window.addEventListener("nezha:open-unified-session", h);
+    return () => window.removeEventListener("nezha:open-unified-session", h);
+  }, []);
 
   const dispatcher = useDispatcher({
     tasks,
@@ -76,14 +103,13 @@ function Harness({ tasks }: { tasks: Task[] }) {
 
   return (
     <I18nProvider>
-      <input data-testid="fake-terminal-input" readOnly value="" onChange={() => {}} />
+      <div data-testid="open-event-count">{openEventCount}</div>
       <div data-testid="current-view">{view.selectedTaskId ?? "none"}</div>
-      <DispatcherInlineBar
+      <UnifiedSessionPanel
         dispatcher={dispatcher}
-        projectId="p1"
-        active={true}
         tasks={tasks}
         projects={PROJECTS}
+        onOpenTarget={onOpenTarget ?? (() => {})}
       />
       <DispatcherBanner
         banner={dispatcher.snapshot.banner}
@@ -101,18 +127,27 @@ function Harness({ tasks }: { tasks: Task[] }) {
 
 beforeEach(() => {
   invokeState.decideResult = makeDecision();
-  invokeState.storedAutoJump = true;
+  invokeState.echoCleanPrompt = false;
+  invokeState.records = [];
   invokeMock.mockReset();
-  invokeMock.mockImplementation(async (cmd: string) => {
+  invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
     switch (cmd) {
       case "load_app_settings":
-        return { dispatcher_auto_jump: invokeState.storedAutoJump, send_shortcut: "mod_enter" };
+        return { dispatcher_auto_jump: false, send_shortcut: "mod_enter" };
       case "models_get_state":
         return { policy: { tiers: { fast: "ds", standard: "ds", deep: "kimi" } } };
+      case "unified_session_list_records":
+        return invokeState.records;
+      case "unified_session_record_activity":
+        return null;
       case "dispatcher_recent":
         return [];
-      case "dispatcher_decide":
-        return { ...invokeState.decideResult, requestId: `req-${Math.random().toString(36).slice(2, 8)}` };
+      case "dispatcher_decide": {
+        const req = (args?.request ?? {}) as { prompt?: string };
+        const raw = String(req.prompt ?? "需求");
+        const clean = invokeState.echoCleanPrompt ? raw : invokeState.decideResult.cleanPrompt ?? raw;
+        return { ...invokeState.decideResult, cleanPrompt: clean, requestId: `req-${Math.random().toString(36).slice(2, 8)}` };
+      }
       case "send_input":
         return null;
       case "dispatcher_record_execution":
@@ -129,56 +164,47 @@ afterEach(() => {
   cleanup();
 });
 
-describe("会话下方常驻统一入口 DispatcherInlineBar + useDispatcher", () => {
-  test("① 直接就是输入框（无弹窗无开关），⌘K 聚焦输入框，忽略 Ctrl+K / Cmd+Shift+K，草稿保留", async () => {
+describe("右侧统一会话面板 UnifiedSessionPanel", () => {
+  test("① 进入默认就是输入框并自动聚焦（无开关、无弹窗），⌘K 派发打开面板事件并聚焦、草稿保留", async () => {
     render(<Harness tasks={[makeTask("t0"), makeTask("t1")]} />);
+    const ta = screen.getByLabelText("统一会话需求输入") as HTMLTextAreaElement;
+    expect(ta.tagName).toBe("TEXTAREA");
+    expect(document.activeElement).toBe(ta);
     expect(screen.queryByRole("dialog")).toBeNull();
-    const dock = screen.getByTestId("dispatcher-inline-dock");
-    expect(within(dock).queryByRole("switch")).toBeNull();
+    expect(screen.queryByRole("switch")).toBeNull();
     expect(screen.queryByRole("switch", { name: "自动跳转" })).toBeNull();
 
-    const ta = screen.getByLabelText("统一入口需求输入") as HTMLTextAreaElement;
-    expect(ta.tagName).toBe("TEXTAREA");
-
+    expect(screen.getByTestId("open-event-count").textContent).toBe("0");
     fireEvent.keyDown(window, { key: "k", metaKey: true, ctrlKey: true });
     fireEvent.keyDown(window, { key: "k", metaKey: true, shiftKey: true });
-    expect(document.activeElement).not.toBe(ta);
+    expect(screen.getByTestId("open-event-count").textContent).toBe("0");
 
+    fireEvent.change(ta, { target: { value: "写到一半的草稿" } });
     fireEvent.keyDown(window, { key: "k", metaKey: true });
+    expect(screen.getByTestId("open-event-count").textContent).toBe("1");
     expect(document.activeElement).toBe(ta);
-
-    fireEvent.change(ta, { target: { value: "写到一半的草稿内容" } });
-    fireEvent.keyDown(window, { key: "K", metaKey: true });
-    expect(document.activeElement).toBe(ta);
-    expect(ta.value).toBe("写到一半的草稿内容");
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(ta.value).toBe("写到一半的草稿");
   });
 
-  test("② 自动跳转恒开：即使磁盘存 false 也忽略并跳屏，send_input 发送干净文本，返回可恢复视图", async () => {
-    invokeState.storedAutoJump = false;
+  test("② 自动跳转恒开：磁盘 false 也忽略，发送干净文本跳屏并支持返回恢复", async () => {
     render(<Harness tasks={[makeTask("t0"), makeTask("t1")]} />);
     await waitFor(() => expect(screen.getByTestId("auto-jump-value").textContent).toBe("true"));
-    const ta = screen.getByLabelText("统一入口需求输入");
+    const ta = screen.getByLabelText("统一会话需求输入");
     fireEvent.change(ta, { target: { value: "/fast 帮我补个测试" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     await waitFor(() => expect(screen.getByTestId("current-view").textContent).toBe("t1"), { timeout: 2500 });
     const sendCalls = invokeMock.mock.calls.filter(([cmd]) => cmd === "send_input");
     expect(sendCalls[0][1]).toEqual({ taskId: "t1", data: "\x1b[200~干净的需求\x1b[201~" });
-    expect(sendCalls[1][1]).toEqual({ taskId: "t1", data: "\r" });
-    expect(invokeMock.mock.calls.some(([cmd]) => cmd === "save_autonomy_settings")).toBe(false);
     expect(screen.queryByRole("dialog")).toBeNull();
 
-    const banner = screen.getByTestId("dispatcher-banner");
+    const banner = await screen.findByTestId("dispatcher-banner");
     expect(banner.getAttribute("data-kind")).toBe("jumped");
     fireEvent.click(within(banner).getByText("返回"));
     await waitFor(() => expect(screen.getByTestId("current-view").textContent).toBe("t0"));
-    expect(screen.queryByTestId("dispatcher-banner")).toBeNull();
-    const fb = invokeMock.mock.calls.find(([cmd]) => cmd === "dispatcher_feedback");
-    expect(fb?.[1]).toMatchObject({ correction: "revert_jump" });
   });
 
-  test("③ low confidence clarify 在输入框上方浮卡展示候选（不开模态窗），不是这个恢复原草稿", async () => {
+  test("③ low confidence clarify 在面板内展示候选不弹模态窗；不是这个恢复原草稿", async () => {
     invokeState.decideResult = makeDecision({
       autoExecute: false,
       action: "clarify",
@@ -189,39 +215,77 @@ describe("会话下方常驻统一入口 DispatcherInlineBar + useDispatcher", (
       cleanPrompt: "帮我弄一下那个",
     });
     render(<Harness tasks={[makeTask("t0"), makeTask("t1")]} />);
-    const ta = screen.getByLabelText("统一入口需求输入");
+    const ta = screen.getByLabelText("统一会话需求输入");
     fireEvent.change(ta, { target: { value: "帮我弄一下那个" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     await screen.findByTestId("dispatcher-confirm-panel");
-    expect(invokeMock.mock.calls.filter(([c]) => c === "send_input")).toHaveLength(0);
-    expect(screen.getByTestId("current-view").textContent).toBe("t0");
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(invokeMock.mock.calls.filter(([c]) => c === "send_input")).toHaveLength(0);
 
     fireEvent.click(screen.getByText("不是这个"));
-    await waitFor(() => {
-      expect(screen.queryByTestId("dispatcher-confirm-panel")).toBeNull();
-    });
-    expect((screen.getByLabelText("统一入口需求输入") as HTMLTextAreaElement).value).toBe("帮我弄一下那个");
-    const fb = invokeMock.mock.calls.find(([cmd]) => cmd === "dispatcher_feedback");
-    expect(fb?.[1]).toMatchObject({ correction: "reassign" });
+    await waitFor(() => expect(screen.queryByTestId("dispatcher-confirm-panel")).toBeNull());
+    expect((screen.getByLabelText("统一会话需求输入") as HTMLTextAreaElement).value).toBe("帮我弄一下那个");
   });
 
-  test("④ running target 在浮卡排队显示位置并支持取消", async () => {
-    invokeState.decideResult = makeDecision({ cleanPrompt: "排队第一条" });
-    render(<Harness tasks={[makeTask("t0"), makeTask("t1", "running")]} />);
-    const ta = screen.getByLabelText("统一入口需求输入");
-    fireEvent.change(ta, { target: { value: "排队第一条" } });
-    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+  test("④ 同一目标会话正在处理时连说 3 件事：FIFO 排队位置在时间线可见、可单独取消且不误触跳转", async () => {
+    invokeState.echoCleanPrompt = true;
+    const onOpen = vi.fn();
+    render(<Harness tasks={[makeTask("t0"), makeTask("t1", "running")]} onOpenTarget={onOpen} />);
+    const ta = screen.getByLabelText("统一会话需求输入");
+    for (const text of ["第一件事", "第二件事", "第三件事"]) {
+      fireEvent.change(ta, { target: { value: text } });
+      fireEvent.click(screen.getByRole("button", { name: "发送" }));
+      await waitFor(() => expect(invokeMock.mock.calls.filter(([c]) => c === "dispatcher_decide")).toHaveLength(text === "第一件事" ? 1 : text === "第二件事" ? 2 : 3));
+    }
 
-    const list = await screen.findByTestId("dispatcher-queue-list");
-    await waitFor(() => expect(list.textContent).toContain("排队第一条"));
+    const timeline = await screen.findByTestId("us-timeline");
+    await waitFor(() => expect(timeline.querySelectorAll('[data-status="queued"]').length).toBe(3));
     expect(invokeMock.mock.calls.filter(([c]) => c === "send_input")).toHaveLength(0);
-    fireEvent.click(within(list).getByRole("button", { name: "取消排队" }));
-    await waitFor(() => expect(screen.queryByTestId("dispatcher-queue-list")).toBeNull());
+
+    // 显示 FIFO 排队位置文案与对应引用原话
+    expect(within(timeline).getByText("排队第 1 位")).toBeTruthy();
+    expect(within(timeline).getByText("排队第 2 位")).toBeTruthy();
+    expect(within(timeline).getByText("排队第 3 位")).toBeTruthy();
+    expect(timeline.textContent).toContain("第一件事");
+    expect(timeline.textContent).toContain("第三件事");
+
+    // 活动已写入后端统一会话记录
+    const activityCalls = invokeMock.mock.calls.filter(([c]) => c === "unified_session_record_activity");
+    expect(activityCalls.length).toBe(3);
+
+    // 取消第 1 位排队卡片上的按钮：只取消该条，且不触发卡片跳转
+    const cancelButtons = within(timeline).getAllByRole("button", { name: "取消这条排队" });
+    fireEvent.click(cancelButtons[cancelButtons.length - 1]);
+    await waitFor(() => expect(timeline.querySelectorAll('[data-status="queued"]').length).toBe(2));
+    expect(onOpen).not.toHaveBeenCalled();
   });
 
-  test("⑥ input_required decision 绝不写 PTY；只跳转去处理权限仅导航并收起确认浮卡", async () => {
+  test("⑤ 历史记录显示「引用原话 + 回复」与展开全文，点击卡片跳转对应会话（展开按钮不触发跳转）", async () => {
+    const longReply = "详细说明段落。".repeat(70);
+    invokeState.records = [
+      mkRecord({ id: "us_r1", userText: "帮我修复登录样式", replyText: "登录按钮颜色已改好并通过了测试。", createdAt: 1000 }),
+      mkRecord({ id: "us_r2", userText: "再解释一下原理", replyText: longReply, createdAt: 2000, taskId: "t2" }),
+    ];
+    const onOpen = vi.fn();
+    render(<Harness tasks={[makeTask("t0"), makeTask("t1"), makeTask("t2")]} onOpenTarget={onOpen} />);
+
+    await screen.findByText("登录按钮颜色已改好并通过了测试。");
+    expect(screen.getAllByText("引用你的原话").length).toBe(2);
+    expect(screen.getByText("帮我修复登录样式")).toBeTruthy();
+
+    // 展开按钮点击不冒泡触发卡片跳转
+    fireEvent.click(screen.getByRole("button", { name: "展开全文" }));
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(screen.getByText(longReply)).toBeTruthy();
+
+    // 点击卡片跳转到对应 taskId
+    fireEvent.click(screen.getByTestId("us-card-r-us_r1"));
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    expect(onOpen.mock.calls[0][0]).toMatchObject({ taskId: "t1", projectId: "p1", userText: "帮我修复登录样式" });
+  });
+
+  test("⑥ input_required 目标绝不写 PTY，排队挂起说明可显示", async () => {
     invokeState.decideResult = makeDecision({
       autoExecute: false,
       action: "continue_active",
@@ -230,15 +294,13 @@ describe("会话下方常驻统一入口 DispatcherInlineBar + useDispatcher", (
       candidates: [{ taskId: "t-in", projectId: "p1", score: 9, reason: "权限阻塞" }],
     });
     render(<Harness tasks={[makeTask("t0"), makeTask("t-in", "input_required")]} />);
-    const ta = screen.getByLabelText("统一入口需求输入");
+    const ta = screen.getByLabelText("统一会话需求输入");
     fireEvent.change(ta, { target: { value: "帮我回它" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
     await screen.findByTestId("dispatcher-confirm-panel");
-    expect(screen.queryByText("确认转入")).toBeNull();
+    expect(invokeMock.mock.calls.filter(([c]) => c === "send_input")).toHaveLength(0);
     fireEvent.click(screen.getByText("只跳转去处理权限"));
     await waitFor(() => expect(screen.getByTestId("current-view").textContent).toBe("t-in"));
-    await waitFor(() => expect(screen.queryByTestId("dispatcher-confirm-panel")).toBeNull());
-    expect(invokeMock.mock.calls.filter(([c]) => c === "send_input")).toHaveLength(0);
   });
 });

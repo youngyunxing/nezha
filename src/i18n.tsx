@@ -26,6 +26,7 @@ const translations: Record<string, string> = {
   "appSettings.autonomy": "自主与记忆",
   "appSettings.feishu": "飞书远程入口",
   "toolbar.autonomy": "自主与记忆",
+  "toolbar.unifiedSession": "统一会话（⌘K）",
   "toolbar.remote": "远程入口（飞书）",
   "newTask.modelLabel": "模型",
   "dispatcher.entryButton": "统一入口",

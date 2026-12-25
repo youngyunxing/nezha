@@ -2,6 +2,7 @@ import { lazy, Suspense, useMemo, useState, useCallback, useEffect, useRef } fro
 import { invoke } from "@tauri-apps/api/core";
 import { AutonomyPanel } from "./autonomy/AutonomyPanel";
 import { RemoteBridgePanel } from "./remote/RemoteBridgePanel";
+import { UnifiedSessionPanel, type UnifiedSessionOpenTarget } from "./unified/UnifiedSessionPanel";
 import type {
   Project,
   ProjectAvatarStyle,
@@ -120,6 +121,7 @@ export function ProjectPage({
   monoFontFamily,
   onMonoFontFamilyChange,
   dispatcher,
+  onOpenUnifiedRecord,
   onUserNavigate,
 }: {
   project: Project;
@@ -211,6 +213,7 @@ export function ProjectPage({
   monoFontFamily: FontFamily;
   onMonoFontFamilyChange: (family: FontFamily) => void;
   dispatcher?: ReturnType<typeof useDispatcher>;
+  onOpenUnifiedRecord?: (target: UnifiedSessionOpenTarget) => void;
   onUserNavigate?: () => void;
 }) {
   // 会话标签的配色键：按任务 / 本地会话记（见 mainTabs.ts）
@@ -230,6 +233,7 @@ export function ProjectPage({
     rightPanelWidth,
     setOpenDiff,
     handleTogglePanel,
+    openPanel,
     handleFileSelect,
     handleFileTabSelect,
     handleFileTabClose,
@@ -345,6 +349,15 @@ export function ProjectPage({
     return () => window.removeEventListener("nezha:navigate-to-task", handler);
   }, [project.id, showSessionView]);
 
+  // ⌘K / 外部请求打开右侧「统一会话」面板（仅当前可见项目响应）
+  useEffect(() => {
+    const onOpenUnified = () => {
+      if (visible) openPanel("unified");
+    };
+    window.addEventListener("nezha:open-unified-session", onOpenUnified);
+    return () => window.removeEventListener("nezha:open-unified-session", onOpenUnified);
+  }, [openPanel, visible]);
+
   // 「新建任务」不再切走视图，而是弹窗——原来切到新建任务页会把当前会话顶掉。
   const [showNewTaskDialog, setShowNewTaskDialog] = useState(false);
 
@@ -438,10 +451,6 @@ export function ProjectPage({
         onRenamingTaskIdChange={setRenamingTaskId}
         taskDisplayWindow={taskDisplayWindow}
         onTaskDisplayWindowChange={onTaskDisplayWindowChange}
-        dispatcher={dispatcher}
-        allTasks={tasks}
-        allProjects={allProjects}
-        panelVisible={visible}
       />
       <div style={s.mainContent}>
         {(sessionTabLabel !== null || openFiles.length > 0 || openDiff) && (
@@ -663,6 +672,19 @@ export function ProjectPage({
                 onJumpToTask={(id) => handleSelectTask(id)}
               />
             </ErrorBoundary>
+          )}
+          {rightPanel === "unified" && dispatcher && (
+            <div className="us-panel-slot" style={{ width: rightPanelWidth }}>
+              <ErrorBoundary label="统一会话">
+                <UnifiedSessionPanel
+                  dispatcher={dispatcher}
+                  tasks={tasks}
+                  projects={allProjects.length > 0 ? allProjects : [project]}
+                  onOpenTarget={(t) => onOpenUnifiedRecord?.(t)}
+                  onClosePanel={() => handleTogglePanel("unified")}
+                />
+              </ErrorBoundary>
+            </div>
           )}
           {rightPanel === "remote" && (
             <div className="rb-panel-slot" style={{ width: rightPanelWidth }}>
