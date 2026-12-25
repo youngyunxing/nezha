@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { CollabPlan, CollabReview, CollabRunRecord, Project, SessionUsage, Task } from "../types";
 import { CollabRunner, type CollabStartConfig } from "../utils/collabRunner";
 import { buildBracketedPaste, PASTE_ENTER_DELAY_MS } from "../utils/dispatchExec";
+import { taskSessionPath } from "../types";
 
 export interface UseCollabWorkflowArgs {
   tasks: Task[];
@@ -14,6 +15,8 @@ export interface UseCollabWorkflowArgs {
     modelId?: string | null;
     launchMode: "local" | "worktree";
     permissionMode: string;
+    collabRunId?: string;
+    collabRole?: "executor" | "worker";
   }) => Promise<string | null>;
   resumeTaskWithPrompt: (task: Task, prompt: string) => Promise<boolean>;
   jumpToTask: (projectId: string, taskId: string) => void;
@@ -41,6 +44,18 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
               runId: a.runId,
               executorModelId: a.executorModelId,
               input: a.input,
+            }),
+          steerDecide: (a) =>
+            invoke("collab_steer_decide", {
+              runId: a.runId,
+              input: {
+                objective: a.objective,
+                instruction: a.instruction,
+                planSummary: a.planSummary,
+                projectRoot: a.projectRoot,
+                workers: a.workers,
+                allowedTaskIds: a.allowedTaskIds,
+              },
             }),
           getSessionUsage: (sessionPath, projectPath) =>
             invoke<SessionUsage>("collab_get_session_usage", { sessionPath, projectPath }),
@@ -83,6 +98,31 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
             argsRef.current.mergeWorktreesToWorkspace
               ? argsRef.current.mergeWorktreesToWorkspace(a)
               : Promise.resolve({ summary: "" }),
+          interruptTask: async (task) => {
+            await invoke("send_input", { taskId: task.id, data: "\x1b" });
+          },
+          getLatestReplyExcerpt: async (task) => {
+            const sp = taskSessionPath(task);
+            if (!sp) return "";
+            try {
+              const msgs = await invoke<Array<{ role: string; content: Array<{ type: string; text?: string }> }>>(
+                "read_session_messages",
+                { sessionPath: sp },
+              );
+              for (let i = msgs.length - 1; i >= 0; i--) {
+                if (msgs[i].role !== "assistant") continue;
+                const text = msgs[i].content
+                  .filter((c) => c.type === "text" && c.text)
+                  .map((c) => c.text)
+                  .join(" ")
+                  .trim();
+                if (text) return text.slice(0, 450);
+              }
+            } catch {
+              /* 摘要读取失败不阻断总控裁决 */
+            }
+            return "";
+          },
           cancelTask: async (task) => {
             const project = argsRef.current.projects.find((p) => p.id === task.projectId);
             await invoke("cancel_task", {
@@ -154,6 +194,7 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
     },
     pauseForUser: (runId: string) => runner.pauseForUser(runId),
     submitFollowUp: (runId: string, instruction: string) => runner.submitUserFollowUp(runId, instruction),
+    steerFromUser: (runId: string, instruction: string) => runner.steerFromUser(runId, instruction),
     cancelRun: (runId: string) => void runner.cancelRun(runId),
     finishRunNow: (runId: string) => runner.finishRunNow(runId),
     jumpToTask: (projectId: string, taskId: string) => argsRef.current.jumpToTask(projectId, taskId),

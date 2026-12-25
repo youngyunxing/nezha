@@ -218,6 +218,44 @@ export function buildUserFollowUpPrompt(objective: string, instruction: string):
   );
 }
 
+/** 协同总控下发的单条干预指令包装：明确这是总入口用户的新要求，保留原有隔离/不 commit 约束。 */
+export function buildSteerPromptForWorker(objective: string, instruction: string): string {
+  const ins = instruction.trim();
+  return (
+    `【协同总入口 · 用户调整指令（请优先响应）】\n${ins}\n\n` +
+    `（背景：你正在参与协同目标「${objective.trim().slice(0, 260)}」。以上是用户在协同总入口给你的最新要求，请在当前工作区已有进展基础上按此调整：` +
+    `若要求你暂停/待命某个方向，请只做最小必要收尾后停下等待后续通知，不要自行扩大范围；若要求继续或修改实现，完成后运行相关自测/测试验证。` +
+    `所有改动保留在当前工作区，不要执行 git commit 或 git push；最后用简洁中文说明你做了什么、当前状态如何。）`
+  );
+}
+
+/** 纯函数：前端侧二次净化总控返回的动作（与后端白名单规则一致，防御模型幻觉 id 或跨 run 串台）。 */
+export function sanitizeSteerActionsJs(
+  actions: ReadonlyArray<{ targetTaskId: string; instruction: string; urgency: string }> | undefined,
+  allowedTaskIds: readonly string[],
+): Array<{ targetTaskId: string; instruction: string; urgency: "checkpoint" | "now" }> {
+  const allowed = allowedTaskIds.filter((s) => typeof s === "string" && s.trim().length > 0);
+  const out: Array<{ targetTaskId: string; instruction: string; urgency: "checkpoint" | "now" }> = [];
+  for (const a of actions ?? []) {
+    if (!a) continue;
+    const rawId = String(a.targetTaskId ?? "").trim();
+    const ins = String(a.instruction ?? "").trim();
+    if (!rawId || !ins) continue;
+    const urg: "checkpoint" | "now" = String(a.urgency).trim().toLowerCase() === "now" ? "now" : "checkpoint";
+    const targets = rawId === "all" || rawId === "*" ? allowed : allowed.includes(rawId) ? [rawId] : [];
+    for (const tid of targets) {
+      const found = out.find((x) => x.targetTaskId === tid);
+      if (found) {
+        if (!found.instruction.includes(ins)) found.instruction = `${found.instruction}\n${ins}`.slice(0, 4000);
+        if (urg === "now") found.urgency = "now";
+      } else {
+        out.push({ targetTaskId: tid, instruction: ins.slice(0, 4000), urgency: urg });
+      }
+    }
+  }
+  return out.slice(0, 8);
+}
+
 /** 某项目内嵌进度区展示的协同 run：本项目内优先挑活跃推进/暂停/失败中最新一条，其次最新一条（done 也可再追加交互）。 */
 export function pickCollabRunForProject(runs: readonly CollabRunRecord[], projectId: string): CollabRunRecord | null {
   const own = runs.filter((r) => r.projectId === projectId).sort((a, b) => b.updatedAt - a.updatedAt);

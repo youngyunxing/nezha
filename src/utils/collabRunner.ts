@@ -1,10 +1,12 @@
-import type { SessionUsage, Task, CollabPlan, CollabReview, CollabRunRecord, Project } from "../types";
+import type { SessionUsage, Task, CollabPlan, CollabReview, CollabRunRecord, CollabPendingSteer, Project } from "../types";
 import { taskSessionPath } from "../types";
 import {
   buildExecutorPrompt,
   buildFixPrompt,
   buildReviewerInvokeInput,
   buildUserFollowUpPrompt,
+  buildSteerPromptForWorker,
+  sanitizeSteerActionsJs,
   buildWorkerPrompt,
   checkBudgetWindowJs,
   computeEffectivePassJs,
@@ -48,7 +50,23 @@ export interface CollabRunnerIO {
   getSessionUsage(sessionPath: string, projectPath: string): Promise<SessionUsage>;
   /** 可选：采样各执行器会话 JSONL 字节/mtime（实质进展看门狗信号；测试可不注入） */
   getTaskProgressSignals?(taskIds: string[]): Promise<Array<{ taskId: string; sessionBytes: number; sessionMtimeMs: number }>>;
+  steerDecide?(args: {
+    runId: string;
+    objective: string;
+    instruction: string;
+    planSummary: string;
+    projectRoot: string;
+    workers: Array<{ taskId: string; name: string; status: string; latestReplyExcerpt: string }>;
+    allowedTaskIds: string[];
+  }): Promise<{ replyToUser: string; actions: Array<{ targetTaskId: string; instruction: string; urgency: string }> }>;
   saveRun(run: CollabRunRecord): Promise<void>;
+}
+
+export interface SteerPumpSummary {
+  delivered: string[];
+  waiting: string[];
+  blocked: string[];
+  failed: string[];
 }
 
 export interface CollabRunnerCallbacks {
@@ -67,6 +85,8 @@ export interface CollabRunnerCallbacks {
   resumeTaskWithPrompt(task: Task, prompt: string): Promise<boolean>;
   /** 可选：给用户追加要求用——活 PTY 安全粘贴、死进程 resume；未注入时回落 resumeTaskWithPrompt。 */
   sendFollowUpToExecutor?(task: Task, prompt: string): Promise<boolean>;
+  interruptTask?(task: Task): Promise<void>;
+  getLatestReplyExcerpt?(task: Task): Promise<string>;
   cancelTask(task: Task): Promise<void>;
   /** 协同结束时把并行 worktree 改动自动原子合入主工作区（不 commit、不动 HEAD） */
   mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[] }) => Promise<{ summary: string }>;
@@ -106,6 +126,10 @@ export class CollabRunner {
   private tokensByTask = new Map<string, Map<string, number>>();
   private persistChains = new Map<string, Promise<void>>();
   private mergeTriggeredRuns = new Set<string>();
+  private steerChains = new Map<string, Promise<unknown>>();
+  private steerPumpChains = new Map<string, Promise<SteerPumpSummary>>();
+  private steerSweepActive = new Set<string>();
+  private steerDeliveryRetries = new Map<string, number>();
 
   constructor(
     private io: CollabRunnerIO,
@@ -397,6 +421,286 @@ export class CollabRunner {
       statusNote: "已暂停自动编排，等待你的下一步指示",
     }));
     return true;
+  }
+
+  // ── 协同总入口「对总控说话 → 总控调整子 Agent」 ──
+
+  /** 用户向协同总入口说话：非取消阶段（含活跃推进、并行多 Worker）随时可发；同 run 串行解析。 */
+  steerFromUser(runId: string, instruction: string): Promise<{ ok: boolean; error?: string; replyText?: string }> {
+    const prev = (this.steerChains.get(runId) as Promise<unknown> | undefined) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(() => this.doSteerFromUser(runId, instruction));
+    this.steerChains.set(runId, next.catch(() => undefined));
+    return next;
+  }
+
+  private appendSteerMessage(runId: string, role: "user" | "hub", text: string) {
+    this.patch(runId, null, (r) => ({
+      ...r,
+      steerMessages: [...(r.steerMessages ?? []), { id: `sm_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`, role, text, createdAt: this.clock.now() }].slice(-100),
+    }));
+  }
+
+  private async doSteerFromUser(runId: string, rawInstruction: string): Promise<{ ok: boolean; error?: string; replyText?: string }> {
+    const instruction = rawInstruction.trim();
+    if (!instruction) return { ok: false, error: "请先输入要发给协同总入口的话。" };
+    const cur = this.getRun(runId);
+    if (!cur) return { ok: false, error: "找不到这条协同记录。" };
+    if (cur.stage === "cancelled") {
+      return { ok: false, error: "这条协同已取消，不能再下发总控指令；可在原会话窗口继续或新建协同。" };
+    }
+    this.appendSteerMessage(runId, "user", instruction);
+
+    const targetIds: string[] = [];
+    for (const id of [cur.executorTaskId, ...cur.workerTaskIds]) {
+      if (id && !targetIds.includes(id)) targetIds.push(id);
+    }
+
+    // 子 Agent 尚未启动：把补充要求并入协同目标重新规划
+    if (targetIds.length === 0 || (cur.stage === "planning" && !cur.plan)) {
+      const nextObjective = `${cur.objective}\n用户补充调整：${instruction}`;
+      const ctrl = Symbol(`${runId}-steer-plan`);
+      this.ctrlMap.set(runId, ctrl);
+      this.patch(runId, ctrl, (r) => ({
+        ...r,
+        objective: nextObjective,
+        stage: "planning",
+        plan: null,
+        stageStartedAt: this.clock.now(),
+        error: null,
+        budgetPauseReason: null,
+        pausedFromStage: null,
+        statusNote: "已收到你的补充要求，Planner 正在按新要求调整计划…",
+      }));
+      const reply = "收到，已把你的补充要求并入协同目标，正在让 Planner 按新要求调整方案。";
+      this.appendSteerMessage(runId, "hub", reply);
+      void this.stepRun(runId, ctrl).catch((e) => this.failRun(runId, ctrl, `按总控要求重规划异常：${errText(e)}`));
+      return { ok: true, replyText: reply };
+    }
+
+    const projects = this.callbacks.getProjects();
+    const projectRoot = projects.find((p) => p.id === cur.projectId)?.path ?? "";
+    const planSummary = cur.plan
+      ? `目标：${cur.plan.goal}\n验收标准：${cur.plan.acceptanceCriteria.slice(0, 10).join("；")}\n子任务规划：${cur.plan.suggestedSubtasks.map((s) => s.title).join("、")}`
+      : "";
+    const allTasks = this.callbacks.getTasks();
+    const workers = await Promise.all(
+      targetIds.map(async (taskId) => {
+        const t = allTasks.find((x) => x.id === taskId);
+        let excerpt = "";
+        if (t && this.callbacks.getLatestReplyExcerpt) {
+          try {
+            excerpt = (await this.callbacks.getLatestReplyExcerpt(t)).slice(0, 450);
+          } catch {
+            excerpt = "";
+          }
+        }
+        return { taskId, name: t?.name || (t ? t.prompt.slice(0, 24) : "子任务"), status: t?.status ?? "unknown", latestReplyExcerpt: excerpt };
+      }),
+    );
+
+    let rawDecision: { replyToUser: string; actions: Array<{ targetTaskId: string; instruction: string; urgency: string }> };
+    if (this.io.steerDecide) {
+      try {
+        rawDecision = await this.io.steerDecide({
+          runId,
+          objective: cur.objective,
+          instruction,
+          planSummary,
+          projectRoot,
+          workers,
+          allowedTaskIds: targetIds,
+        });
+      } catch (e) {
+        const msg = `总控意图分析暂时超时或失败（${errText(e).slice(0, 120)}），本次没有给任何子 Agent 写入指令，请稍后重发这句话。`;
+        this.appendSteerMessage(runId, "hub", msg);
+        return { ok: false, error: msg, replyText: msg };
+      }
+    } else {
+      rawDecision = {
+        replyToUser: "已把你的要求分派给相关子 Agent。",
+        actions: targetIds.map((id) => ({ targetTaskId: id, instruction, urgency: "checkpoint" })),
+      };
+    }
+
+    const latestRun = this.getRun(runId);
+    const latestAllowed = latestRun
+      ? Array.from(new Set([latestRun.executorTaskId, ...latestRun.workerTaskIds].filter((x): x is string => Boolean(x))))
+      : targetIds;
+    const actions = sanitizeSteerActionsJs(rawDecision.actions, latestAllowed);
+
+    if (actions.length === 0) {
+      const reply = rawDecision.replyToUser?.trim() || "这是咨询类问题，未给子 Agent 下发新指令。";
+      this.appendSteerMessage(runId, "hub", reply);
+      return { ok: true, replyText: reply };
+    }
+
+    const now = this.clock.now();
+    const items: CollabPendingSteer[] = actions.map((a, idx) => ({
+      taskId: a.targetTaskId,
+      instruction: a.instruction,
+      urgency: a.urgency,
+      createdAt: now + idx,
+    }));
+    this.patch(runId, null, (r) => ({
+      ...r,
+      steerEpoch: (r.steerEpoch ?? 0) + 1,
+      pendingSteers: [...(r.pendingSteers ?? []), ...items].slice(-32),
+    }));
+
+    const pump = await this.pumpPendingSteers(runId);
+    const fmtList = (arr: string[]) => arr.join("；");
+    const lines: string[] = [];
+    const head = (rawDecision.replyToUser ?? "").trim();
+    if (head && head !== "我已收到你的要求。") lines.push(head);
+    if (pump.delivered.length > 0) lines.push(`✅ 已下发：${fmtList(pump.delivered)}`);
+    if (pump.waiting.length > 0) lines.push(`⏳ 等待当前轮结束后自动下发（温和纠偏不打断手活）：${fmtList(pump.waiting)}`);
+    if (pump.blocked.length > 0) lines.push(`⚠️ 待权限/提问处理后再下发（绝不误按菜单）：${fmtList(pump.blocked)}`);
+    if (pump.failed.length > 0) lines.push(`❌ 暂未送达（队列按重试规则处理）：${fmtList(pump.failed)}`);
+    const replyText = lines.length > 0 ? lines.join("\n") : rawDecision.replyToUser;
+    this.appendSteerMessage(runId, "hub", replyText);
+
+    this.ensureExecutingLoopForSteer(runId);
+    this.scheduleSteerSweep(runId);
+
+    return { ok: true, replyText };
+  }
+
+  private ensureExecutingLoopForSteer(runId: string) {
+    const cur = this.getRun(runId);
+    if (!cur || cur.stage === "cancelled") return;
+    if (cur.stage === "executing" && this.ctrlMap.has(runId)) return;
+    const now = this.clock.now();
+    const ctrl = Symbol(`${runId}-steer-exec`);
+    this.ctrlMap.set(runId, ctrl);
+    this.mergeTriggeredRuns.delete(runId);
+    this.patch(runId, ctrl, (r) => ({
+      ...r,
+      stage: "executing",
+      stageStartedAt: now,
+      executorStartedAt: now,
+      budgetPauseReason: null,
+      pausedFromStage: null,
+      error: null,
+      statusNote: "正在按你的总入口指令驱动子 Agent 执行调整，完成后照常进入审查…",
+    }));
+    void this.stepRun(runId, ctrl).catch((e) => this.failRun(runId, ctrl, `总控干预编排异常：${errText(e)}`));
+  }
+
+  private pumpPendingSteers(runId: string, emitHubReceipt = false): Promise<SteerPumpSummary> {
+    const prev = this.steerPumpChains.get(runId) ?? Promise.resolve({ delivered: [], waiting: [], blocked: [], failed: [] } as SteerPumpSummary);
+    const next = prev
+      .catch(() => ({ delivered: [], waiting: [], blocked: [], failed: [] } as SteerPumpSummary))
+      .then(async () => {
+        const s = await this.doPumpPendingSteers(runId);
+        if (emitHubReceipt && s.delivered.length > 0) {
+          this.appendSteerMessage(runId, "hub", `✅ 已在目标子 Agent 当前轮结束后自动下发调整指令给：${s.delivered.join("、")}。`);
+        }
+        return s;
+      });
+    this.steerPumpChains.set(runId, next.catch(() => ({ delivered: [], waiting: [], blocked: [], failed: [] } as SteerPumpSummary)));
+    return next;
+  }
+
+  /** 单趟扫描队列：能安全送达的立即送达并出队，忙碌的留在队列由轮询/补扫泵继续跟进；严格不碰 input_required。 */
+  private async doPumpPendingSteers(runId: string): Promise<SteerPumpSummary> {
+    const summary: SteerPumpSummary = { delivered: [], waiting: [], blocked: [], failed: [] };
+    const cur0 = this.getRun(runId);
+    const snapshot = [...(cur0?.pendingSteers ?? [])];
+    for (const item of snapshot) {
+      const cur = this.getRun(runId);
+      if (!cur || cur.stage === "cancelled") return summary;
+      const stillQueued = (cur.pendingSteers ?? []).some((x) => x.taskId === item.taskId && x.createdAt === item.createdAt);
+      if (!stillQueued) continue;
+      const task = this.callbacks.getTasks().find((t) => t.id === item.taskId);
+      if (!task) {
+        this.removePendingSteer(runId, item);
+        summary.failed.push(`${item.taskId}（任务记录不存在）`);
+        continue;
+      }
+      const label = `${task.name || task.prompt.slice(0, 12)}`;
+      if (task.status === "input_required") {
+        summary.blocked.push(label);
+        continue;
+      }
+
+      if (item.urgency === "now" && (task.status === "running" || task.status === "pending")) {
+        if (this.callbacks.interruptTask) {
+          try {
+            await this.callbacks.interruptTask(task);
+          } catch {
+            /* 打断失败继续按状态判断 */
+          }
+          await this.clock.sleep(600);
+          if (task.status === "running" || task.status === "pending") {
+            summary.waiting.push(`${label}（已发 ESC 打断，待终端确认停下后写入）`);
+            continue;
+          }
+        } else {
+          summary.waiting.push(`${label}（当前执行中，待停下后写入）`);
+          continue;
+        }
+      }
+
+      if (task.status === "running" || task.status === "pending") {
+        summary.waiting.push(label);
+        continue;
+      }
+
+      const prompt = buildSteerPromptForWorker(cur.objective, item.instruction);
+      const sender = this.callbacks.sendFollowUpToExecutor
+        ? this.callbacks.sendFollowUpToExecutor(task, prompt)
+        : this.callbacks.resumeTaskWithPrompt(task, prompt);
+      let ok = false;
+      try {
+        ok = await sender;
+      } catch {
+        ok = false;
+      }
+      const rkey = `${item.taskId}:${item.createdAt}`;
+      if (ok) {
+        this.steerDeliveryRetries.delete(rkey);
+        this.removePendingSteer(runId, item);
+        summary.delivered.push(label);
+        this.patch(runId, null, (r) => ({ ...r, steerEpoch: (r.steerEpoch ?? 0) + 1 }));
+      } else {
+        const attempts = (this.steerDeliveryRetries.get(rkey) ?? 0) + 1;
+        this.steerDeliveryRetries.set(rkey, attempts);
+        if (attempts >= 5) {
+          this.steerDeliveryRetries.delete(rkey);
+          this.removePendingSteer(runId, item);
+          summary.failed.push(`${label}（连续 ${attempts} 次未送达，已放弃自动重试）`);
+        } else {
+          summary.waiting.push(`${label}（第 ${attempts} 次下发未就绪，稍后重试）`);
+        }
+      }
+    }
+    return summary;
+  }
+
+  private removePendingSteer(runId: string, item: CollabPendingSteer) {
+    this.patch(runId, null, (r) => ({
+      ...r,
+      pendingSteers: (r.pendingSteers ?? []).filter((x) => !(x.taskId === item.taskId && x.createdAt === item.createdAt)),
+    }));
+  }
+
+  private scheduleSteerSweep(runId: string) {
+    if (this.steerSweepActive.has(runId)) return;
+    this.steerSweepActive.add(runId);
+    void (async () => {
+      try {
+        for (let i = 0; i < 90; i++) {
+          const cur = this.getRun(runId);
+          if (!cur || cur.stage === "cancelled" || (cur.pendingSteers ?? []).length === 0) return;
+          await this.clock.sleep(2000);
+          await this.pumpPendingSteers(runId, true);
+        }
+      } finally {
+        this.steerSweepActive.delete(runId);
+      }
+    })();
   }
 
   private pauseRun(runId: string, ctrl: symbol, fromStage: string, reason: string) {
@@ -784,6 +1088,9 @@ export class CollabRunner {
   > {
     const evalStates = new Map<string, TurnEvalState>();
     for (const id of taskIds) evalStates.set(id, { sawRunning: false, nonRunningSinceMs: null });
+    let turnStartedAt = startedAt;
+    let lastSteerEpoch = this.getRun(runId)?.steerEpoch ?? 0;
+    let lastSteerPumpTick = -10;
 
     let tick = 0;
     let lastProgressAt = this.clock.now();
@@ -841,11 +1148,27 @@ export class CollabRunner {
         };
       }
 
-      let allFinished = true;
+      // 协同总入口干预协调：steerEpoch 变化时重置轮次基线；只要还有待下发的干预指令就绝不提前收进 Review
+      const curRunForSteer = this.getRun(runId);
+      const curSteerEpoch = curRunForSteer?.steerEpoch ?? 0;
+      if (curSteerEpoch !== lastSteerEpoch) {
+        lastSteerEpoch = curSteerEpoch;
+        turnStartedAt = now;
+        lastProgressAt = now;
+        for (const id of taskIds) evalStates.set(id, { sawRunning: false, nonRunningSinceMs: null });
+      }
+      const hasPendingSteers = (curRunForSteer?.pendingSteers ?? []).some((p) => taskIds.includes(p.taskId));
+      if (hasPendingSteers && tick - lastSteerPumpTick >= 2) {
+        lastSteerPumpTick = tick;
+        await this.pumpPendingSteers(runId, true);
+        if (!this.isCurrent(runId, ctrl)) return { kind: "stale" };
+      }
+
+      let allFinished = !hasPendingSteers;
       for (const id of taskIds) {
-        const task = allTasks.find((t) => t.id === id);
+        const task = this.callbacks.getTasks().find((t) => t.id === id);
         const prev = evalStates.get(id) ?? { sawRunning: false, nonRunningSinceMs: null };
-        const next = evaluateExecutorTurn(task?.status, prev, startedAt, now);
+        const next = evaluateExecutorTurn(task?.status, prev, turnStartedAt, now);
         evalStates.set(id, { sawRunning: next.sawRunning, nonRunningSinceMs: next.nonRunningSinceMs });
         if (next.failed) {
           return { kind: "failed", reason: `任务 ${id}：${next.reason ?? "执行失败"}` };
