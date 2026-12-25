@@ -1583,7 +1583,13 @@ pub async fn resume_task(
         let transcript_bytes = |path: &str| {
             crate::session::claude_sessions_dir_for_project(path)
                 .map(|dir| dir.join(format!("{session_id}.jsonl")))
-                .and_then(|f| std::fs::metadata(f).ok())
+                .and_then(|f| {
+                    if !f.exists() {
+                        // 原 JSONL 被 Claude 30 天保留期清掉时：先从飞流独立归档原子还原回原位置（绝不覆盖已有文件）
+                        crate::session_archive::restore_archive_to_path(&f);
+                    }
+                    std::fs::metadata(&f).ok()
+                })
                 .map(|m| m.len())
                 .unwrap_or(0)
         };

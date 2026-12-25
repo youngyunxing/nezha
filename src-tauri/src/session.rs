@@ -358,14 +358,235 @@ where
 
 #[tauri::command]
 pub async fn read_session_messages(session_path: String) -> Result<Vec<SessionMessage>, String> {
-    // 读文件 + 解析是阻塞活，别压在异步运行时上
+    // 读文件 + 解析是阻塞活，别压在异步运行时上（保留原返回签名供内部各处调用）
+    tokio::task::spawn_blocking(move || read_session_replay_sync(&session_path).map(|(m, _)| m))
+        .await
+        .map_err(|e| format!("read_session_messages panicked: {e}"))?
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionReplayOut {
+    pub messages: Vec<SessionMessage>,
+    /// live（原 JSONL 在） / archive（飞流独立归档副本兜底） / screen（屏幕快照抢救还原）
+    pub source: String,
+}
+
+#[tauri::command]
+pub async fn read_session_replay(session_path: String) -> Result<SessionReplayOut, String> {
     tokio::task::spawn_blocking(move || {
-        let file = File::open(&session_path).map_err(|e| e.to_string())?;
-        let lines = BufReader::new(file).lines().map_while(Result::ok);
-        Ok(parse_session_messages(lines))
+        let (messages, source) = read_session_replay_sync(&session_path)?;
+        Ok(SessionReplayOut { messages, source: source.to_string() })
     })
     .await
-    .map_err(|e| format!("read_session_messages panicked: {e}"))?
+    .map_err(|e| format!("read_session_replay panicked: {e}"))?
+}
+
+/// 三级回放兜底：原 JSONL → 飞流归档副本 `~/.nezha/session-archive/` → 本地屏幕快照清洗还原。
+pub(crate) fn read_session_replay_sync(session_path: &str) -> Result<(Vec<SessionMessage>, &'static str), String> {
+    crate::session_archive::track_session_path(session_path);
+    if let Some((p, source)) = resolve_replay_file_path(session_path) {
+        let file = File::open(&p).map_err(|e| e.to_string())?;
+        let lines = BufReader::new(file).lines().map_while(Result::ok);
+        return Ok((parse_session_messages(lines), source));
+    }
+    let raw = read_screen_snapshot_for_session(session_path).ok_or_else(|| {
+        "会话记录已被 Claude 30 天保留期清理，且本地暂无飞流归档副本与屏幕快照".to_string()
+    })?;
+    let msgs = screen_snapshot_to_messages(&raw);
+    if msgs.is_empty() {
+        return Err("原会话文件已被清理，屏幕快照中未提取到可读正文".to_string());
+    }
+    Ok((msgs, "screen"))
+}
+
+fn resolve_replay_file_path(session_path: &str) -> Option<(PathBuf, &'static str)> {
+    let p = Path::new(session_path);
+    if p.is_file() && fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false) {
+        return Some((p.to_path_buf(), "live"));
+    }
+    if let Some(arch) = crate::session_archive::archive_file_path_for(session_path) {
+        if arch.is_file() && fs::metadata(&arch).map(|m| m.len() > 0).unwrap_or(false) {
+            return Some((arch, "archive"));
+        }
+    }
+    None
+}
+
+fn read_screen_snapshot_for_session(session_path: &str) -> Option<String> {
+    let target_base = Path::new(session_path).file_name()?.to_str()?.to_string();
+    let mut best: Option<(String, String, bool)> = None;
+    for proj in crate::storage::load_projects().ok()? {
+        if let Ok(tasks) = crate::storage::load_project_tasks(proj.id) {
+            for t in tasks {
+                let Some(sp) = t.claude_session_path.as_deref() else { continue };
+                if Path::new(sp).file_name().and_then(|s| s.to_str()) != Some(target_base.as_str()) {
+                    continue;
+                }
+                let exact = sp == session_path;
+                if best.as_ref().map(|(_, _, e)| !*e && exact).unwrap_or(true) {
+                    best = Some((t.project_id.clone(), t.id.clone(), exact));
+                }
+            }
+        }
+    }
+    let (pid, tid, _) = best?;
+    crate::autonomy::store::validate_id_component(&pid).ok()?;
+    crate::autonomy::store::validate_id_component(&tid).ok()?;
+    let home = crate::platform::home_dir()?;
+    let p = home
+        .join(".nezha")
+        .join("projects")
+        .join(pid)
+        .join("screens")
+        .join(format!("{tid}.txt"));
+    fs::read_to_string(p).ok().filter(|s| s.trim().len() >= 20)
+}
+
+/// 纯函数：去掉 ANSI 控制序列但保留换行（`\r` 转为换行），供屏幕快照清洗使用。
+fn strip_ansi_keep_lines(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek().copied() == Some('\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\r' {
+            out.push('\n');
+            continue;
+        }
+        if ch.is_control() && ch != '\n' && ch != '\t' {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_border_or_chrome_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = t.chars().collect();
+    if chars.len() >= 6 && chars.iter().all(|c| matches!(c, '─' | '━' | '-' | '—' | '═' | '│' | '|' | ' ' | '┌' | '┐' | '└' | '┘')) {
+        return true;
+    }
+    let lower = t.to_lowercase();
+    if lower.contains("manual mode on")
+        || lower.contains("for shortcuts")
+        || lower.contains("esc to interrupt")
+        || lower.contains("esc to cancel")
+        || lower.contains("ctrl+o to expand")
+        || lower.contains("dynamic workflows let claude")
+        || lower.contains("ultracode")
+        || lower.starts_with("tip:")
+        || t.starts_with("⏸")
+        || (lower.contains("tokens") && lower.contains("…"))
+        || (lower.contains("worked for") && lower.contains("done"))
+    {
+        return true;
+    }
+    // Claude 转圈 spinner 帧（如 `✶ Clauding…` / `✢ thinking…` 等短行）
+    if t.chars().count() < 60 && lower.contains("…") && (lower.contains("thinking") || lower.contains("claud") || lower.contains("ing")) {
+        let first = chars.first().copied().unwrap_or(' ');
+        if !first.is_alphanumeric() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 纯函数：把终端屏幕快照清洗成可阅读的对话段落消息（尽力还原正文，前端明确标注快照来源非逐字原文）。
+pub(crate) fn screen_snapshot_to_messages(raw: &str) -> Vec<SessionMessage> {
+    let clean = strip_ansi_keep_lines(raw);
+    let mut paras: Vec<(String, String)> = Vec::new(); // (role, text)
+    let mut cur_lines: Vec<String> = Vec::new();
+
+    let flush = |buf: &mut Vec<String>, out: &mut Vec<(String, String)>| {
+        if buf.is_empty() {
+            return;
+        }
+        let first = buf[0].trim_start();
+        let is_user = first.starts_with('❯');
+        let mut joined: Vec<String> = Vec::new();
+        for (idx, l) in buf.iter().enumerate() {
+            let mut s = l.trim().to_string();
+            if idx == 0 && is_user {
+                s = s.trim_start_matches('❯').trim().to_string();
+            } else if idx == 0 && s.starts_with('⏺') {
+                s = s.trim_start_matches('⏺').trim().to_string();
+            }
+            if !s.is_empty() {
+                joined.push(s);
+            }
+        }
+        let text = joined.join("\n").trim().to_string();
+        if text.chars().count() >= 2 {
+            out.push((if is_user { "user".to_string() } else { "assistant".to_string() }, text));
+        }
+        buf.clear();
+    };
+
+    for line in clean.lines() {
+        if line.trim().is_empty() {
+            flush(&mut cur_lines, &mut paras);
+            continue;
+        }
+        if is_border_or_chrome_line(line) {
+            flush(&mut cur_lines, &mut paras);
+            continue;
+        }
+        let trimmed = line.trim().to_string();
+        // 相邻完全相同的重绘行去重
+        if cur_lines.last() == Some(&trimmed) {
+            continue;
+        }
+        // 输入框里的 `❯` 行单独成段，方便识别用户提问
+        if trimmed.starts_with('❯') {
+            flush(&mut cur_lines, &mut paras);
+            cur_lines.push(trimmed);
+            flush(&mut cur_lines, &mut paras);
+            continue;
+        }
+        cur_lines.push(trimmed);
+    }
+    flush(&mut cur_lines, &mut paras);
+
+    let start = paras.len().saturating_sub(500);
+    paras[start..]
+        .iter()
+        .map(|(role, text)| SessionMessage {
+            role: role.clone(),
+            content: vec![SessionContent::Text { text: text.clone() }],
+        })
+        .collect()
 }
 
 // ── 会话全文搜索 ──────────────────────────────────────────────────────────────
@@ -442,8 +663,10 @@ fn is_allowed_session_search_path(canonical: &Path) -> bool {
     if canonical.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
         return false;
     }
-    let global_roots =
-        [crate::platform::home_dir().map(|home| home.join(".claude").join("projects"))];
+    let global_roots = [
+        crate::platform::home_dir().map(|home| home.join(".claude").join("projects")),
+        crate::session_archive::archive_dir_path(),
+    ];
     global_roots.into_iter().flatten().any(|root| {
         root.canonicalize()
             .map(|root| canonical.starts_with(root))
@@ -468,6 +691,22 @@ fn validate_session_search_path(session_path: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+/// 解析搜索要读取的实际文件：原文件在则走原路径白名单校验；原文件不在则尝试飞流归档目录内的同名副本（同样走根目录白名单）。
+fn resolve_search_source_path_in(session_path: &str, archive_dir: Option<&Path>) -> Result<PathBuf, String> {
+    if let Ok(c) = validate_session_search_path(session_path) {
+        return Ok(c);
+    }
+    let base = crate::session_archive::archive_basename_for(session_path)
+        .ok_or_else(|| format!("非法会话文件名：{session_path}"))?;
+    let dir = archive_dir.ok_or_else(|| "无归档目录".to_string())?;
+    let cand = dir.join(base);
+    let canonical = cand.canonicalize().map_err(|e| format!("原会话与归档均不存在：{e}"))?;
+    if !canonical.is_file() || !is_allowed_session_search_path(&canonical) {
+        return Err("归档文件不在允许的目录内".to_string());
+    }
+    Ok(canonical)
+}
+
 /// 在若干会话文件里找 query（大小写不敏感），返回命中的会话文件路径。
 /// 一次调用扫一批（前端敲字时只发一条 IPC），整段跑在 spawn_blocking 里。
 #[tauri::command]
@@ -482,7 +721,10 @@ pub async fn search_session_texts(
     tokio::task::spawn_blocking(move || {
         let mut hits = Vec::new();
         for path in session_paths {
-            let canonical = validate_session_search_path(&path)?;
+            // 单文件原路径缺失时回落飞流归档副本；原文件和归档都没有则跳过该条，绝不中断整批搜索
+            let Ok(canonical) = resolve_search_source_path_in(&path, crate::session_archive::archive_dir_path().as_deref()) else {
+                continue;
+            };
             match read_session_search_text(&canonical.to_string_lossy()) {
                 Some(text) if text.contains(&needle) => hits.push(path),
                 _ => {}
@@ -2211,5 +2453,66 @@ mod session_search_tests {
         assert!(again.contains("第二版内容"), "改了文件要重解析");
         assert!(!again.contains("第一版内容"));
         std::fs::remove_file(&path).ok();
+    }
+}
+
+#[cfg(test)]
+mod replay_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn screen_snapshot_to_messages_strips_ansi_spinner_and_finds_user_turn() {
+        let sample = concat!(
+            "\u{1b}[2J\u{1b}[H✢ Clauding… (54s · ↓21.0k tokens · thinking)\n",
+            "────────────────────────────────────────\n",
+            "❯ 帮我加一个二级超跌提醒\n",
+            "\n",
+            "\u{1b}[32m⏺ 好的，我先查看现有通知脚本结构，再给出实现方案。\u{1b}[0m\n",
+            "  第二行补充说明：以中证全指为准。\n",
+            "────────────────────────────────────────\n",
+            "  ⎿  Tip: Dynamic workflows let Claude write a script\n",
+            "⏸ manual mode on · ? for shortcuts · esc to interrupt\n",
+        );
+        let msgs = screen_snapshot_to_messages(sample);
+        assert!(!msgs.is_empty());
+        for m in &msgs {
+            for c in &m.content {
+                if let SessionContent::Text { text } = c {
+                    assert!(!text.contains('\u{1b}'), "不得残留 ANSI 码");
+                    assert!(!text.contains("Tip:"), "不得残留 Tip 提示行");
+                    assert!(!text.contains("Clauding"), "不得残留转圈 spinner");
+                }
+            }
+        }
+        assert!(msgs.iter().any(|m| m.role == "user"));
+        let joined: String = msgs.iter().flat_map(|m| m.content.iter()).map(|c| match c { SessionContent::Text { text } => text.as_str(), _ => "" }).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("帮我加一个二级超跌提醒"));
+        assert!(joined.contains("查看现有通知脚本结构"));
+        assert!(joined.contains("以中证全指为准"));
+    }
+
+    #[test]
+    fn resolve_search_source_accepts_real_archive_copy_for_missing_original() {
+        let real_dir = crate::session_archive::archive_dir_path().expect("home dir exists");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let probe_name = format!("probe-archive-fallback-{}.jsonl", std::process::id());
+        let probe_path = real_dir.join(&probe_name);
+        std::fs::write(&probe_path, "{\"type\":\"user\"}\n").unwrap();
+        let fake_original = format!("/definitely/missing/claude/projects/slug/{probe_name}");
+        let got = resolve_search_source_path_in(&fake_original, Some(&real_dir));
+        let _ = std::fs::remove_file(&probe_path);
+        assert!(got.is_ok(), "飞流归档目录在白名单内时，原文件缺失必须能解析到归档副本: {got:?}");
+        assert_eq!(got.unwrap().file_name().unwrap().to_str().unwrap(), probe_name);
+    }
+
+    #[test]
+    fn resolve_search_source_rejects_bad_names_and_skips_missing_gracefully() {
+        let tmp = std::env::temp_dir().join(format!("nezha-search-na-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(resolve_search_source_path_in("../../etc/passwd", Some(&tmp)).is_err());
+        assert!(resolve_search_source_path_in("evil.txt", Some(&tmp)).is_err());
+        // 原文件与归档均不存在时返回 Err，由 search_session_texts 的 continue 跳过而不中断整批
+        assert!(resolve_search_source_path_in(&tmp.join("nope.jsonl").to_string_lossy(), Some(&tmp)).is_err());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

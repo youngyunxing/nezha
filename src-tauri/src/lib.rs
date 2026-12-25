@@ -22,6 +22,7 @@ mod model_provider;
 mod platform;
 mod pty;
 mod session;
+mod session_archive;
 mod session_idle;
 mod storage;
 mod telemetry;
@@ -175,6 +176,7 @@ pub fn run() {
             crate::autonomy::init();
             crate::feishu::init(app.handle().clone());
             crate::session_idle::init_idle_reaper(app.handle().clone());
+            crate::session_archive::start_session_archive_worker();
             crate::remote_hub::init_remote_hub(app.handle().clone());
             crate::wechat::init_wechat(app.handle().clone());
             // 纯同步文件操作：释放 flow-tool CLI、飞流 logo 固定副本与两个内置 Skills（失败绝不阻塞或 panic 启动）
@@ -257,6 +259,8 @@ pub fn run() {
             git::worktree_diff_stats,
             analytics::read_session_metrics,
             session::read_session_messages,
+            session::read_session_replay,
+            session_archive::session_archive_status,
             session::search_session_texts,
             session::list_local_claude_sessions,
             session::session_file_size,
