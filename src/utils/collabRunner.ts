@@ -261,6 +261,11 @@ export class CollabRunner {
     this.tokensByTask.set(runId, new Map());
     this.emit([run, ...this.runs.filter((r) => r.runId !== runId)]);
     this.schedulePersist(run);
+    this.appendSteerMessage(
+      runId,
+      "hub",
+      `我是这条协同的总入口负责人，已接手你的需求：「${run.objective.slice(0, 80)}${run.objective.length > 80 ? "…" : ""}」。\n接下来我会自动完成规划、派活、执行、独立审查、修复迭代到合并收尾；子 Agent 谁做完了、交付了什么、谁卡住了需要你拍板，我都会在这里向你汇报，平时你不用盯着。`,
+    );
     void this.stepRun(runId, ctrl).catch((e) => {
       this.failRun(runId, ctrl, `协同编排异常：${errText(e)}`);
     });
@@ -315,6 +320,7 @@ export class CollabRunner {
         this.patch(runId, null, (cur) =>
           cur.stage === "done" ? { ...cur, statusNote: `${cur.statusNote}。${res.summary}` } : cur,
         );
+        this.appendSteerMessage(runId, "hub", `📦 代码合并结果汇报：${res.summary}`);
       } catch (e) {
         if (this.getRun(runId)?.stage !== "done") return;
         const err = errText(e).slice(0, 120);
@@ -521,6 +527,93 @@ export class CollabRunner {
     // finish_now：保留现场结束编排并照常触发 worktree 合入主工作区（不 commit）
     this.finishRunNow(runId);
     return replyAndReturn("已保留现场并结束自动编排，已有计划、审查记录与代码改动都保留。想继续调整随时直接跟我说。");
+  }
+
+  /** 带实时内存心跳（patchLive 只刷界面不落盘、不改 updatedAt）运行长 headless 调用，杜绝「独立审查中几分钟看着没变化」。 */
+  private async runWithLiveHeartbeat<T>(
+    runId: string,
+    ctrl: symbol,
+    expectedStage: CollabRunRecord["stage"],
+    runFn: () => Promise<T>,
+    makeNote: (elapsedMs: number) => string,
+  ): Promise<T> {
+    const startMs = this.clock.now();
+    let stopped = false;
+    void (async () => {
+      while (!stopped && this.isCurrent(runId, ctrl)) {
+        const elapsed = this.clock.now() - startMs;
+        this.patchLive(runId, ctrl, (cur) => (cur.stage === expectedStage ? { ...cur, statusNote: makeNote(elapsed) } : cur));
+        if (stopped) break;
+        await this.clock.sleep(1_500);
+      }
+    })();
+    try {
+      return await runFn();
+    } finally {
+      stopped = true;
+    }
+  }
+
+  private formatSecCn(ms: number): string {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(s / 60);
+    return m > 0 ? `${m} 分 ${s % 60} 秒` : `${s} 秒`;
+  }
+
+  /**
+   * 子 Agent 动态反馈进主总入口对话流（挂在 executing 现有 1.5s 轮询上，不新增 sleep 不改变时钟时序）：
+   * 子 Agent 完成本轮（附成果摘要）/ 进入 input_required 需拍板 / 异常中断 三类事件按状态迁移去重播报，首轮只建基线不刷屏。
+   */
+  private async reportSubagentTransitions(
+    runId: string,
+    taskIds: readonly string[],
+    allTasks: readonly Task[],
+    seen: Map<string, string>,
+  ): Promise<void> {
+    const r0 = this.getRun(runId);
+    if (!r0 || r0.stage === "cancelled") return;
+    for (const id of taskIds) {
+      const t = allTasks.find((x) => x.id === id);
+      if (!t) continue;
+      const prev = seen.get(id);
+      seen.set(id, t.status);
+      if (prev === undefined || prev === t.status) continue;
+      const label = (t.name || t.prompt.slice(0, 12)).slice(0, 20);
+      const cur = this.getRun(runId);
+      if (!cur || cur.stage === "cancelled") return;
+
+      if (t.status === "input_required") {
+        let excerpt = "";
+        if (this.callbacks.getLatestReplyExcerpt) {
+          try {
+            excerpt = (await this.callbacks.getLatestReplyExcerpt(t)).trim().slice(0, 280);
+          } catch {
+            excerpt = "";
+          }
+        }
+        this.appendSteerMessage(
+          runId,
+          "hub",
+          `🙋 子 Agent「${label}」遇到卡点需要你拍板/回答提问：${excerpt ? `\n${excerpt}` : "（点上方它的芯片可直达窗口看具体问题）"}\n我会尊重弹窗不乱按按键；你去窗口答完后我会自动接着推进（不用点继续按钮）。`,
+        );
+      } else if ((prev === "running" || prev === "pending") && (t.status === "awaiting_review" || t.status === "done" || t.status === "idle")) {
+        let excerpt = "";
+        if (this.callbacks.getLatestReplyExcerpt) {
+          try {
+            excerpt = (await this.callbacks.getLatestReplyExcerpt(t)).trim().slice(0, 300);
+          } catch {
+            excerpt = "";
+          }
+        }
+        this.appendSteerMessage(
+          runId,
+          "hub",
+          `✅ 子 Agent「${label}」完成了这一轮工作${excerpt ? `，它的汇报摘要：\n${excerpt}` : "（已完成本轮输出，接下来我会安排独立审查）"}`,
+        );
+      } else if (t.status === "failed") {
+        this.appendSteerMessage(runId, "hub", `⚠️ 子 Agent「${label}」这轮执行异常中断，我正在自动恢复让它继续干（无需你操作，恢复结果会在这里反馈）。`);
+      }
+    }
   }
 
   private appendSteerMessage(runId: string, role: "user" | "hub", text: string) {
@@ -811,6 +904,8 @@ export class CollabRunner {
     const nkey = `${runId}:${fromStage}`;
     if (updated && !this.humanNotifiedKeys.has(nkey)) {
       this.humanNotifiedKeys.add(nkey);
+      // 同步反馈到主协同总入口对话流：用户打开总入口能直接看到需要拍板的具体事项，而不只是顶部一行状态字
+      this.appendSteerMessage(runId, "hub", `🔔 需要你拍板/确认：\n${reason}`);
       try {
         this.callbacks.notifyHumanNeeded?.(reason, cur?.objective ?? "");
       } catch {
@@ -914,12 +1009,19 @@ export class CollabRunner {
         this.patch(runId, ctrl, (cur) => ({ ...cur, statusNote: "Planner 正在只读制定实现计划…" }));
         let plan: CollabPlan;
         try {
-          plan = await this.io.runPlanner({
+          plan = await this.runWithLiveHeartbeat(
             runId,
-            objective: run.objective,
-            projectRoot: project.path,
-            maxSubtasks: run.limits.maxSubtasks,
-          });
+            ctrl,
+            "planning",
+            () =>
+              this.io.runPlanner({
+                runId,
+                objective: run.objective,
+                projectRoot: project.path,
+                maxSubtasks: run.limits.maxSubtasks,
+              }),
+            (ms) => `Planner 正在分析项目与代码制定方案 · 已等待 ${this.formatSecCn(ms)}（只读规划，完成后自动派工并在这里汇报）`,
+          );
         } catch (e) {
           const key = `${runId}:planning`;
           const attempts = (this.autoFailCounts.get(key) ?? 0) + 1;
@@ -944,6 +1046,12 @@ export class CollabRunner {
           executorStartedAt: this.clock.now(),
           statusNote: "Planner 计划已生成，进入 Executor 执行",
         }));
+        const subList = plan.suggestedSubtasks.slice(0, 6).map((s, i) => `${i + 1}. ${s.title}`).join("\n");
+        this.appendSteerMessage(
+          runId,
+          "hub",
+          `📋 实施方案已制定好（${plan.steps.length} 个实施步骤），我会拆成 ${plan.suggestedSubtasks.length || 1} 个执行子任务派给子 Agent 开工${subList ? `：\n${subList}${plan.suggestedSubtasks.length > 6 ? "\n…" : ""}` : "（单执行器负责全部实施）"}。做完我会安排独立 Reviewer 交叉审查，有意见自动修到过。`,
+        );
         return this.stepRun(runId, ctrl);
       }
 
@@ -1167,19 +1275,32 @@ export class CollabRunner {
         const workerTasks = run.workerTaskIds
           .map((id) => freshTasks.find((t) => t.id === id))
           .filter((t): t is Task => Boolean(t));
+        const reviewRound = run.reviews.length + 1;
         this.patch(runId, ctrl, (cur) => ({
           ...cur,
-          statusNote: `Reviewer 正在独立审查（第 ${cur.reviews.length + 1} 次审查，只看 diff 与客观测试证据）…`,
+          statusNote: `Reviewer 正在独立审查（第 ${reviewRound} 次审查，只看 diff 与客观测试证据）…`,
         }));
+        this.appendSteerMessage(
+          runId,
+          "hub",
+          `🔍 开始第 ${reviewRound} 轮独立审查：Reviewer（独立新上下文，交叉模型）正在对照验收标准逐条核对代码 diff 与测试证据，不看执行者自我总结，审完我直接把结论汇报给你。`,
+        );
 
         const inputPayload = buildReviewerInvokeInput(run, project, primaryTask, workerTasks);
         let review: CollabReview;
         try {
-          review = await this.io.runReviewer({
+          review = await this.runWithLiveHeartbeat(
             runId,
-            executorModelId: run.modelId ?? null,
-            input: inputPayload,
-          });
+            ctrl,
+            "reviewing",
+            () =>
+              this.io.runReviewer({
+                runId,
+                executorModelId: run.modelId ?? null,
+                input: inputPayload,
+              }),
+            (ms) => `Reviewer 独立审查中（第 ${reviewRound} 轮）· 已审查 ${this.formatSecCn(ms)} · 正在核对代码 diff 与验收标准，审完自动汇报（超时自动重试）`,
+          );
         } catch (e) {
           const key = `${runId}:reviewing`;
           const attempts = (this.autoFailCounts.get(key) ?? 0) + 1;
@@ -1215,6 +1336,11 @@ export class CollabRunner {
             statusNote: `Reviewer 审查通过${normalized.crossModelApplied === true ? "（交叉模型独立审查）" : normalized.crossModelApplied === false ? "（Reviewer 与 Executor 同模型，已注明）" : ""}（第 ${cur.reviews.length + 1} 次审查，累计自动修复 ${cur.fixRoundsCompleted} 轮）`,
           }));
           this.ctrlMap.delete(runId);
+          this.appendSteerMessage(
+            runId,
+            "hub",
+            `🎉 任务完成了！第 ${curSnapshot.reviews.length + 1} 轮独立审查已通过${normalized.crossModelApplied === true ? "（交叉模型独立审查）" : ""}（累计自动修复 ${curSnapshot.fixRoundsCompleted} 轮），所有验收标准已核对通过。\n${normalized.summary ? `Reviewer 总结：${normalized.summary}\n` : ""}${curSnapshot.parallelWorkers ? "代码成果正在自动合入主工作区（不自动 git commit），合入结果我随后汇报给你。" : "代码改动已保留在工作区（不自动 git commit），你可以直接验收；想继续调整随时在下面跟我说。"}`,
+          );
           this.triggerAutoMerge(runId);
           return;
         }
@@ -1243,6 +1369,16 @@ export class CollabRunner {
           stageStartedAt: this.clock.now(),
           statusNote: decision.note,
         }));
+        const highMedCount = normalized.findings.filter((f) => f.severity === "high" || f.severity === "medium").length;
+        const topIssues = normalized.findings
+          .slice(0, 3)
+          .map((f) => `• ${f.issue.slice(0, 90)}${f.file ? `（${f.file}）` : ""}`)
+          .join("\n");
+        this.appendSteerMessage(
+          runId,
+          "hub",
+          `🔍 第 ${curSnapshot.reviews.length} 轮独立审查结果：暂未通过（${highMedCount} 条高/中优先级问题，共 ${normalized.findings.length} 条 findings）。${topIssues ? `\n主要问题：\n${topIssues}${normalized.findings.length > 3 ? "\n• …（其余问题详情在下方审查记录中）" : ""}` : ""}\n我已自动整理修复意见下发给执行子 Agent 继续下一轮修复，修完再审，无需你操作。`,
+        );
         return this.stepRun(runId, ctrl);
       }
 
@@ -1371,6 +1507,7 @@ export class CollabRunner {
   > {
     const evalStates = new Map<string, TurnEvalState>();
     for (const id of taskIds) evalStates.set(id, { sawRunning: false, nonRunningSinceMs: null });
+    const seenFeedStatus = new Map<string, string>();
     let turnStartedAt = startedAt;
     let lastSteerEpoch = this.getRun(runId)?.steerEpoch ?? 0;
     let lastSteerPumpTick = -10;
@@ -1408,6 +1545,9 @@ export class CollabRunner {
       }
 
       const allTasks = this.callbacks.getTasks();
+      // 子 Agent 完成/需拍板/异常中断动态同步反馈到主协同总入口对话流（只读状态 + 异步摘要，不额外 sleep 不干扰时钟）
+      await this.reportSubagentTransitions(runId, taskIds, allTasks, seenFeedStatus);
+      if (!this.isCurrent(runId, ctrl)) return { kind: "stale" };
       const stateKey = taskIds
         .map((id) => {
           const t = allTasks.find((x) => x.id === id);

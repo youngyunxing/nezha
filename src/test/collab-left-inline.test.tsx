@@ -199,6 +199,35 @@ describe("协同入口在主区域「会话」里展示与交互，左侧列表�
     expect((screen.getByTestId("collab-steer-input") as HTMLTextAreaElement).placeholder).toBe("对协同总入口说…");
   });
 
+  test("主协同总入口会话里「需要你拍板」消息以醒目气泡高亮呈现", () => {
+    const r = mkRun({
+      runId: "run_att",
+      stage: "paused_budget",
+      steerMessages: [
+        { id: "h1", role: "hub", text: "✅ 子 Agent「A」完成了这一轮工作", createdAt: 1 },
+        { id: "h2", role: "hub", text: "🔔 需要你拍板/确认：子 Agent 在等你回答提问", createdAt: 2 },
+      ],
+    });
+    render(
+      <CollabStatusBanner
+        run={r}
+        visible
+        sessionView
+        tasks={[]}
+        onClose={vi.fn()}
+        onJumpTask={vi.fn()}
+        onCancel={vi.fn()}
+        onResume={vi.fn()}
+        onFinishNow={vi.fn()}
+        onSteer={vi.fn(async () => ({ ok: true }))}
+      />,
+    );
+    const hubs = screen.getAllByTestId("collab-steer-msg-hub");
+    expect(hubs.length).toBe(2);
+    expect(hubs[0].getAttribute("data-tone")).toBeNull();
+    expect(hubs[1].getAttribute("data-tone")).toBe("attention");
+  });
+
   test("右侧显式协同前缀解析不抢桌面 /collab 新建协同指令；显式目标优先取当前打开的协同会话", () => {
     expect(parseUnifiedCollabExplicitPrefix("给协同说 先别做视频")).toBe("先别做视频");
     expect(parseUnifiedCollabExplicitPrefix("给总控：把图文先发了")).toBe("把图文先发了");

@@ -141,7 +141,7 @@ function makeHarness(opts?: { sleepStepMs?: number; completeAfterSleeps?: number
   };
 
   const runner = new CollabRunner(io, callbacks, clock);
-  return { runner, io, callbacks, tasks, submittedInputs, resumedPrompts, cancelledIds, savedStages, advanceTime: (ms: number) => { nowMs += ms; }, getNow: () => nowMs, getSleepCount: () => sleepCount };
+  return { runner, io, callbacks, clock, tasks, submittedInputs, resumedPrompts, cancelledIds, savedStages, advanceTime: (ms: number) => { nowMs += ms; }, getNow: () => nowMs, getSleepCount: () => sleepCount };
 }
 
 const baseStart = {
@@ -459,6 +459,90 @@ describe("collabLogic 纯函数边界", () => {
     expect(h.runner.getRun(rid)!.stage).toBe("cancelled");
     const msgs = h.runner.getRun(rid)!.steerMessages ?? [];
     expect(msgs.some((m) => m.role === "hub" && m.text.includes("已取消本次协同"))).toBe(true);
+  });
+
+  test("协同入口对项目负责：子 Agent 完成与卡点拍板主动汇报到主总入口对话流（带成果摘要，去重不刷屏）", async () => {
+    let taskRef: Task | null = null;
+    const h = makeHarness({
+      completeAfterSleeps: 4,
+      onSleep: (n) => {
+        // 第一次运行中途让子 Agent 弹一次提问菜单（需拍板）
+        if (n === 2 && taskRef && taskRef.status === "running") taskRef.status = "input_required";
+      },
+    });
+    h.callbacks.getLatestReplyExcerpt = vi.fn(async () => "已完成推理适配器初版并跑通 25 个交易日一致性比对");
+    const rec = makeInitialForTest("paused_budget");
+    rec.pausedFromStage = "executing";
+    rec.budgetPauseReason = "用户手动暂停（测试准备）";
+    rec.executorTaskId = "t-exec";
+    rec.executorTaskId = "t-exec";
+    h.runner.hydrate([rec]);
+    taskRef = makeTask("t-exec", "p1", "running", { name: "模型推理适配器" });
+    taskRef.name = "模型推理适配器";
+    h.tasks.push(taskRef);
+    h.callbacks.sendFollowUpToExecutor = vi.fn(async (t: Task) => {
+      t.status = "running";
+      return true;
+    });
+
+    h.runner.resumeRun("run_t1");
+    // 推进到子 Agent 提问 + 60s 无人答触发「需要确认」播报
+    await settle(120);
+    taskRef.status = "running"; // 用户去窗口答完问题
+    await settle(200);
+
+    const run = h.runner.getRun("run_t1")!;
+    const hubTexts = (run.steerMessages ?? []).filter((m) => m.role === "hub").map((m) => m.text);
+    expect(hubTexts.some((t) => t.includes("🙋") && t.includes("需要你拍板") && t.includes("模型推理适配器") && t.includes("一致性比对"))).toBe(true);
+    expect(hubTexts.some((t) => t.startsWith("🔔 需要你拍板/确认"))).toBe(true);
+    // 子 Agent 恢复跑完后完成汇报带成果摘要，且对同一段完成只播报一次（去重不刷屏）
+    const doneReports = hubTexts.filter((t) => t.includes("完成了这一轮工作"));
+    expect(doneReports.length).toBeGreaterThanOrEqual(1);
+    expect(doneReports[0]).toContain("一致性比对");
+    expect(doneReports.length).toBe(new Set(doneReports).size);
+
+    // 正常一次从 running 到完成的播报单轮只一次（直接纯函数级场景验证）
+    const h2 = makeHarness({ completeAfterSleeps: 3 });
+    h2.callbacks.getLatestReplyExcerpt = vi.fn(async () => "三个子模块都已完成自测");
+    const runId2 = h2.runner.startRun({ ...baseStart, limits: { maxFixRounds: 1, maxDurationMinutes: 0, maxTotalTokens: 1_000_000 } });
+    await settle(160);
+    const r2 = h2.runner.getRun(runId2)!;
+    expect(r2.stage).toBe("done");
+    const d2 = (r2.steerMessages ?? []).filter((m) => m.role === "hub" && m.text.includes("完成了这一轮工作"));
+    expect(d2.length).toBe(1);
+    expect(d2[0].text).toContain("三个子模块都已完成自测");
+  });
+
+  test("Reviewer 独立审查不再静止：审查中有实时计时心跳刷新，审完在总入口汇报结论与修复安排", async () => {
+    const h = makeHarness({ completeAfterSleeps: 3 });
+    const capturedDuringReview: Array<string | undefined> = [];
+    (h.io.runReviewer as ReturnType<typeof vi.fn>)
+      .mockImplementationOnce(async () => {
+        // 模拟 Reviewer 模型真实跑了约 6 秒（期间心跳每 1.5s 刷新 statusNote）
+        for (let i = 0; i < 4; i++) {
+          await h.clock.sleep(1_500);
+          capturedDuringReview.push(h.runner.getRun((h.runner.getSnapshot()[0]?.runId) ?? "")?.statusNote);
+        }
+        return mkReview("changes_requested", [{ severity: "high", issue: "空密码未拦截" }]);
+      })
+      .mockImplementationOnce(async () => {
+        await h.clock.sleep(3_000);
+        return mkReview("pass");
+      });
+
+    const runId = h.runner.startRun({ ...baseStart, limits: { maxFixRounds: 10, maxDurationMinutes: 0, maxTotalTokens: 1_000_000 } });
+    await settle(300);
+
+    expect(capturedDuringReview.some((n) => Boolean(n?.includes("独立审查中") && n.includes("已审查")))).toBe(true);
+    const finalRun = h.runner.getRun(runId)!;
+    expect(finalRun.stage).toBe("done");
+    const hubTexts = (finalRun.steerMessages ?? []).filter((m) => m.role === "hub").map((m) => m.text);
+    // 主入口对话流完整呈现项目负责主线：接手说明 → 派工汇报 → 审查开始 → 审查未通过问题清单 → 复审通过总结
+    expect(hubTexts[0]).toContain("总入口负责人");
+    expect(hubTexts.some((t) => t.includes("实施方案已制定好"))).toBe(true);
+    expect(hubTexts.some((t) => t.includes("开始第 1 轮独立审查"))).toBe(true);
+    expect(hubTexts.some((t) => t.includes("独立审查结果：暂未通过") && t.includes("空密码未拦截"))).toBe(true);
+    expect(hubTexts.some((t) => t.includes("🎉 任务完成了") && t.includes("独立审查已通过"))).toBe(true);
   });
 
   test("stripCollabFlags 剥离 /collab 与 --workflow 且保留正文与换行", () => {

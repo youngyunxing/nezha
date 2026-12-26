@@ -443,8 +443,14 @@ export function CollabStatusBanner({
                 </div>
               ) : null
             ) : (
-              (run.steerMessages ?? []).slice(-30).map((m) => (
-                <div key={m.id} className="cl-steer-msg" data-role={m.role} data-testid={`collab-steer-msg-${m.role}`}>
+              (run.steerMessages ?? []).slice(-60).map((m) => (
+                <div
+                  key={m.id}
+                  className="cl-steer-msg"
+                  data-role={m.role}
+                  data-tone={m.role === "hub" && m.text.startsWith("🔔") ? "attention" : undefined}
+                  data-testid={`collab-steer-msg-${m.role}`}
+                >
                   <div className="cl-steer-role">{m.role === "user" ? "你" : "协同总控"}</div>
                   <div className="cl-steer-text">{m.text}</div>
                 </div>

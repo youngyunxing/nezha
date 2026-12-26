@@ -169,6 +169,11 @@
   border: 1px solid var(--border-dim);
 }
 
+.cl-steer-msg[data-tone="attention"] {
+  background: var(--accent-subtle);
+  border-color: var(--accent-soft);
+}
+
 .cl-steer-role {
   font-size: 11px;
   color: var(--text-muted);

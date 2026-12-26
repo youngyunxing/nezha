@@ -200,7 +200,8 @@ describe("协同总入口：对总控说话调整子 Agent", () => {
     expect(reviewIdx).toBeGreaterThan(firstSendIdx);
     const run = h.runner.getRun(h.id)!;
     expect((run.steerEpoch ?? 0)).toBeGreaterThan(0);
-    expect(run.steerMessages?.[0]).toMatchObject({ role: "user" });
+    expect(run.steerMessages?.[0]?.text).toContain("总入口负责人");
+    expect(run.steerMessages?.some((m) => m.role === "user" && m.text.includes("发布那块先停停"))).toBe(true);
     expect(run.steerMessages?.some((m) => m.role === "hub" && m.text.includes("等待当前轮结束后自动下发"))).toBe(true);
     expect(run.steerMessages?.some((m) => m.role === "hub" && m.text.includes("自动下发调整指令给"))).toBe(true);
     // 无关的 t1 从未收到过干预指令
