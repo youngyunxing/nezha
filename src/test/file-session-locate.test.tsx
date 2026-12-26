@@ -5,6 +5,7 @@ import { FileExplorer } from "../components/FileExplorer";
 import {
   chooseBrowseRootAfterFiles,
   computeLocatePlan,
+  dirChainUnderRoot,
   relativePathWithin,
   type SessionFileLocateContext,
 } from "../components/file-explorer/locateUtils";
@@ -33,6 +34,13 @@ beforeAll(() => {
     unobserve() {}
     disconnect() {}
   };
+  // jsdom 默认 clientHeight 为 0 会把虚拟列表裁到只渲染前 6 行；模拟真实面板可视高度 600px
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+    configurable: true,
+    get() {
+      return 600;
+    },
+  });
 });
 
 function entry(path: string, isDir: boolean): FsEntry {
@@ -78,25 +86,54 @@ function renderExplorer(opts: {
 }
 
 describe("会话文件定位纯函数", () => {
-  it("computeLocatePlan 计算最近文件的祖先目录链并过滤越界与 .git 路径", () => {
+  it("computeLocatePlan 按修改数选出关联度最高文件夹，多目录统计角标并过滤越界与 .git", () => {
     const plan = computeLocatePlan("/proj", [
       "/proj/.git/config",
       "/outside/x.ts",
       "/proj/src/a/a.ts",
-      "/proj/src/a/b.ts",
+      "/proj/src/b/b.ts",
+      "/proj/src/a/c.ts",
       "/proj/src/a/a.ts",
     ]);
-    expect(plan.highlightPath).toBe("/proj/src/a/a.ts");
+    expect(plan.primaryDir).toBe("/proj/src/a");
+    expect(plan.relatedDirs).toEqual(["/proj/src/a", "/proj/src/b"]);
+    expect(plan.relatedDirCounts).toEqual({
+      "/proj/src/a": 2,
+      "/proj/src/b": 1,
+    });
+    // 主目录连同祖先一起展开，其他关联目录也展开到能看到它所在行
     expect(plan.expandDirs).toEqual(["/proj/src", "/proj/src/a"]);
-    expect(plan.modifiedFiles).toEqual(["/proj/src/a/a.ts", "/proj/src/a/b.ts"]);
+    expect(plan.modifiedFiles).toEqual([
+      "/proj/src/a/a.ts",
+      "/proj/src/b/b.ts",
+      "/proj/src/a/c.ts",
+    ]);
+
+    // 并列数量时取「最近改的文件所在目录」（firstIndex 更小）
+    const tie = computeLocatePlan("/proj", [
+      "/proj/src/b/first.ts",
+      "/proj/src/a/a1.ts",
+      "/proj/src/a/a2.ts",
+      "/proj/src/b/second.ts",
+    ]);
+    expect(tie.primaryDir).toBe("/proj/src/b");
 
     const empty = computeLocatePlan("/proj", ["/other/f.ts", "/proj/.git/HEAD"]);
     expect(empty).toEqual({
       rootPath: "/proj",
-      highlightPath: null,
+      primaryDir: null,
+      relatedDirs: [],
+      relatedDirCounts: {},
       expandDirs: [],
       modifiedFiles: [],
     });
+  });
+
+  it("dirChainUnderRoot 支持只展开父链或连目录本身一起展开，根目录自身返回空", () => {
+    expect(dirChainUnderRoot("/proj", "/proj/a/b/c.ts", false)).toEqual(["/proj/a", "/proj/a/b"]);
+    expect(dirChainUnderRoot("/proj", "/proj/a/b", true)).toEqual(["/proj/a", "/proj/a/b"]);
+    expect(dirChainUnderRoot("/proj", "/proj", true)).toEqual([]);
+    expect(dirChainUnderRoot("/proj", "/outside/a", true)).toEqual([]);
   });
 
   it("chooseBrowseRootAfterFiles 默认进 worktree，改动都在主仓时回退项目根", () => {
@@ -164,7 +201,20 @@ describe("FileExplorer 会话自动定位", () => {
     expect(await screen.findByText("deep.ts")).toBeInTheDocument();
     expect(screen.getByText("src/nested/deep.ts")).toBeInTheDocument();
     expect(screen.getAllByText("README.md").length).toBeGreaterThanOrEqual(2);
-    expect(screen.getByTestId("file-session-locate-box")).toHaveTextContent("共 2 个文件");
+    expect(screen.getByTestId("file-session-locate-box").textContent).toContain("共 2 个关联目录、2 个文件");
+    const badges = screen.getAllByTestId("session-related-dir-badge");
+    const mainBadge = badges.find((el) => el.getAttribute("data-dir") === "/proj/src/nested");
+    expect(mainBadge).toBeTruthy();
+    expect(mainBadge!.getAttribute("data-primary")).toBe("true");
+    expect(mainBadge!.textContent).toBe("主 1");
+    // 根目录 /proj 是 browseRoot 自身（树里没有根行），它的关联数体现在顶部「根目录」目录芯片里
+    expect(badges).toHaveLength(1);
+    const rootDirChip = screen
+      .getAllByTestId("session-related-dir-chip")
+      .find((el) => el.getAttribute("data-path") === "/proj")!;
+    expect(rootDirChip).toBeTruthy();
+    expect(rootDirChip.getAttribute("data-count")).toBe("1");
+    expect(rootDirChip.textContent).toContain("根目录");
     expect(invokeMock).toHaveBeenCalledWith("session_modified_files", {
       sessionPath: "/sess/t1.jsonl",
       sessionCwd: "/proj",
@@ -179,6 +229,76 @@ describe("FileExplorer 会话自动定位", () => {
       .find((el) => el.getAttribute("data-path") === "/proj/src/nested/deep.ts")!;
     fireEvent.click(chip);
     expect(onFileSelect).toHaveBeenCalledWith("/proj/src/nested/deep.ts", "deep.ts");
+  });
+
+  it("涉及多个文件夹时定位关联度最高目录，其余关联目录树内打色标并展开可见，点目录芯片只跳树不开文件", async () => {
+    const fsMap: Record<string, FsEntry[]> = {
+      "/proj": [
+        entry("/proj/alpha", true),
+        entry("/proj/beta", true),
+        entry("/proj/gamma", true),
+      ],
+      "/proj/alpha": [
+        entry("/proj/alpha/a1.ts", false),
+        entry("/proj/alpha/a2.ts", false),
+        entry("/proj/alpha/a3.ts", false),
+      ],
+      "/proj/beta": [entry("/proj/beta/b1.ts", false)],
+      "/proj/gamma": [entry("/proj/gamma/deep", true)],
+      "/proj/gamma/deep": [entry("/proj/gamma/deep/d1.ts", false)],
+    };
+    invokeMock.mockImplementation(async (cmd: string, args: Record<string, unknown>) => {
+      if (cmd === "read_dir_entries") return dirEntries(fsMap)(cmd, args);
+      if (cmd === "session_modified_files") {
+        return [
+          "/proj/alpha/a1.ts",
+          "/proj/beta/b1.ts",
+          "/proj/alpha/a2.ts",
+          "/proj/gamma/deep/d1.ts",
+          "/proj/alpha/a3.ts",
+        ];
+      }
+      if (cmd === "watch_dir") return true;
+      return null;
+    });
+
+    const onFileSelect = vi.fn();
+    renderExplorer({
+      sessionContext: { taskId: "multi", sessionPath: "/sess/multi.jsonl", workDir: "/proj" },
+      onFileSelect,
+    });
+
+    // 主目录 alpha（3 个改动文件，关联度最高）被展开且其内部文件直接可见，行上带实心「主 3」角标
+    expect(await screen.findByText("a1.ts")).toBeInTheDocument();
+    const badges = screen.getAllByTestId("session-related-dir-badge");
+    const alphaBadge = badges.find((el) => el.getAttribute("data-dir") === "/proj/alpha")!;
+    expect(alphaBadge.getAttribute("data-primary")).toBe("true");
+    expect(alphaBadge.textContent).toBe("主 3");
+
+    // 其他关联目录 beta 与深层 gamma/deep 的树内行都可见并带浅色数量角标（gamma 祖先被展开但 deep 子内容未全部展开）
+    expect(document.querySelector('[data-row-path="/proj/beta"]')).not.toBeNull();
+    expect(document.querySelector('[data-row-path="/proj/gamma/deep"]')).not.toBeNull();
+    expect(screen.queryByText("d1.ts")).not.toBeInTheDocument();
+    const betaBadge = badges.find((el) => el.getAttribute("data-dir") === "/proj/beta")!;
+    const deepBadge = badges.find((el) => el.getAttribute("data-dir") === "/proj/gamma/deep")!;
+    expect(betaBadge.getAttribute("data-primary")).toBe("false");
+    expect(betaBadge.textContent).toBe("1");
+    expect(deepBadge.textContent).toBe("1");
+
+    // 目录芯片按关联度排序：alpha 第一，beta 第二，gamma/deep 第三
+    const dirChips = screen.getAllByTestId("session-related-dir-chip");
+    expect(dirChips.map((el) => el.getAttribute("data-path"))).toEqual([
+      "/proj/alpha",
+      "/proj/beta",
+      "/proj/gamma/deep",
+    ]);
+    expect(dirChips[0].getAttribute("data-primary")).toBe("true");
+    expect(dirChips[1].getAttribute("data-primary")).toBe("false");
+
+    // 点第三个目录芯片 gamma/deep：展开 deep 露出 d1.ts，但仍不调用 onFileSelect 顶走主区会话
+    fireEvent.click(dirChips[2]);
+    expect(await screen.findByText("d1.ts")).toBeInTheDocument();
+    expect(onFileSelect).not.toHaveBeenCalled();
   });
 
   it("worktree 会话切到 workDir 根目录并支持一键切回项目根目录", async () => {

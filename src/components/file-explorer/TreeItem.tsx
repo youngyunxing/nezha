@@ -10,6 +10,8 @@ export function TreeItem({
   selectedPath,
   contextPath,
   draggingPath,
+  relatedDirCounts,
+  primaryDirPath = null,
   onSelect,
   onToggle,
   onContextMenu,
@@ -20,6 +22,8 @@ export function TreeItem({
   selectedPath: string | null;
   contextPath: string | null;
   draggingPath: string | null;
+  relatedDirCounts?: Record<string, number>;
+  primaryDirPath?: string | null;
   onSelect: (node: TreeNode) => void;
   onToggle: (path: string) => void;
   onContextMenu: (e: React.MouseEvent, node: TreeNode) => void;
@@ -29,9 +33,14 @@ export function TreeItem({
   const isContextTarget = contextPath === node.path;
   const isDragging = draggingPath === node.path;
   const isHighlighted = isSelected || isContextTarget;
+  const relatedCount = node.is_dir ? (relatedDirCounts?.[node.path] ?? 0) : 0;
+  const isPrimaryDir = relatedCount > 0 && node.path === primaryDirPath;
   return (
     <div
       draggable={false}
+      data-row-path={node.path}
+      data-session-related-dir={relatedCount > 0 ? "true" : undefined}
+      data-primary-dir={isPrimaryDir ? "true" : undefined}
       onClick={() => (node.is_dir ? onToggle(node.path) : onSelect(node))}
       onContextMenu={(e) => onContextMenu(e, node)}
       onPointerDown={(e) => onPointerDown(e, node)}
@@ -70,6 +79,18 @@ export function TreeItem({
       >
         {node.name}
       </span>
+      {relatedCount > 0 && (
+        <span
+          className="file-tree-dir-badge"
+          data-primary={isPrimaryDir ? "true" : "false"}
+          data-testid="session-related-dir-badge"
+          data-dir={node.path}
+          data-count={relatedCount}
+          title={`本会话在此文件夹修改了 ${relatedCount} 个文件${isPrimaryDir ? "（关联度最高，已优先定位）" : ""}`}
+        >
+          {isPrimaryDir ? `主 ${relatedCount}` : relatedCount}
+        </span>
+      )}
     </div>
   );
 }

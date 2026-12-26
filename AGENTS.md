@@ -103,7 +103,7 @@ ErrorBoundary  (全局兜底)
         ├── RightToolbar         — 右栏 5 个面板开关图标：聊天 `MessageSquare`「统一会话」（第一位，文件浏览器上面、大脑上面）、`Folder` 文件、`GitBranch` 变更、`History` 历史、`Brain` 自主与记忆（无远程入口图标；`RightPanel` 联合类型不含 `"remote"`）
         ├── RemoteBridgePanel    — `components/remote/RemoteBridgePanel.tsx`（挂载在 `AppSettingsDialog`「设置 → 远程入口」Tab 的 `.rb-settings-embed` 容器内，不在右栏）：轮询 `remote_hub_get_status` 展示微信 iLink 与飞书 WS 直连统一入口状态、白名单人数与队列统计；已配置无开关无输入框，仅在对应通道未配置时挂载 `RemoteSetupCards.tsx`（`WeChatSetupCard` / `FeishuSetupCard`）首次配置表单；不调用 `cc_bridge_*`
         └── 右侧面板（同时只有一个处于激活状态，默认展开文件浏览器）：
-            ├── FileExplorer     — 文件树（点文件 = 在主区域新开一个标签；切到「文件」面板自动定位当前会话工作目录并展开高亮改动文件，不自动打开文件顶掉会话）
+            ├── FileExplorer     — 文件树（点文件 = 在主区域新开一个标签；切到「文件」面板自动定位关联度最高目录并给其他关联目录打彩色数量角标，不自动打开文件顶掉会话）
             │   └── FileSearch   — 文件列表上方的「文件名 + 文件类型(多选)」两行搜索
             ├── GitChanges → GitDiffViewer     — 暂存/未暂存变更
             ├── GitHistory → GitDiffViewer     — 提交日志、提交差异查看器
@@ -314,15 +314,18 @@ interface Task {
 - **Review 闭环与竞态护栏**：`waitForTasksTurn` 跟踪 `steerEpoch` 与 `turnStartedAt`——发现 epoch 变化或有未排空 `pendingSteers` 时重置完成判定基线并继续等，**绝不因干预排队未送完或新指令刚下发就提前切 `reviewing`**；所有干预轮次跑完后照常进入 Reviewer。若用户在 `reviewing`/`fixing` 阶段发起干预，则换新 `ctrl` 重启 `executing`（`hasAnyLaunched` 保护不重复拉起已有子任务）并 `mergeTriggeredRuns.delete` 使新改动可再次合入。
 - **微信/飞书协同总入口**：`remote_hub` 第 2 步命令区识别显式前缀（纯函数 `parse_collab_steer_input`：`给协同说…` / `/collab …` / `/c …`，`/clear` 与普通句子不误匹配），emit `remote-hub:collab-steer` `{requestId, instruction, channel, chatKey}`；`useCollabWorkflow` 监听后调 `dispatchRemoteCollabSteer`（`pickCollabRunForRemoteSteer` 优先最近活跃未取消 run，无活跃回落最近 done，全取消/无 run 回执提示），结果经 `remote_hub_collab_steer_reply` Tauri command（限长、非空校验、走 `send_remote_text` 校验 channel）发回原聊天。普通无前缀消息仍走原统一会话路由，不被协同抢占。
 
-### 「文件」面板自动定位当前会话（2026-12-26 用户拍板）
+### 「文件」面板自动定位当前会话（2026-12-26 用户拍板，含多目录关联定位与色标）
 
-- **用户诉求**：「每一个会话会修改一些文件之类的。我想的是，如果我切到文件夹，能不能让你自动定位到对应的文件夹？而不是我去找。」
-- **定位时机与不打断红线**：`FileExplorer` 只在「切到「文件」面板（组件挂载）或 `sessionContext`（`taskId`/`sessionPath`/`workDir`）变化」时自动定位一次；同一会话内用户手动展开/折叠/切换「项目根目录」**绝不打断**。**自动定位只做「切浏览根 → 原子展开祖先目录 → 高亮最近修改文件 → 树内滚动到可见区域」，严禁自动调 `onFileSelect` 把用户主区正在看的会话/协同切走**；只有用户主动点击改动文件芯片或文件树行才调 `onFileSelect` 在主区开文件标签。
-- **当前会话上下文来源（`ProjectPage` `sessionLocateContext`）**：`useMemo` 只用原始字符串作依赖保证对象引用稳定——主区看协同总入口时取 `activeCollabSessionRun.executorTaskId`（无则第一个 `workerTaskIds`）对应任务；本地会话取 `localSession.sessionPath` + 项目根；其余取 `selectedTask`。`workDir` = `task.worktreePath`（未 `worktreeDiscarded` 且非空）否则 `project.path`。
-- **后端 `session_modified_files`（`session.rs`，已注册 `lib.rs`）**：`async` 命令放 `tauri::async_runtime::spawn_blocking` 跑流式逐行解析 JSONL，**禁止同步跑在 UI 主线程**；先做 `validate_session_path(session_path, session_cwd)`（失败回落 `project_path`）归属校验防止任意路径读取。必须走独立解析器 `extract_session_modified_paths_from_reader` 而**不能复用 `extract_task_facts`**（后者 `tool_calls` 只保留前 500 条且 `target` 截断 300 字符，长会话后半程改动会丢）：只收 `Write`/`Edit`/`MultiEdit`/`NotebookEdit`（含 `notebook_path` 兜底）、绝对路径合并重复斜杠、`tool_result` `is_error=true` 标记失败剔除、倒序去重取最近 60 个。
-- **根目录与 IPC 校验规则**：worktree 会话浏览根 `browseRoot = workDir`（在 `<repo>/.nezha/worktrees/<id>` 下）；若会话有改动文件但全在 `workDir` 外且落在 `project.path` 内（`chooseBrowseRootAfterFiles`），自动改用项目根。`workDir` 目录已被清理删除导致 `read_dir_entries` 返回失败时自动回退项目根再定位。`FileExplorer` 内所有文件 IPC（`read_dir_entries`/`watch_dir`/`create_*`/`delete_path`/`open_in_system_file_manager` 等）的 `projectPath` 参数必须传 **`browseRoot`**（而不是写死 `projectPath`），否则浏览 worktree 时路径校验越界。会话 JSONL 无写文件记录（纯终端/bash 写文件）时兜底 `git_status`（`projectPath: targetRoot`）未提交改动；定位计划与路径判断统一走纯函数 `src/components/file-explorer/locateUtils.ts`（`computeLocatePlan` 过滤越界与 `.git` 路径）与 `treeUtils.ts` 的 `applyExpandedDirs`（原子展开任意深度，不逐层异步 `handleToggle` 防时序竞态）。
-- **样式**：新增定位卡片区样式全部写在 `src/styles/file-explorer.css`（`.file-session-locate-*` / `.file-session-chip*`，颜色用 `var(--*)` 主题变量），用 `className` 不用新增 inline style。
-
+- **用户诉求**：①「每一个会话会修改一些文件之类的。我想的是，如果我切到文件夹，能不能让你自动定位到对应的文件夹？而不是我去找。」②「我觉得有可能涉及多个文件夹。首先，如果是首次显示，就自动定位到关联度最高的文件夹。其他如果也有关联的话，可以加个标。比如说给个颜色呀，或者加个什么标识之类的，都可以。」
+- **多目录关联度规则（`locateUtils.ts` `computeLocatePlan` 纯函数）**：按会话写/改成功文件的**直接父目录**聚合计数——**关联度 = 该目录被改文件数降序，并列时取最近修改的文件所在目录（首次出现下标更小者）**。产出 `primaryDir`（关联度最高文件夹，可为 `browseRoot` 自身）、`relatedDirs`（按关联度排序的全部关联目录）、`relatedDirCounts`（目录绝对路径 → 改动文件数）。
+- **首次定位行为（只定位、不顶走主区会话）**：
+  - **浏览根 `browseRoot`**：worktree 会话默认 `workDir`（若会话有改动文件但全在 `workDir` 外且落在 `project.path` 内，`chooseBrowseRootAfterFiles` 改用项目根；`workDir` 目录已删除导致读根失败也回退项目根），否则项目根。所有文件 IPC 的 `projectPath` 校验根必须传 **`browseRoot`**。
+  - **展开与高亮（落在目录而非单文件）**：`expandDirs` = **主目录连同祖先一起展开到自身**（让主目录这一行可见并露出里面改过的文件）+ **前 6 个关联目录的祖先链（`includeSelf=false`，不展开它们的子内容以防几十目录撑爆树，但保证关联目录行连同色标直接可见）**。`selectedPath = primaryDir`（当 `primaryDir !== browseRoot` 时选中高亮该文件夹行并树内滚动到它，`pendingScrollPath` effect 必须在 `flat` 声明之后）。**绝不自动调用 `onFileSelect`**。
+  - **目录色标（`TreeItem.tsx` + `file-explorer.css`）**：凡 `relatedDirCounts` 中非 0 的目录行右侧显示 `.file-tree-dir-badge` 胶囊角标——**主目录为实心 `主 N`（`data-primary="true"`）**，其他关联目录为浅色数量胶囊 **`N`**（`data-primary="false"`，title 说明「本会话在此文件夹修改了 N 个文件」）；`primaryDir === browseRoot`（根目录本身改动最多）时根不在树行里，其关联数显示在顶部「根目录」芯片。
+  - **顶部定位卡片双芯片行**：第一行最多 5 个**关联目录芯片**（按关联度排序、带 `Folder` 小图标与计数，`data-primary` 区分主目录）——点击只调 `handleRelatedDirChipClick` 展开到该目录自身、选中并滚到它，**绝不调 `onFileSelect`**；第二行最多 5 个**改动文件芯片**（超出 `+N`）——只有用户主动点文件芯片或树文件行才调 `onFileSelect` 在主区打开文件。切回项目根按钮保留关联目录色标（显示芯片按 `isPathWithinRoot(browseRoot, d)` 过滤当前浏览根内目录）。
+  - **只在面板挂载（首次显示）或 `sessionContext`（`taskId`/`sessionPath`/`workDir`）变化时定位一次**；同一会话内用户手动展开/折叠/切根目录不被打断；`ProjectPage` 的 `sessionLocateContext` 用 `useMemo`（原始字符串依赖）保证引用稳定。无写工具记录兜底 `git_status`；`locateSeqRef` 与 `refreshIdRef` 防切会话/手动操作被迟到响应覆盖。
+- **测试环境坑（jsdom 虚拟列表）**：`FileExplorer` 虚拟列表 `endIdx` 依赖 `viewportHeight`（来自 `scrollRef.current.clientHeight`），jsdom 默认 `clientHeight=0` 会让 `endIdx = OVERSCAN(5)` 只渲染前 6 行，深一点的目标行其实已展开却不进 DOM！测试文件需在 `beforeAll` 里给 `HTMLElement.prototype.clientHeight` 定义 getter 返回如 `600`，或断言时确认目标索引在可视窗口内（不要在生产代码为测试乱改虚拟窗口）。
+- **后端 `session_modified_files`（`session.rs`）与样式红线**：`async` 命令在 `tauri::async_runtime::spawn_blocking` 里跑独立流式解析器 `extract_session_modified_paths_from_reader`（不能用 `extract_task_facts` 的 500 条上限/300 字截断；只收 `Write`/`Edit`/`MultiEdit`/`NotebookEdit`、绝对路径、`tool_result` `is_error=true` 剔除、倒序去重最多 60 个；先 `validate_session_path` 归属校验 `session_cwd`/`project_path`）。`TreeItem` 角标与顶部定位卡片全部使用 `file-explorer.css` 的 CSS 类与 `data-*` 属性，不新增 inline style。
 ### 全自动最高总纲（2026-12-26 用户拍板的最高设计准则，凌驾于一切局部实现细节）
 
 - **用户原话**：「我主要负责说需求，后面都是自动的；只有需要我审批的时候，告诉我就行了。最终的目标就是后面全是自动，什么都是自动，自动迭代自动完成。」

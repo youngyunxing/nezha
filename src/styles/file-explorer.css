@@ -93,3 +93,44 @@
   color: var(--text-muted);
   flex-shrink: 0;
 }
+
+/* 关联目录角标：主目录实心胶囊，其他关联目录浅色胶囊（颜色随主题 var 自适应深浅色） */
+.file-tree-dir-badge {
+  flex-shrink: 0;
+  margin-left: 4px;
+  padding: 0 5px;
+  font-size: 10px;
+  line-height: 15px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-soft);
+  background: var(--accent-subtle);
+  color: var(--accent-strong);
+  font-family: var(--font-mono);
+  pointer-events: none;
+}
+
+.file-tree-dir-badge[data-primary="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--fg-on-accent);
+  font-weight: 600;
+}
+
+.file-session-dir-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.file-session-dir-chip[data-primary="true"] {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.file-session-dir-chip-count {
+  font-size: 10px;
+  color: var(--accent-strong);
+  flex-shrink: 0;
+}
