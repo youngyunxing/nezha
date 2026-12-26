@@ -8,6 +8,7 @@ import {
   isQuestionWaitPauseReason,
   collabStageLabel,
 } from "../../utils/collabLogic";
+import { useAutoCopyOnSelect } from "../../hooks/useAutoCopyOnSelect";
 
 const STATUS_ZH: Record<string, string> = {
   running: "运行中",
@@ -59,6 +60,7 @@ export function CollabStatusBanner({
   /** 主区域「会话」视图全尺寸模式：铺满会话区，对话流弹性滚动、底部固定输入框，展示与交互都在会话窗口里 */
   sessionView?: boolean;
 }) {
+  const autoCopyRef = useAutoCopyOnSelect<HTMLDivElement>(visible && Boolean(run));
   const [showPlan, setShowPlan] = useState(false);
   const [showReview, setShowReview] = useState(false);
   const [showManualControls, setShowManualControls] = useState(false);
@@ -191,6 +193,7 @@ export function CollabStatusBanner({
 
   return (
     <div
+      ref={autoCopyRef}
       className={`${onSteer ? "cl-banner cl-banner-hub" : "cl-banner"}${compact ? " cl-banner-compact" : ""}${sessionView ? " cl-banner-session" : ""}`}
       data-testid="collab-status-banner"
       data-stage={run.stage}

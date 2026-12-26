@@ -186,6 +186,12 @@ function ensureCopyOnSelectWatcher() {
   window.addEventListener(APP_SETTINGS_CHANGED_EVENT, refreshCopyOnSelectSetting);
 }
 
+/** 当前「选中即复制」开关是否开启（终端与所有非终端会话文本共用同一个设置与实时广播）。 */
+export function isCopyOnSelectEnabled(): boolean {
+  ensureCopyOnSelectWatcher();
+  return copyOnSelectEnabled;
+}
+
 export interface SelectionCopyController {
   /** Selection coordinates changed (drag or keyboard). */
   selectionChanged: () => void;

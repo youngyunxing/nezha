@@ -9,6 +9,7 @@ import { highlightCode } from "../highlight";
 import { scrollJumpForKey } from "../shortcuts";
 import { writeClipboardText } from "./file-explorer/clipboard";
 import { pickCopyTextForContainer } from "../utils/selectionCopy";
+import { useAutoCopyOnSelect } from "../hooks/useAutoCopyOnSelect";
 import { formatTurnPairText, precedingUserText } from "../sessionText";
 
 interface SessionContent {
@@ -255,6 +256,7 @@ export function SessionView({
    *  但它们不该响应快捷键（否则每个实例都白滚一遍，还会抢 preventDefault）。 */
   active?: boolean;
 }) {
+  const autoCopyRef = useAutoCopyOnSelect<HTMLDivElement>(active);
   const { t } = useI18n();
   const [messages, setMessages] = useState<SessionMessage[]>([]);
   const [source, setSource] = useState<string>("live");
@@ -350,7 +352,7 @@ export function SessionView({
   }, [active, jumpToBottom, jumpToTop]);
 
   return (
-    <div style={s.sessionScrollWrap}>
+    <div ref={autoCopyRef} style={s.sessionScrollWrap}>
       <div
         ref={scrollRef}
         className="session-scroll-pane"

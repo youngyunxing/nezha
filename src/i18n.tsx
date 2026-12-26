@@ -67,10 +67,10 @@ const translations: Record<string, string> = {
     "agent 任务（Claude）实际按 {value} 行生效 —— 低于这条下限会截断长会话的历史。",
   "appSettings.terminalScrollbackWarning":
     "3000 行以上,内存与选区/复制耗时明显增加,多任务并发可能卡顿。",
-  "appSettings.copyOnSelect": "框选自动复制",
-  "appSettings.copyOnSelectToggle": "终端选中文本后自动复制到剪贴板",
+  "appSettings.copyOnSelect": "选中自动复制",
+  "appSettings.copyOnSelectToggle": "在终端与所有会话中选中文字后自动复制到剪贴板",
   "appSettings.copyOnSelectHint":
-    "开启后，在终端中选中文本并停顿约 0.2 秒，即自动复制到剪贴板，无需再按 Cmd/Ctrl+C；拖选过程中不会反复覆盖剪贴板。",
+    "开启后，在终端、会话记录、协同总入口或右侧统一会话里选中文字松开鼠标（或键盘 Shift 选择停顿约 0.2 秒）即自动复制，无需再按 ⌘C；拖选过程中不反复覆盖剪贴板，输入框内的选中不自动复制。",
   "appSettings.installation": "安装",
   "appSettings.configFile": "配置文件",
   "appSettings.autoDetect": "自动检测",

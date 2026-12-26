@@ -10,6 +10,7 @@ import { DispatcherCandidates } from "../dispatcher/DispatcherCandidates";
 import { writeClipboardText } from "../file-explorer/clipboard";
 import { formatTurnPairText } from "../../sessionText";
 import { pickCopyTextForContainer, selectionIntersectsElement } from "../../utils/selectionCopy";
+import { useAutoCopyOnSelect } from "../../hooks/useAutoCopyOnSelect";
 
 type DispatcherApi = ReturnType<typeof useDispatcher>;
 
@@ -80,6 +81,7 @@ export function UnifiedSessionPanel({
   /** 卡片「回复继续处理」锁定协同后：直接对指定协同 runId 追问并把回复写回右侧时间线 */
   onCollabSteerToRun?: (runId: string, text: string, opts?: { replyToRecordId?: string }) => Promise<{ ok: boolean; error?: string }>;
 }) {
+  const autoCopyRef = useAutoCopyOnSelect<HTMLDivElement>(active);
   const {
     draft,
     setDraft,
@@ -330,7 +332,7 @@ export function UnifiedSessionPanel({
   };
 
   return (
-    <div className="us-panel" data-testid="unified-session-panel">
+    <div ref={autoCopyRef} className="us-panel" data-testid="unified-session-panel">
       <div className="us-header">
         <div className="us-header-left">
           <span className="us-title">统一会话</span>

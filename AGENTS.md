@@ -326,6 +326,22 @@ interface Task {
   - **只在面板挂载（首次显示）或 `sessionContext`（`taskId`/`sessionPath`/`workDir`）变化时定位一次**；同一会话内用户手动展开/折叠/切根目录不被打断；`ProjectPage` 的 `sessionLocateContext` 用 `useMemo`（原始字符串依赖）保证引用稳定。无写工具记录兜底 `git_status`；`locateSeqRef` 与 `refreshIdRef` 防切会话/手动操作被迟到响应覆盖。
 - **测试环境坑（jsdom 虚拟列表）**：`FileExplorer` 虚拟列表 `endIdx` 依赖 `viewportHeight`（来自 `scrollRef.current.clientHeight`），jsdom 默认 `clientHeight=0` 会让 `endIdx = OVERSCAN(5)` 只渲染前 6 行，深一点的目标行其实已展开却不进 DOM！测试文件需在 `beforeAll` 里给 `HTMLElement.prototype.clientHeight` 定义 getter 返回如 `600`，或断言时确认目标索引在可视窗口内（不要在生产代码为测试乱改虚拟窗口）。
 - **后端 `session_modified_files`（`session.rs`）与样式红线**：`async` 命令在 `tauri::async_runtime::spawn_blocking` 里跑独立流式解析器 `extract_session_modified_paths_from_reader`（不能用 `extract_task_facts` 的 500 条上限/300 字截断；只收 `Write`/`Edit`/`MultiEdit`/`NotebookEdit`、绝对路径、`tool_result` `is_error=true` 剔除、倒序去重最多 60 个；先 `validate_session_path` 归属校验 `session_cwd`/`project_path`）。`TreeItem` 角标与顶部定位卡片全部使用 `file-explorer.css` 的 CSS 类与 `data-*` 属性，不新增 inline style。
+### 会话内选中文字自动复制（2026-12-26 用户拍板，全类型会话统一）
+
+- **用户原话**：「我选中之后需要自动复制到粘贴板。那就是会话里面的文本，无论是哪个会话。」
+- **覆盖范围（所有会话文本界面）**：
+  - 终端会话（`TerminalView`）：沿用 `attachCopyOnSelect` + `smartCopy`（xterm 自有选区，不走 DOM `window.getSelection`）。
+  - **会话记录** `SessionView`（任务「记录」标签，**`LocalSessionView` 本地会话回放也复用同一个 `SessionView` 自动覆盖**）、**右侧统一会话** `UnifiedSessionPanel`、**协同总入口** `CollabStatusBanner`（含 `sessionView` 主区会话、普通卡与 compact 对话流）：统一接 `useAutoCopyOnSelect<T extends HTMLElement>(active)`（`src/hooks/useAutoCopyOnSelect.ts`，返回 ref 挂在内容根容器上）→ `attachDomCopyOnSelect`（`src/utils/autoCopySelection.ts`）。
+- **统一开关**：与终端共用 `app_settings.terminal_copy_on_select`（默认 `true`，`load_app_settings` + `APP_SETTINGS_CHANGED_EVENT` 实时同步），通过 `terminalCopyHelper.ts` 导出的 `isCopyOnSelectEnabled()` 读取；设置面板文案统一为「选中自动复制」（`appSettings.copyOnSelect*`）。设置关闭时终端与所有会话文本都不自动复制。
+- **复制状态机与红线（复用 `createSelectionCopyController`）**：
+  - **按住鼠标左键拖选期间绝不写剪贴板**（`pointerActive` 期间只清 timer 不写），松开左键（含拖到容器外松开，`document` 监听 `pointerup`）停顿约 `180ms` 才写一次；双击选词、键盘 Shift 选中停顿约 `180ms` 也自动复制。
+  - **写之前必须二次读取当前最新选区**（`readAutoCopySelection`），若等待期间选区收起/移出容器/变纯空白 → 立即作废不写，绝不写过期文本或整条消息兜底文本（自动复制只写精确选中片段，整条兜底只留给手动复制按钮）。
+  - **绝不清空用户的选区高亮**（不调用 `removeAllRanges()`）；同一选区去重不反复覆盖剪贴板；写剪贴板用 `writeClipboardPreservingFocus`（`navigator.clipboard.writeText` 失败回退隐藏 `textarea` + `execCommand("copy")` 并把焦点还给原 `document.activeElement`）。
+- **排除与卡片交互护栏（极易踩坑，改动时必守）**：
+  - `EXCLUDED_SELECTOR` 只排除真实元素选择器：`input, textarea, select, button, .xterm, [contenteditable=...]`。**严禁把 `[role='button']` 放进排除选择器**——`UnifiedSessionPanel` 的时间线卡片 `.us-card` 本身带 `role="button"`，用 `[role='button']` 会把整个卡片正文里的文字选中全部误排除（`onPointerDown` 里同理只匹配 `button, a, input, textarea, select` 标签选择器）。`UnifiedSessionPanel` 卡片 `onClick` 已有 `selectionIntersectsElement` 守卫，拖选文字松手不会触发卡片跳转。
+  - 鼠标左键 `pointerdown` 起点落在 `button`/`a`/输入框上时调用 `controller.cancel()` 取消跟踪，防止用户点「复制 / 回复继续处理 / 收起」按钮后，按钮文字或手动按钮复制结果在 180ms 后被旧选区覆盖；`contextmenu`（右键菜单）与 `window blur`、`pointercancel` 也取消待发自动复制。
+  - Hook 必须在组件任何 `return null` 提前返回之前无条件调用（`CollabStatusBanner` 在 `visible` false 时返回 `null`，把 `visible && Boolean(run)` 传给 hook 作 `active`，重新可见时 effect 重跑自动拿到 ref 绑定）。
+
 ### 全自动最高总纲（2026-12-26 用户拍板的最高设计准则，凌驾于一切局部实现细节）
 
 - **用户原话**：「我主要负责说需求，后面都是自动的；只有需要我审批的时候，告诉我就行了。最终的目标就是后面全是自动，什么都是自动，自动迭代自动完成。」
