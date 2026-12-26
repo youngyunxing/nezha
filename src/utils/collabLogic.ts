@@ -195,6 +195,20 @@ export function isUserManualPause(reason: string | null | undefined): boolean {
   return (reason ?? "").includes("用户手动暂停");
 }
 
+/** 子 Agent 进入 input_required（提问/确认菜单）后先给 60 秒缓冲（防抖动/远程秒回），持续未处理才升级找人。 */
+export const INPUT_REQUIRED_GRACE_MS = 60_000;
+
+/** 「子 Agent 在等提问」暂停的内部原因（不含「需要确认：」前缀，由 pauseForHumanConfirm 统一加前缀）。 */
+export function buildQuestionWaitReason(names: readonly string[]): string {
+  const list = names.filter(Boolean).map((n) => n.slice(0, 16)).join("、") || "子 Agent";
+  return `子 Agent 在等你回答提问（${list}）：点上方带「待输入」的芯片去窗口回答它的提问，你答完后协同会自动接着跑，不需要点任何继续按钮。`;
+}
+
+/** 判断一条 paused_budget 的 budgetPauseReason 是否属于「回答完提问即可自动继续」的类型。 */
+export function isQuestionWaitPauseReason(reason: string | null | undefined): boolean {
+  return (reason ?? "").startsWith("需要确认：子 Agent 在等你回答提问");
+}
+
 /** 区分「真预算耗尽暂停」与「Planner/Reviewer 超时、手动暂停、无进展保护等非预算暂停」（共用 paused_budget stage）。 */
 export function isBudgetPauseReason(reason: string | null | undefined): boolean {
   const r = (reason ?? "").trim();

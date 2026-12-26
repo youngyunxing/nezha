@@ -215,5 +215,16 @@ describe("协同总入口切换解析（真实双 run 场景）", () => {
       fireEvent.click(btn);
       expect(onResume).toHaveBeenLastCalledWith("rx");
     }
+
+    // 「子 Agent 等提问」暂停：不弹继续按钮，显示答完自动继续提示，绝不引导用户点按钮
+    const qRun = mkRun({
+      runId: "rq",
+      stage: "paused_budget",
+      budgetPauseReason: "需要确认：子 Agent 在等你回答提问（任务A）：点上方芯片去回答，答完自动继续。",
+    });
+    rerender(<CollabStatusBanner {...baseProps} run={qRun} onSteer={vi.fn()} />);
+    expect(screen.getByTestId("collab-question-wait-hint").textContent).toContain("答完");
+    expect(screen.getByTestId("collab-question-wait-hint").textContent).toContain("自动接着跑");
+    expect(screen.queryByTestId("collab-resume-btn")).toBeNull();
   });
 });

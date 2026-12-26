@@ -250,6 +250,39 @@
   min-width: 0;
 }
 
+.cl-question-wait-box {
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--accent-soft);
+  background: var(--accent-subtle);
+  color: var(--text-primary);
+}
+
+.cl-manual-row {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.cl-manual-toggle-btn {
+  background: transparent;
+  border: none;
+  padding: 2px 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.cl-manual-toggle-btn:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.cl-manual-controls {
+  padding-top: 2px;
+}
+
 .tl-collab-hub-title {
   display: flex;
   align-items: center;

@@ -23,6 +23,9 @@ import {
   resolveResumeStage,
   sanitizeRunLimitsJs,
   STALL_NO_PROGRESS_MS,
+  INPUT_REQUIRED_GRACE_MS,
+  buildQuestionWaitReason,
+  isQuestionWaitPauseReason,
   type ProgressSnapshot,
   type TurnEvalState,
 } from "./collabLogic";
@@ -136,6 +139,7 @@ export class CollabRunner {
   private autoFailCounts = new Map<string, number>();
   private stallNudgeCounts = new Map<string, number>();
   private humanNotifiedKeys = new Set<string>();
+  private humanWatchActive = new Set<string>();
 
   constructor(
     private io: CollabRunnerIO,
@@ -327,6 +331,11 @@ export class CollabRunner {
     if (isCollabActiveStage(cur.stage) && this.ctrlMap.has(runId)) return true;
     if (cur.stage !== "paused_budget" && cur.stage !== "failed" && cur.stage !== "done") return false;
 
+    // 每次从暂停/失败恢复都重置该 run 的「需人工确认已推送」去重键：本次人工处理完再出新问题时仍能再次收到微信/飞书提醒
+    for (const k of Array.from(this.humanNotifiedKeys)) {
+      if (k.startsWith(`${runId}:`)) this.humanNotifiedKeys.delete(k);
+    }
+
     const now = this.clock.now();
     const ctrl = Symbol(`${runId}-resume`);
     this.ctrlMap.set(runId, ctrl);
@@ -374,7 +383,7 @@ export class CollabRunner {
     const cur = this.getRun(runId);
     if (!cur) return { ok: false, error: "找不到这条协同记录。" };
     if (isCollabActiveStage(cur.stage)) {
-      return { ok: false, error: "协同正在自动推进中；如需手动接管对话，请先点「保留现场结束编排」。" };
+      return { ok: false, error: "协同正在自动推进中；想调整方向请直接用「对协同总入口说」，总控会自动把指令下发给对应子 Agent。" };
     }
     if (cur.parallelWorkers && cur.workerTaskIds.length > 1) {
       return { ok: false, error: "并行多子任务请点上方对应子任务芯片进入各自会话窗口补充要求，避免一条指令同时改多个 worktree。" };
@@ -749,6 +758,35 @@ export class CollabRunner {
         /* 推送失败不影响状态落盘 */
       }
     }
+    // 「等子 Agent 提问」型暂停：只要用户去窗口/远程把提问答完（不再 input_required），无需点任何按钮自动恢复继续跑
+    if (updated && isQuestionWaitPauseReason(fullReason)) {
+      this.watchQuestionWaitResolve(runId);
+    }
+  }
+
+  /** 有界监听「提问型」暂停：子 Agent 全部脱离 input_required 后自动 resumeRun（最多守 20 分钟自动退出，绝不挂死后台）。 */
+  private watchQuestionWaitResolve(runId: string) {
+    if (this.humanWatchActive.has(runId)) return;
+    this.humanWatchActive.add(runId);
+    void (async () => {
+      try {
+        for (let i = 0; i < 600; i++) {
+          await this.clock.sleep(2_000);
+          const r = this.getRun(runId);
+          if (!r || r.stage !== "paused_budget" || !isQuestionWaitPauseReason(r.budgetPauseReason)) return;
+          const ids = Array.from(new Set([r.executorTaskId, ...r.workerTaskIds].filter((x): x is string => Boolean(x))));
+          if (ids.length === 0) return;
+          const stillWaiting = this.callbacks.getTasks().some((t) => ids.includes(t.id) && t.status === "input_required");
+          if (!stillWaiting) {
+            this.appendSteerMessage(runId, "hub", "✅ 子 Agent 的提问已处理完，已自动恢复协同继续执行（无需你点任何按钮）。");
+            this.resumeRun(runId, { auto: true });
+            return;
+          }
+        }
+      } finally {
+        this.humanWatchActive.delete(runId);
+      }
+    })();
   }
 
   private failRun(runId: string, ctrl: symbol, reason: string) {
@@ -892,6 +930,10 @@ export class CollabRunner {
 
         const outcome = await this.waitForTasksTurn(runId, ctrl, targetIds, fresh.executorStartedAt || fresh.stageStartedAt);
         if (outcome.kind === "stale") return;
+        if (outcome.kind === "needs_input") {
+          this.pauseForHumanConfirm(runId, ctrl, "executing", outcome.reason);
+          return;
+        }
         if (outcome.kind === "failed") {
           // 目标中断导致 failed（如未拉起成功的 interrupted）：若是 interrupted 状态交给下一轮自动唤醒，其他真失败才落 failed
           const stillInterrupted = this.callbacks
@@ -909,8 +951,14 @@ export class CollabRunner {
           // 看门狗自愈（2026-12-26 拍板自动一直做）：先看有没有子 Agent 在等权限/提问（真正需人确认）；
           // 否则自动轻推未在跑的任务续跑（最多 2 次），仍 45 分钟零变化才停下来通知用户确认
           const tnow = this.callbacks.getTasks();
-          if (tnow.some((t) => targetIds.includes(t.id) && t.status === "input_required")) {
-            this.pauseForHumanConfirm(runId, ctrl, "executing", "有子 Agent 正在等你确认权限或回答提问，请到窗口处理（或在微信/飞书回复指示）");
+          const waitingNow = tnow.filter((t) => targetIds.includes(t.id) && t.status === "input_required");
+          if (waitingNow.length > 0) {
+            this.pauseForHumanConfirm(
+              runId,
+              ctrl,
+              "executing",
+              buildQuestionWaitReason(waitingNow.map((t) => t.name || t.prompt.slice(0, 12))),
+            );
             return;
           }
           const nudges = this.stallNudgeCounts.get(runId) ?? 0;
@@ -1205,6 +1253,7 @@ export class CollabRunner {
     | { kind: "finished" }
     | { kind: "failed"; reason: string }
     | { kind: "stalled"; reason: string }
+    | { kind: "needs_input"; reason: string }
     | { kind: "stale" }
   > {
     const evalStates = new Map<string, TurnEvalState>();
@@ -1214,6 +1263,7 @@ export class CollabRunner {
     let lastSteerPumpTick = -10;
 
     let tick = 0;
+    let firstInputRequiredAt: number | null = null;
     let lastProgressAt = this.clock.now();
     let lastSnap: ProgressSnapshot | null = null;
     let liveTokens = 0;
@@ -1257,6 +1307,23 @@ export class CollabRunner {
         lastSnap = snap;
       }
 
+      // 智能找人：任一目标子 Agent 连续 60s 处于 input_required（权限/提问菜单）才升级提醒；
+      // 用户答完后由 watchQuestionWaitResolve 自动恢复，不用人点继续
+      const waitingInputTasks = taskIds
+        .map((id) => allTasks.find((t) => t.id === id))
+        .filter((t): t is Task => Boolean(t && t.status === "input_required"));
+      if (waitingInputTasks.length === 0) {
+        firstInputRequiredAt = null;
+      } else if (firstInputRequiredAt === null) {
+        firstInputRequiredAt = now;
+      }
+      if (firstInputRequiredAt !== null && now - firstInputRequiredAt >= INPUT_REQUIRED_GRACE_MS) {
+        return {
+          kind: "needs_input",
+          reason: buildQuestionWaitReason(waitingInputTasks.map((t) => t.name || t.prompt.slice(0, 12))),
+        };
+      }
+
       // 防卡死看门狗：只按「实质零变化时长」暂停保护，绝不按总时长暂停；暂停不杀进程
       if (now - lastProgressAt >= STALL_NO_PROGRESS_MS) {
         const mins = Math.round(STALL_NO_PROGRESS_MS / 60_000);
@@ -1273,6 +1340,7 @@ export class CollabRunner {
         lastSteerEpoch = curSteerEpoch;
         turnStartedAt = now;
         lastProgressAt = now;
+        firstInputRequiredAt = null;
         for (const id of taskIds) evalStates.set(id, { sawRunning: false, nonRunningSinceMs: null });
       }
       const hasPendingSteers = (curRunForSteer?.pendingSteers ?? []).some((p) => taskIds.includes(p.taskId));

@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ExternalLink, Loader2, PauseCircle, Send, X } from "lucide-react";
 import type { CollabRunRecord, Task } from "../../types";
-import { isBudgetPauseReason, isCollabActiveStage, collabStageLabel } from "../../utils/collabLogic";
+import {
+  isBudgetPauseReason,
+  isCollabActiveStage,
+  isQuestionWaitPauseReason,
+  collabStageLabel,
+} from "../../utils/collabLogic";
 
 const STATUS_ZH: Record<string, string> = {
   running: "运行中",
@@ -49,6 +54,7 @@ export function CollabStatusBanner({
 }) {
   const [showPlan, setShowPlan] = useState(false);
   const [showReview, setShowReview] = useState(false);
+  const [showManualControls, setShowManualControls] = useState(false);
   const [followupDraft, setFollowupDraft] = useState("");
   const [followupBusy, setFollowupBusy] = useState(false);
   const [followupError, setFollowupError] = useState<string | null>(null);
@@ -89,6 +95,7 @@ export function CollabStatusBanner({
     setFollowupDraft("");
     setFollowupBusy(false);
     setFollowupError(null);
+    setShowManualControls(false);
   }, [runIdKey]);
 
   if (!visible || !run) return null;
@@ -109,8 +116,9 @@ export function CollabStatusBanner({
 
   const canSkipPlanner = paused && run.pausedFromStage === "planning" && !run.plan;
   const needsHumanConfirm = (run.budgetPauseReason ?? "").startsWith("需要确认");
-  // 预算已不限：任何已暂停/失败状态都提供可用的恢复按钮，绝不出现提示「点继续」却没按钮的死局
-  const showResumeBtn = paused || failed;
+  const questionWaitPaused = paused && isQuestionWaitPauseReason(run.budgetPauseReason);
+  // 预算已不限：除「答完提问即自动继续」的暂停外，所有已暂停/失败状态都提供可用恢复按钮
+  const showResumeBtn = (paused || failed) && !questionWaitPaused;
   const resumeLabel = manualPaused
     ? "继续协同"
     : needsHumanConfirm
@@ -238,8 +246,8 @@ export function CollabStatusBanner({
           </div>
           <div className="au-muted cl-hint">
             {onSteer
-              ? "直接在下方对协同总入口说即可调整子 Agent（运行中、多 Worker 并行都能说）；点芯片可进对应终端看实时输出。"
-              : "点任务芯片打开对应 Claude 终端看实时输出；自动跑时想插话点下方「暂停编排接管」，停下后直接在追加框发话。"}
+              ? "平时不用你盯着也不用点按钮：想改方向直接在下面跟协同总入口说（运行中也能说）；只有卡住需要你拍板时才会主动通知你。点上方芯片可看子 Agent 终端。"
+              : "点任务芯片打开对应 Claude 终端看实时输出；确需手动结束或取消时可展开下方「手动接管」。"}
           </div>
         </>
       )}
@@ -302,33 +310,58 @@ export function CollabStatusBanner({
         </div>
       )}
 
-      <div className="au-chips" data-testid="collab-banner-actions">
-        {showResumeBtn && (
-          <button type="button" className="au-btn au-btn-primary" onClick={() => onResume(run.runId)} data-testid="collab-resume-btn">
-            {resumeLabel}
+      {questionWaitPaused && (
+        <div className="cl-question-wait-box" data-testid="collab-question-wait-hint" role="status">
+          <strong>需要你拍板一下（只需回答提问，不用点继续）：</strong>
+          点上方带「待输入」的子 Agent 芯片去回答它的提问；你答完后我会自动接着跑。
+        </div>
+      )}
+
+      {(showResumeBtn || canSkipPlanner) && (
+        <div className="au-chips" data-testid="collab-banner-actions">
+          {showResumeBtn && (
+            <button type="button" className="au-btn au-btn-primary" onClick={() => onResume(run.runId)} data-testid="collab-resume-btn">
+              {resumeLabel}
+            </button>
+          )}
+          {canSkipPlanner && (
+            <button type="button" className="au-btn" onClick={() => onResume(run.runId, { skipPlanner: true })}>
+              跳过 Planner 直接执行
+            </button>
+          )}
+        </div>
+      )}
+
+      {(active || paused) && (
+        <div className="cl-manual-row">
+          <button
+            type="button"
+            className="cl-manual-toggle-btn"
+            data-testid="collab-manual-toggle"
+            aria-expanded={showManualControls}
+            onClick={() => setShowManualControls((v) => !v)}
+          >
+            {showManualControls ? "收起手动接管 ▾" : "手动接管选项（一般不用点）▸"}
           </button>
-        )}
-        {canSkipPlanner && (
-          <button type="button" className="au-btn" onClick={() => onResume(run.runId, { skipPlanner: true })}>
-            跳过 Planner 直接执行
-          </button>
-        )}
-        {active && onPauseForUser && (
-          <button type="button" className="au-btn au-btn-primary" onClick={() => onPauseForUser(run.runId)} data-testid="collab-pause-user-btn">
-            暂停编排接管
-          </button>
-        )}
-        {(paused || active) && (
-          <button type="button" className="au-btn" onClick={() => onFinishNow(run.runId)}>
-            保留现场结束编排
-          </button>
-        )}
-        {(paused || active) && (
+        </div>
+      )}
+      {showManualControls && (active || paused) && (
+        <div className="au-chips cl-manual-controls" data-testid="collab-manual-controls">
+          {active && onPauseForUser && (
+            <button type="button" className="au-btn" onClick={() => onPauseForUser(run.runId)} data-testid="collab-pause-user-btn">
+              暂停编排接管
+            </button>
+          )}
+          {onFinishNow && (
+            <button type="button" className="au-btn" onClick={() => onFinishNow(run.runId)}>
+              保留现场结束编排
+            </button>
+          )}
           <button type="button" className="au-btn au-btn-ghost" onClick={() => onCancel(run.runId)}>
             取消协同
           </button>
-        )}
-      </div>
+        </div>
+      )}
 
       {canShowFollowup && onSubmitFollowUp && (
         <div className="cl-followup-box" data-testid="collab-followup-box">

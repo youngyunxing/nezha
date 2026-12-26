@@ -298,7 +298,7 @@ describe("CollabStatusBanner 协同状态卡", () => {
     await waitFor(() => expect(screen.getByTestId("collab-followup-error").textContent).toContain("执行器正在弹权限菜单"));
   });
 
-  test("active 阶段提供「暂停编排接管」按钮；Reviewer 详情默认折叠防遮挡；手动暂停标签区分", () => {
+  test("active 阶段默认收起「手动接管」三按钮（防打扰），展开后可用；手动暂停标签区分", () => {
     const onPause = vi.fn();
     const { rerender } = render(
       <CollabStatusBanner
@@ -313,6 +313,11 @@ describe("CollabStatusBanner 协同状态卡", () => {
         onPauseForUser={onPause}
       />,
     );
+    // 默认智能自治：平时不展示暂停接管/结束/取消，避免用户以为需要参与
+    expect(screen.queryByTestId("collab-pause-user-btn")).toBeNull();
+    expect(screen.queryByRole("button", { name: "保留现场结束编排" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "取消协同" })).toBeNull();
+    fireEvent.click(screen.getByTestId("collab-manual-toggle"));
     fireEvent.click(screen.getByTestId("collab-pause-user-btn"));
     expect(onPause).toHaveBeenCalledWith("run_ui_1");
 
@@ -353,7 +358,7 @@ describe("CollabStatusBanner 协同状态卡", () => {
     expect(screen.queryByTestId("collab-review-detail")).toBeNull();
   });
 
-  test("active 阶段取消按钮调用 onCancel，收起按钮调用 onClose 不取消", () => {
+  test("active 阶段展开手动接管后取消按钮调用 onCancel，收起按钮调用 onClose 不取消", () => {
     const onCancel = vi.fn();
     const onClose = vi.fn();
     render(
@@ -368,6 +373,7 @@ describe("CollabStatusBanner 协同状态卡", () => {
         onFinishNow={() => {}}
       />,
     );
+    fireEvent.click(screen.getByTestId("collab-manual-toggle"));
     fireEvent.click(screen.getByRole("button", { name: "取消协同" }));
     expect(onCancel).toHaveBeenCalledWith("run_ui_1");
     fireEvent.click(screen.getByRole("button", { name: "收起协同卡片（不取消任务）" }));

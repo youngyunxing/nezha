@@ -331,6 +331,91 @@ describe("collabLogic 纯函数边界", () => {
     expect(notifyHumanNeeded).toHaveBeenCalledTimes(1);
   });
 
+  test("子 Agent 连续 60s input_required 才升级推送提醒，用户答完后无需点按钮自动恢复跑完", async () => {
+    let targetTask: Task | null = null;
+    const h = makeHarness({
+      completeAfterSleeps: 3,
+      onSleep: (n) => {
+        if (!targetTask) return;
+        if (n === 3) targetTask.status = "input_required";
+        if (n === 55) targetTask.status = "running"; // 模拟用户收到通知去窗口答完提问，任务继续跑
+      },
+    });
+    const rec = makeInitialForTest("paused_budget");
+    rec.pausedFromStage = "executing";
+    rec.budgetPauseReason = "用户手动暂停（测试准备）";
+    rec.executorTaskId = "t-exec";
+    h.runner.hydrate([rec]);
+    targetTask = makeTask("t-exec", "p1", "running");
+    h.tasks.push(targetTask);
+    const notifyHumanNeeded = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifyHumanNeeded;
+
+    h.runner.resumeRun("run_t1");
+    await settle(200);
+
+    expect(notifyHumanNeeded).toHaveBeenCalledTimes(1);
+    expect(String(notifyHumanNeeded.mock.calls[0][0])).toContain("子 Agent 在等你回答提问");
+    const finalRun = h.runner.getRun("run_t1")!;
+    expect(finalRun.stage).toBe("done");
+    expect(finalRun.budgetPauseReason).toBeNull();
+    expect(finalRun.steerMessages?.some((m) => m.role === "hub" && m.text.includes("已自动恢复协同继续执行"))).toBe(true);
+  });
+
+  test("input_required 不足 60s 自行恢复属于瞬时状态：不暂停也不打扰用户", async () => {
+    let targetTask: Task | null = null;
+    const h = makeHarness({
+      completeAfterSleeps: 3,
+      onSleep: (n) => {
+        if (!targetTask) return;
+        if (n === 3) targetTask.status = "input_required";
+        if (n === 15) targetTask.status = "running";
+      },
+    });
+    const rec = makeInitialForTest("paused_budget");
+    rec.pausedFromStage = "executing";
+    rec.budgetPauseReason = "用户手动暂停（测试准备）";
+    rec.executorTaskId = "t-exec";
+    h.runner.hydrate([rec]);
+    targetTask = makeTask("t-exec", "p1", "running");
+    h.tasks.push(targetTask);
+    const notifyHumanNeeded = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifyHumanNeeded;
+
+    h.runner.resumeRun("run_t1");
+    await settle(200);
+
+    expect(notifyHumanNeeded).not.toHaveBeenCalled();
+    expect(h.runner.getRun("run_t1")!.stage).toBe("done");
+    expect(h.runner.getRun("run_t1")!.budgetPauseReason).toBeNull();
+  });
+
+  test("非提问类「需要确认」经人工恢复后，再次触发仍会推送提醒（不被旧去重键吞掉）", async () => {
+    const h = makeHarness();
+    const rec = makeInitialForTest("paused_budget");
+    rec.pausedFromStage = "fixing";
+    rec.budgetPauseReason = "用户手动暂停（测试准备）";
+    rec.executorTaskId = "t-exec";
+    rec.workerTaskIds = ["t-exec"];
+    rec.reviews = [mkReview("fail", [{ severity: "high", issue: "测试未过" }])];
+    rec.limits.maxFixRounds = 10;
+    h.runner.hydrate([rec]);
+    h.tasks.push(makeTask("t-exec", "p1", "done"));
+    const sender = vi.fn(async (_t: Task, _p: string) => false);
+    h.callbacks.sendFollowUpToExecutor = sender;
+    const notifyHumanNeeded = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifyHumanNeeded;
+
+    h.runner.resumeRun("run_t1");
+    await settle(160);
+    expect(notifyHumanNeeded).toHaveBeenCalledTimes(1);
+
+    // 用户点「确认后继续尝试」恢复后再跑一次，依然连续失败 → 必须再次通知
+    h.runner.resumeRun("run_t1");
+    await settle(160);
+    expect(notifyHumanNeeded).toHaveBeenCalledTimes(2);
+  });
+
   test("stripCollabFlags 剥离 /collab 与 --workflow 且保留正文与换行", () => {
     const r = stripCollabFlags("/collab 重构并发模块 --workflow\n保持 API 兼容");
     expect(r.hasFlag).toBe(true);
