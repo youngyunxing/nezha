@@ -187,7 +187,7 @@ describe("两个不同协同需求绝不被看成同一个「机器学习」", (
     expect(matchCollabRunForUnifiedRecord({ ...videoRec, collabRunId: mlRun.runId }, [mlRun, videoRun])?.runId).toBe(mlRun.runId);
   });
 
-  test("左侧列表两条协同主项和子任务分组标题都不同，不再两行都叫「协同子任务 (3)」", () => {
+  test("左侧列表两条协同主项短标题不同且无单独分组行，点主项只展开对应子卡片", () => {
     render(
       <I18nProvider>
         <TaskList
@@ -217,11 +217,15 @@ describe("两个不同协同需求绝不被看成同一个「机器学习」", (
     );
     expect(screen.getByTestId("collab-hub-row-run_6b0c37f438nvfg").textContent).toContain("小市值策略在QMT运行");
     expect(screen.getByTestId("collab-hub-row-run_de3b80220ef0rm").textContent).toContain("机器学习");
-    const g1 = screen.getByTestId("collab-group-toggle-run_6b0c37f438nvfg").textContent;
-    const g2 = screen.getByTestId("collab-group-toggle-run_de3b80220ef0rm").textContent;
-    expect(g1).not.toBe(g2);
-    expect(g1).toContain("小市值策略在QMT运行");
-    expect(g2).toContain("机器学习");
+    // 不再有单独的「组」行：默认子卡片全收拢；点哪条主项只展开哪条的子卡片
+    expect(screen.queryByTestId("collab-group-toggle-run_6b0c37f438nvfg")).toBeNull();
+    expect(screen.queryByTestId("collab-group-toggle-run_de3b80220ef0rm")).toBeNull();
+    expect(screen.queryByText("QMT 数据拉取与交互式桌面截图采集")).toBeNull();
+    expect(screen.queryByText("实现两个模型的日频推理适配器与一致性校验")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("collab-hub-row-run_6b0c37f438nvfg"));
+    expect(screen.getByText("QMT 数据拉取与交互式桌面截图采集")).toBeTruthy();
+    expect(screen.queryByText("实现两个模型的日频推理适配器与一致性校验")).toBeNull();
   });
 
   test("统一会话「会话记录」里两条旧「多模型协同」卡显示各自短标题与实时阶段，点击分别带回各自的 collabRunId", async () => {

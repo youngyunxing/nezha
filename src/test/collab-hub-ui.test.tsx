@@ -55,8 +55,8 @@ function mkRun(overrides: Partial<CollabRunRecord> = {}): CollabRunRecord {
 
 afterEach(() => cleanup());
 
-describe("左侧列表：协同主项 + 默认收起子任务分组", () => {
-  test("协同子任务默认不混排进左侧；点协同主项回调总入口；展开分组可进各子任务；搜索仍可穿透", () => {
+describe("左侧列表：协同主项即手风琴开关（无单独分组行，子卡片默认收拢）", () => {
+  test("子卡片默认收拢且无额外分组行；点协同主项一次展开并回调总入口、再点一次收拢；搜索仍可穿透", () => {
     const tasks = [
       mkTask("normal1", "日常策略讨论", "idle"),
       mkTask("w1", "QMT截图采集", "running", "run_1"),
@@ -96,27 +96,31 @@ describe("左侧列表：协同主项 + 默认收起子任务分组", () => {
     const { container, rerender } = render(view(""));
     const text = () => container.textContent ?? "";
 
-    // 协同主项与折叠组头存在，默认收起时子任务标题不在列表里，普通会话照常显示
-    expect(screen.getByTestId("collab-hub-row-run_1")).toBeTruthy();
-    expect(screen.getByTestId("collab-group-toggle-run_1").getAttribute("aria-expanded")).toBe("false");
+    // 协同主项存在，但没有单独的「子任务分组行」；子卡片默认收拢不显示，普通会话照常显示
+    const hubBtn = () => screen.getByTestId("collab-hub-row-run_1");
+    expect(hubBtn().getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("collab-group-toggle-run_1")).toBeNull();
     expect(text()).not.toContain("QMT截图采集");
     expect(text()).not.toContain("图文卡片渲染");
     expect(text()).not.toContain("网页发布适配");
     expect(text()).toContain("日常策略讨论");
 
-    // 点协同主项 → 打开总入口，不触发选某个任务
-    fireEvent.click(screen.getByTestId("collab-hub-row-run_1"));
+    // 点协同主项一次 → 子卡片自动展开 + 打开总入口（不触发选某个子任务）
+    fireEvent.click(hubBtn());
+    expect(hubBtn().getAttribute("aria-expanded")).toBe("true");
     expect(onOpenCollabHub).toHaveBeenCalledWith("run_1");
     expect(onSelectTask).not.toHaveBeenCalled();
-
-    // 展开子任务分组 → 三个子任务全部可见（含没有 collabRunId 字段的旧任务也能被 run 关联识别）
-    fireEvent.click(screen.getByTestId("collab-group-toggle-run_1"));
-    expect(screen.getByTestId("collab-group-toggle-run_1").getAttribute("aria-expanded")).toBe("true");
     expect(text()).toContain("QMT截图采集");
     expect(text()).toContain("图文卡片渲染");
     expect(text()).toContain("网页发布适配");
 
-    // 搜索时即使分组收起也能搜到协同子任务
+    // 再点同一条主项 → 子卡片自动收拢折叠
+    fireEvent.click(hubBtn());
+    expect(hubBtn().getAttribute("aria-expanded")).toBe("false");
+    expect(text()).not.toContain("QMT截图采集");
+    expect(text()).not.toContain("网页发布适配");
+
+    // 搜索时即使子卡片收拢也能搜到协同子任务
     rerender(view("发布适配"));
     expect(text()).toContain("网页发布适配");
   });

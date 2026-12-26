@@ -490,33 +490,22 @@
   white-space: nowrap;
 }
 
-.tl-collab-group-wrap {
+/* 展开协同主项后内嵌显示的子卡片：左侧细连接线体现收拢在父卡下的层级 */
+.tl-collab-child-wrap {
   height: 100%;
-  display: flex;
-  align-items: center;
-  padding: 0 8px;
-  box-sizing: border-box;
-}
-
-.tl-collab-group-btn {
   width: 100%;
-  height: 24px;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 11px;
-  text-align: left;
-  cursor: pointer;
-  padding: 0 4px;
-  -webkit-user-select: none;
-  user-select: none;
+  box-sizing: border-box;
+  padding-left: 14px;
+  position: relative;
+  background: var(--bg-sidebar);
 }
 
-.tl-collab-group-btn:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+.tl-collab-child-wrap::before {
+  content: "";
+  position: absolute;
+  left: 10px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-medium);
 }

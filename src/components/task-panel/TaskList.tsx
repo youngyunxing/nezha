@@ -31,9 +31,8 @@ const OVERSCAN_ROWS = 8;
 
 type VirtualRow =
   | { type: "group"; key: string; label: string; height: number }
-  | { type: "collab"; key: string; run: CollabRunRecord; label: string; sub: string; height: number }
-  | { type: "collabGroup"; key: string; label: string; runId: string; expanded: boolean; height: number }
-  | { type: "task"; key: string; task: Task; height: number }
+  | { type: "collab"; key: string; run: CollabRunRecord; label: string; sub: string; expanded: boolean; height: number }
+  | { type: "task"; key: string; task: Task; collabChild?: boolean; height: number }
   | { type: "local"; key: string; session: LocalClaudeSession; height: number }
   | { type: "deleted"; key: string; task: Task; height: number };
 
@@ -316,32 +315,25 @@ export function TaskList({
     }
 
     const nextRows: VirtualRow[] = [];
-    // 协同总项置顶：每次协同只占 1 条主项 + 1 行默认收起的子任务分组
+    // 协同总项置顶：每条协同只占 1 行主项（主项本身即手风琴开关），子卡片默认收拢，不再单独生成「子任务分组行」
     for (const run of projectCollabRuns) {
       const members = visibleTasks
         .filter((t) => runMemberIds(run).includes(t.id) || t.collabRunId === run.runId)
         .sort((a, b) => a.createdAt - b.createdAt);
       if (members.length === 0) continue;
+      const expanded = Boolean(expandedCollabGroups[run.runId]);
       nextRows.push({
         type: "collab",
         key: `collab:${run.runId}`,
         run,
         label: collabShortTitle(run.objective, 18),
         sub: `${collabStageLabel(run)} · ${members.length} 个子 Agent`,
-        height: 52,
-      });
-      const expanded = Boolean(expandedCollabGroups[run.runId]);
-      nextRows.push({
-        type: "collabGroup",
-        key: `collabGroup:${run.runId}`,
-        label: `${collabShortTitle(run.objective, 12)} · 子任务 (${members.length})`,
-        runId: run.runId,
         expanded,
-        height: GROUP_ROW_HEIGHT,
+        height: 52,
       });
       if (expanded) {
         for (const task of members) {
-          nextRows.push({ type: "task", key: `collab-task:${task.id}`, task, height: TASK_ROW_HEIGHT });
+          nextRows.push({ type: "task", key: `collab-task:${task.id}`, task, collabChild: true, height: TASK_ROW_HEIGHT });
         }
       }
     }
@@ -647,29 +639,23 @@ export function TaskList({
                     className="tl-collab-hub-btn"
                     data-active={row.run.runId === activeCollabSessionRunId ? "true" : "false"}
                     aria-current={row.run.runId === activeCollabSessionRunId ? "true" : undefined}
+                    aria-expanded={row.expanded}
                     data-testid={`collab-hub-row-${row.run.runId}`}
-                    title={`在主区域「会话」标签里打开这条协同的总入口（在会话里看进度、跟总控对话）：${row.run.objective}`}
-                    onClick={() => onOpenCollabHub?.(row.run.runId)}
+                    title={`点击展开/收拢该协同的子卡片（同时在主区域「会话」打开总入口）：${row.run.objective}`}
+                    onClick={() => {
+                      setExpandedCollabGroups((prev) => ({ ...prev, [row.run.runId]: !prev[row.run.runId] }));
+                      onOpenCollabHub?.(row.run.runId);
+                    }}
                   >
                     <div className="tl-collab-hub-title">
+                      {row.expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                       <GitBranch size={12} />
                       <span>{row.label}</span>
                     </div>
-                    <div className="tl-collab-hub-sub">{row.sub} · {row.run.runId === activeCollabSessionRunId ? "正在「会话」里展示" : "点这里在「会话」里对话"}</div>
+                    <div className="tl-collab-hub-sub">
+                      {row.sub} · {row.expanded ? "点此收起子卡片" : "子卡片已收拢，点此展开"}
+                    </div>
                   </button>
-                ) : row.type === "collabGroup" ? (
-                  <div className="tl-collab-group-wrap">
-                    <button
-                      type="button"
-                      className="tl-collab-group-btn"
-                      data-testid={`collab-group-toggle-${row.runId}`}
-                      aria-expanded={row.expanded}
-                      onClick={() => setExpandedCollabGroups((prev) => ({ ...prev, [row.runId]: !prev[row.runId] }))}
-                    >
-                      {row.expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                      <span>{row.label}</span>
-                    </button>
-                  </div>
                 ) : row.type === "group" ? (
                   <div style={s.groupLabel}>{row.label}</div>
                 ) : row.type === "deleted" ? (
@@ -712,6 +698,28 @@ export function TaskList({
                       setLocalCtxMenu({ x: event.clientX, y: event.clientY, session: row.session });
                     }}
                   />
+                ) : row.collabChild ? (
+                  <div className="tl-collab-child-wrap">
+                    <TaskListItem
+                      task={row.task}
+                      selected={selectedId === row.task.id && !isNewTask}
+                      onClick={() => {
+                        if (suppressClickRef.current) return;
+                        onSelectTask(row.task.id);
+                      }}
+                      onContextMenu={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        setCtxMenu({ x: event.clientX, y: event.clientY, task: row.task });
+                      }}
+                      renaming={renamingTaskId === row.task.id}
+                      onRenameSubmit={(name) => {
+                        onRenameTask(row.task.id, name);
+                        onRenamingTaskIdChange(null);
+                      }}
+                      onRenameCancel={() => onRenamingTaskIdChange(null)}
+                    />
+                  </div>
                 ) : (
                   <TaskListItem
                     task={row.task}

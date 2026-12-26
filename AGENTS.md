@@ -275,7 +275,7 @@ interface Task {
 
 ### 协同总入口与左侧收纳约定
 
-- **左侧收纳**：协同产生的 Worker/Executor 虽仍是普通 `Task`（`handleSubmitTask` 创建），但 `Task` 携带 `collabRunId`/`collabRole` 持久化标记；`TaskList` 在非搜索状态下用 `collabRuns`（`executorTaskId`/`workerTaskIds` 集合兼容无字段旧任务）+ `t.collabRunId` 把协同子任务从普通状态分组剔除，在列表顶部渲染 **1 条 `collab` 协同主项**（显示阶段与子 Agent 数，点击回调 `onOpenCollabHub`）和 **1 行默认收起的 `collabGroup`**（`协同子任务 (N)`，手动展开后才列出子任务行）。搜索（`query` 非空）时不隐藏协同子任务保证全局可搜。
+- **左侧收纳**：协同产生的 Worker/Executor 虽仍是普通 `Task`（`handleSubmitTask` 创建），但 `Task` 携带 `collabRunId`/`collabRole` 持久化标记；`TaskList` 在非搜索状态下用 `collabRuns`（`executorTaskId`/`workerTaskIds` 集合兼容无字段旧任务）+ `t.collabRunId` 把协同子任务从普通状态分组剔除，在列表顶部每条协同**只渲染 1 条 `collab` 协同主项**（左侧 Chevron 折叠箭头，`aria-expanded={row.expanded}`），**严禁再渲染单独的 `collabGroup`「子任务 (N)」分组行**；`expandedCollabGroups` 默认 `{}` 即**子卡片默认全部收拢**；点击协同主项在同一次 `onClick` 里同时 `setExpandedCollabGroups` 切换该 run 的子卡片展开/收拢并调 `onOpenCollabHub(runId)` 在主区域「会话」打开总入口（展开时子任务行以 `collabChild: true` 渲染带 `.tl-collab-child-wrap` 左侧连接线）。搜索（`query` 非空）时不隐藏协同子任务保证全局可搜。
 - **协同总入口在主区域「会话」里展示与交互（2026-12-26 12:14 用户拍板）**：
   - **右侧纯聊天时间线**：`UnifiedSessionPanel` **禁止再接 `collabDock` 或渲染 `CollabStatusBanner`**（App/ProjectPage 也不传 `collabDock`），右侧只显示「引用原话+回复」记录流与统一输入框。
   - **左侧列表只留干净入口**：`TaskList` **禁止内嵌 `collabHubCard` 大卡片**（只在列表顶部渲染协同主项行 + 默认收起的 `xxx · 子任务 (N)` 分组行；协同主项用 `activeCollabSessionRunId` 判定 `data-active` 高亮，底色与普通选中任务一致 `var(--bg-selected)`）。

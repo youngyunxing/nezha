@@ -78,7 +78,7 @@ const runB = mkRun({
 afterEach(() => cleanup());
 
 describe("协同入口在主区域「会话」里展示与交互，左侧列表保持干净收纳", () => {
-  test("左侧 TaskList 只保留协同主项与折叠分组、不塞内嵌卡片；当前在会话中打开的协同高亮", () => {
+  test("左侧 TaskList 只保留协同主项（无分组行/无内嵌卡），子卡片默认收拢、点主项展开；当前会话协同高亮", () => {
     const onOpenCollabHub = vi.fn();
     render(
       <I18nProvider>
@@ -111,10 +111,16 @@ describe("协同入口在主区域「会话」里展示与交互，左侧列表�
 
     expect(screen.queryByTestId("collab-status-banner")).toBeNull();
     expect(screen.getByTestId("collab-hub-row-run_a").getAttribute("data-active")).toBe("true");
-    expect(screen.getByTestId("collab-hub-row-run_a").textContent).toContain("正在「会话」里展示");
+    expect(screen.getByTestId("collab-hub-row-run_a").textContent).toContain("子卡片已收拢，点此展开");
     expect(screen.getByTestId("collab-hub-row-run_b").getAttribute("data-active")).toBe("false");
-    expect(screen.getByTestId("collab-hub-row-run_b").textContent).toContain("点这里在「会话」里对话");
-    expect(screen.getByTestId("collab-group-toggle-run_a").getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByTestId("collab-hub-row-run_b").textContent).toContain("子卡片已收拢，点此展开");
+    // 不再单独生成「组」行，子卡片默认收拢；点协同主项展开子卡片
+    expect(screen.queryByTestId("collab-group-toggle-run_a")).toBeNull();
+    expect(screen.getByTestId("collab-hub-row-run_a").getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("子任务w1")).toBeNull();
+    fireEvent.click(screen.getByTestId("collab-hub-row-run_a"));
+    expect(screen.getByTestId("collab-hub-row-run_a").getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("子任务w1")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("collab-hub-row-run_b"));
     expect(onOpenCollabHub).toHaveBeenCalledWith("run_b");
