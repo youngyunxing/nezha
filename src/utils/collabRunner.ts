@@ -751,17 +751,6 @@ export class CollabRunner {
     }
   }
 
-  private pauseRun(runId: string, ctrl: symbol, fromStage: string, reason: string) {
-    const updated = this.patch(runId, ctrl, (cur) => ({
-      ...cur,
-      stage: "paused_budget",
-      pausedFromStage: fromStage,
-      budgetPauseReason: reason,
-      statusNote: reason,
-    }));
-    if (updated) this.ctrlMap.delete(runId);
-  }
-
   private failRun(runId: string, ctrl: symbol, reason: string) {
     const updated = this.patch(runId, ctrl, (cur) => ({
       ...cur,
@@ -969,11 +958,47 @@ export class CollabRunner {
           this.failRun(runId, ctrl, "找不到 Executor 任务记录，无法下发修复");
           return;
         }
-        this.patch(runId, ctrl, (cur) => ({ ...cur, statusNote: "正在向 Executor 会话下发 Reviewer 修复意见…" }));
-        const ok = await this.callbacks.resumeTaskWithPrompt(task, buildFixPrompt(run.objective, lastReview));
+        const fixPrompt = buildFixPrompt(run.objective, lastReview);
+        let delivered = false;
+        for (let attempt = 1; attempt <= 5; attempt++) {
+          if (!this.isCurrent(runId, ctrl)) return;
+          this.patch(runId, ctrl, (cur) => ({
+            ...cur,
+            statusNote:
+              attempt === 1
+                ? "正在向 Executor 会话下发 Reviewer 修复意见…"
+                : `修复意见第 ${attempt}/5 次自动下发中（无需点继续）…`,
+          }));
+          const sender = this.callbacks.sendFollowUpToExecutor
+            ? this.callbacks.sendFollowUpToExecutor(task, fixPrompt)
+            : this.callbacks.resumeTaskWithPrompt(task, fixPrompt);
+          let ok: boolean;
+          try {
+            ok = await sender;
+          } catch {
+            ok = false;
+          }
+          if (!this.isCurrent(runId, ctrl)) return;
+          if (ok) {
+            delivered = true;
+            break;
+          }
+          if (attempt < 5) {
+            this.patch(runId, ctrl, (cur) => ({
+              ...cur,
+              statusNote: `Executor 修复意见暂未送达，10 秒后自动重试（第 ${attempt}/5 次未成功，无需你点继续）…`,
+            }));
+            await this.clock.sleep(10_000);
+          }
+        }
         if (!this.isCurrent(runId, ctrl)) return;
-        if (!ok) {
-          this.pauseRun(runId, ctrl, "fixing", "恢复 Executor 修复轮未成功（窗口可能后台隐藏或终端未就绪），请打开窗口后点「继续」重试");
+        if (!delivered) {
+          this.pauseForHumanConfirm(
+            runId,
+            ctrl,
+            "fixing",
+            "Executor 修复意见连续 5 次自动下发失败（已自动重试仍不通），请查看 Executor 终端状态后点「确认后继续尝试」",
+          );
           return;
         }
         const now = this.clock.now();

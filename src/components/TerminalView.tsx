@@ -261,17 +261,27 @@ export function TerminalView({
     const terminalGeneration = onRegisterRef.current(writer.write);
 
     const completeRestore = () => {
+      if (disposed) return;
       onReadyRef.current?.(terminalGeneration);
       focusTerminal();
     };
 
-    window.requestAnimationFrame(() => {
+    let mountPassDone = false;
+    let mountFallbackTimer: number | null = null;
+    const runMountPass = () => {
+      if (mountPassDone || disposed) return;
+      mountPassDone = true;
+      if (mountFallbackTimer !== null) {
+        window.clearTimeout(mountFallbackTimer);
+        mountFallbackTimer = null;
+      }
       if (isActiveRef.current) {
         const s = safeFit(fitAddon, term, container);
         if (s) notifyResize(s.cols, s.rows, "mount-raf");
       }
       if (initialSnapshot) {
         term.write(initialSnapshot, () => {
+          if (disposed) return;
           if (initialData) {
             term.write(initialData, completeRestore);
             return;
@@ -285,7 +295,11 @@ export function TerminalView({
         return;
       }
       completeRestore();
-    });
+    };
+    const mountRafId = window.requestAnimationFrame(runMountPass);
+    // rAF 在窗口隐藏到 Dock / 被遮挡时不触发（同 useTerminalManager.waitForMeasuredSize 的已知约束）：
+    // 只靠 rAF 会让后台协同唤醒 resumeDispatchTask 卡满 15s 超时并误报「终端未就绪」暂停，故加 setTimeout 兜底。
+    mountFallbackTimer = window.setTimeout(runMountPass, 50);
 
     // 斜杠命令提示：CLI 把输入框画在屏幕上、光标就在输入行里，所以每次「有东西写进
     // buffer」后读一次光标所在行（读到光标为止）就能认出在敲什么命令。读盘限到每帧一次，
@@ -384,6 +398,8 @@ export function TerminalView({
 
     return () => {
       disposed = true;
+      window.cancelAnimationFrame(mountRafId);
+      if (mountFallbackTimer !== null) window.clearTimeout(mountFallbackTimer);
       // 未触发的 fit/缩容定时器要清掉：否则卸载后还会 invoke resize_pty，
       // 给已经换过面板的任务发一个过期尺寸
       fitStabilizer.cancel();

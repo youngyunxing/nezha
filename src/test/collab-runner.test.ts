@@ -266,6 +266,71 @@ describe("collabLogic 纯函数边界", () => {
     expect(h4.callbacks.resumeTaskWithPrompt).not.toHaveBeenCalled();
   });
 
+  test("fixing 下发修复意见前 2 次未送达自动重试成功：不暂停、无需点继续、照常进审查跑完", async () => {
+    const h = makeHarness({ completeAfterSleeps: 3 });
+    const rec = makeInitialForTest("paused_budget");
+    rec.pausedFromStage = "fixing";
+    rec.budgetPauseReason = "用户手动暂停（测试准备，阻止 hydrate 抢先恢复）";
+    rec.executorTaskId = "t-exec";
+    rec.workerTaskIds = ["t-exec"];
+    rec.reviews = [mkReview("fail", [{ severity: "high", issue: "漏边界判断" }])];
+    rec.limits.maxFixRounds = 10;
+    h.runner.hydrate([rec]);
+    const task = makeTask("t-exec", "p1", "done");
+    h.tasks.push(task);
+
+    let calls = 0;
+    const sender = vi.fn(async (_t: Task, _p: string) => {
+      calls += 1;
+      if (calls <= 2) return false;
+      task.status = "running";
+      return true;
+    });
+    h.callbacks.sendFollowUpToExecutor = sender;
+    const notifyHumanNeeded = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifyHumanNeeded;
+
+    expect(h.runner.resumeRun("run_t1")).toBe(true);
+    expect(h.runner.getRun("run_t1")!.stage).toBe("fixing");
+    await settle(160);
+
+    expect(sender).toHaveBeenCalledTimes(3);
+    expect(notifyHumanNeeded).not.toHaveBeenCalled();
+    const finalRun = h.runner.getRun("run_t1")!;
+    expect(finalRun.fixRoundsCompleted).toBe(1);
+    expect(finalRun.budgetPauseReason).toBeNull();
+    expect(finalRun.stage).toBe("done");
+  });
+
+  test("fixing 连续 5 次下发失败才进入「需要确认」暂停、主动推送提醒且显示可点恢复", async () => {
+    const h = makeHarness();
+    const rec = makeInitialForTest("paused_budget");
+    rec.pausedFromStage = "fixing";
+    rec.budgetPauseReason = "用户手动暂停（测试准备）";
+    rec.executorTaskId = "t-exec";
+    rec.workerTaskIds = ["t-exec"];
+    rec.reviews = [mkReview("fail", [{ severity: "high", issue: "测试未通过" }])];
+    rec.limits.maxFixRounds = 10;
+    h.runner.hydrate([rec]);
+    const task = makeTask("t-exec", "p1", "done");
+    h.tasks.push(task);
+
+    const sender = vi.fn(async (_t: Task, _p: string) => false);
+    h.callbacks.sendFollowUpToExecutor = sender;
+    const notifyHumanNeeded = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifyHumanNeeded;
+
+    h.runner.resumeRun("run_t1");
+    await settle(160);
+
+    expect(sender).toHaveBeenCalledTimes(5);
+    const finalRun = h.runner.getRun("run_t1")!;
+    expect(finalRun.stage).toBe("paused_budget");
+    expect(finalRun.budgetPauseReason?.startsWith("需要确认：")).toBe(true);
+    expect(finalRun.budgetPauseReason).not.toContain("点「继续」重试");
+    expect(notifyHumanNeeded).toHaveBeenCalledTimes(1);
+  });
+
   test("stripCollabFlags 剥离 /collab 与 --workflow 且保留正文与换行", () => {
     const r = stripCollabFlags("/collab 重构并发模块 --workflow\n保持 API 兼容");
     expect(r.hasFlag).toBe(true);
