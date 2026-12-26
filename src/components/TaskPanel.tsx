@@ -35,6 +35,7 @@ export function TaskPanel({
   taskDisplayWindow,
   collabRuns,
   onOpenCollabHub,
+  activeCollabRunId = null,
   onTaskDisplayWindowChange,
 }: {
   project: Project;
@@ -71,6 +72,7 @@ export function TaskPanel({
   onTaskDisplayWindowChange: (window: TaskDisplayWindow) => void;
   collabRuns?: CollabRunRecord[];
   onOpenCollabHub?: (runId: string) => void;
+  activeCollabRunId?: string | null;
 }) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -208,6 +210,7 @@ export function TaskPanel({
         onTaskDisplayWindowChange={onTaskDisplayWindowChange}
         collabRuns={collabRuns}
         onOpenCollabHub={onOpenCollabHub}
+        activeCollabRunId={activeCollabRunId}
       />
     </div>
   );

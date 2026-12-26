@@ -53,8 +53,9 @@ import { useCollabWorkflow } from "./hooks/useCollabWorkflow";
 import type { WorkspaceMergeReport, CommitMergeReport } from "./types";
 import {
   collabStageLabel,
+  listCollabRunsForProject,
   matchProjectMention,
-  pickCollabRunForProject,
+  resolveCollabRunForProject,
   migrateCollabTaskOwnership,
 } from "./utils/collabLogic";
 import { CollabStatusBanner } from "./components/collab/CollabStatusBanner";
@@ -2284,10 +2285,22 @@ function App() {
     commitAndMerge: handleNaturalLanguageCommit,
   });
 
+  // 每个项目当前显式选中的协同总入口 run（点左侧协同主项或卡片下拉切换都会更新），驱动右侧 dock 真正切换
+  const [preferredCollabRunByProject, setPreferredCollabRunByProject] = useState<Record<string, string>>({});
+  const [collabHubFocusNonce, setCollabHubFocusNonce] = useState(0);
+
+  function openCollabHubForProject(projectId: string, runId: string) {
+    setPreferredCollabRunByProject((prev) => (prev[projectId] === runId ? prev : { ...prev, [projectId]: runId }));
+    setCollabHubFocusNonce((n) => n + 1);
+    collab.expandRun(runId);
+    window.dispatchEvent(new CustomEvent("nezha:open-unified-session"));
+  }
+
   // 内嵌在对应项目统一会话面板输入框正上方的协同进度/交互区（流式布局，绝不遮挡输入框）
   function renderCollabDockForProject(projectId: string) {
-    const r = pickCollabRunForProject(collab.runs, projectId);
+    const r = resolveCollabRunForProject(collab.runs, projectId, preferredCollabRunByProject[projectId]);
     if (!r) return undefined;
+    const runOptions = listCollabRunsForProject(collab.runs, projectId).slice(0, 10);
     if (collab.collapsedIds.includes(r.runId)) {
       return (
         <button
@@ -2297,7 +2310,7 @@ function App() {
           title={`协同目标：${r.objective}\n${r.statusNote}`}
           onClick={() => collab.expandRun(r.runId)}
         >
-          协同：{collabStageLabel(r)} · 点击展开进度/参与
+          协同（{collabStageLabel(r)}）：{r.objective.slice(0, 28)} · 点击展开进度/参与
         </button>
       );
     }
@@ -2317,6 +2330,9 @@ function App() {
         onSubmitFollowUp={collab.submitFollowUp}
         onSteer={collab.steerFromUser}
         onPauseForUser={collab.pauseForUser}
+        runOptions={runOptions}
+        onSelectRun={(targetRunId) => openCollabHubForProject(projectId, targetRunId)}
+        focusNonce={collabHubFocusNonce}
       />
     );
   }
@@ -2400,11 +2416,10 @@ function App() {
               dispatcher={dispatcher}
               collabDock={renderCollabDockForProject(project.id)}
               collabRuns={collab.runs}
-              onOpenCollabHub={(runId) => {
-                collab.expandRun(runId);
-                window.dispatchEvent(new CustomEvent("nezha:open-unified-session"));
-                window.dispatchEvent(new CustomEvent("nezha:focus-collab-hub", { detail: { runId } }));
-              }}
+              activeCollabRunId={
+                resolveCollabRunForProject(collab.runs, project.id, preferredCollabRunByProject[project.id])?.runId ?? null
+              }
+              onOpenCollabHub={(runId) => openCollabHubForProject(project.id, runId)}
               onOpenUnifiedRecord={handleOpenUnifiedSessionTarget}
               onUserNavigate={notifyUserNavigate}
             />

@@ -303,12 +303,35 @@ export function pickCollabRunForRemoteSteer(runs: readonly CollabRunRecord[]): C
   return [...pool].sort((a, b) => b.updatedAt - a.updatedAt)[0];
 }
 
-/** 某项目内嵌进度区展示的协同 run：本项目内优先挑活跃推进/暂停/失败中最新一条，其次最新一条（done 也可再追加交互）。 */
+/** 某项目内嵌进度区默认展示的协同 run：本项目未取消的 run 中优先挑活跃推进/暂停/失败最新一条，其次最新一条。 */
 export function pickCollabRunForProject(runs: readonly CollabRunRecord[], projectId: string): CollabRunRecord | null {
-  const own = runs.filter((r) => r.projectId === projectId).sort((a, b) => b.updatedAt - a.updatedAt);
+  const own = runs
+    .filter((r) => r.projectId === projectId && r.stage !== "cancelled")
+    .sort((a, b) => b.updatedAt - a.updatedAt);
   if (own.length === 0) return null;
   const activeLike = own.find((r) => isCollabActiveStage(r.stage) || r.stage === "paused_budget" || r.stage === "failed");
   return activeLike ?? own[0] ?? null;
+}
+
+/** 某项目可切换的全部未取消协同 run（按最近更新倒序，供总入口卡片下拉切换）。 */
+export function listCollabRunsForProject(runs: readonly CollabRunRecord[], projectId: string): CollabRunRecord[] {
+  return runs.filter((r) => r.projectId === projectId && r.stage !== "cancelled").sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+/**
+ * 实际展示给用户的协同 run：用户显式点选/下拉切到的 run 优先（绝不因有另一条 active/paused run 而忽略用户点击），
+ * 未显式选择或该 run 已取消/删除时回退 pickCollabRunForProject。
+ */
+export function resolveCollabRunForProject(
+  runs: readonly CollabRunRecord[],
+  projectId: string,
+  preferredRunId?: string | null,
+): CollabRunRecord | null {
+  if (preferredRunId) {
+    const hit = runs.find((r) => r.runId === preferredRunId && r.projectId === projectId && r.stage !== "cancelled");
+    if (hit) return hit;
+  }
+  return pickCollabRunForProject(runs, projectId);
 }
 
 /** 防卡死看门狗阈值：连续 15 分钟无「会话 JSONL 字节/mtime、token、任务状态/updatedAt」任一实质变化才暂停（总时长不限）。 */

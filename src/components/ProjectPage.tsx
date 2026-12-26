@@ -125,6 +125,7 @@ export function ProjectPage({
   collabDock,
   collabRuns,
   onOpenCollabHub,
+  activeCollabRunId = null,
 }: {
   project: Project;
   visible?: boolean;
@@ -220,6 +221,8 @@ export function ProjectPage({
   collabDock?: ReactNode;
   collabRuns?: import("../types").CollabRunRecord[];
   onOpenCollabHub?: (runId: string) => void;
+  /** 右侧统一会话 dock 当前展示的协同 run（仅当右栏切到 unified 时高亮左侧对应协同主项） */
+  activeCollabRunId?: string | null;
 }) {
   // 会话标签的配色键：按任务 / 本地会话记（见 mainTabs.ts）
   const sessionColorKey = selectedTaskId
@@ -458,6 +461,7 @@ export function ProjectPage({
         onTaskDisplayWindowChange={onTaskDisplayWindowChange}
         collabRuns={collabRuns}
         onOpenCollabHub={onOpenCollabHub}
+        activeCollabRunId={rightPanel === "unified" ? activeCollabRunId : null}
       />
       <div style={s.mainContent}>
         {(sessionTabLabel !== null || openFiles.length > 0 || openDiff) && (

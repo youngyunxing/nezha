@@ -77,6 +77,7 @@ export function TaskList({
   onTaskDisplayWindowChange,
   collabRuns = [],
   onOpenCollabHub,
+  activeCollabRunId = null,
 }: {
   tasks: Task[];
   taskDisplayWindow: TaskDisplayWindow;
@@ -104,6 +105,8 @@ export function TaskList({
   onTaskDisplayWindowChange: (window: TaskDisplayWindow) => void;
   collabRuns?: CollabRunRecord[];
   onOpenCollabHub?: (runId: string) => void;
+  /** 当前右侧统一会话面板里正在展示的协同 run（仅右栏 unified 打开时传入，用于唯一高亮选中态） */
+  activeCollabRunId?: string | null;
 }) {
   const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -641,8 +644,9 @@ export function TaskList({
                   <button
                     type="button"
                     className="tl-collab-hub-btn"
+                    data-active={row.run.runId === activeCollabRunId ? "true" : "false"}
                     data-testid={`collab-hub-row-${row.run.runId}`}
-                    title={`打开协同总入口对话：${row.run.objective}`}
+                    title={`打开协同总入口对话（右栏卡片顶部可切换其他协同）：${row.run.objective}`}
                     onClick={() => onOpenCollabHub?.(row.run.runId)}
                   >
                     <div className="tl-collab-hub-title">

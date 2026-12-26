@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ExternalLink, Loader2, PauseCircle, Send, X } from "lucide-react";
 import type { CollabRunRecord, Task } from "../../types";
 import { isBudgetPauseReason, isCollabActiveStage, collabStageLabel } from "../../utils/collabLogic";
@@ -26,6 +26,9 @@ export function CollabStatusBanner({
   onSubmitFollowUp,
   onSteer,
   onPauseForUser,
+  runOptions,
+  onSelectRun,
+  focusNonce = 0,
 }: {
   run: CollabRunRecord | null;
   visible: boolean;
@@ -38,6 +41,11 @@ export function CollabStatusBanner({
   onSubmitFollowUp?: (runId: string, instruction: string) => Promise<{ ok: boolean; error?: string }>;
   onSteer?: (runId: string, instruction: string) => Promise<{ ok: boolean; error?: string; replyText?: string }>;
   onPauseForUser?: (runId: string) => void;
+  /** 同项目可切换的协同列表（>1 条时卡片顶部显示切换下拉） */
+  runOptions?: CollabRunRecord[];
+  onSelectRun?: (runId: string) => void;
+  /** 每次显式点选左侧协同主项递增，驱动切到目标 run 渲染完成后再聚焦其输入框 */
+  focusNonce?: number;
 }) {
   const [showPlan, setShowPlan] = useState(false);
   const [showReview, setShowReview] = useState(false);
@@ -49,15 +57,28 @@ export function CollabStatusBanner({
   const runIdKey = run?.runId ?? null;
   const steerMsgCount = run?.steerMessages?.length ?? 0;
 
+  const focusSteerInputNow = useCallback(() => {
+    const el = steerInputRef.current;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    el.scrollIntoView?.({ block: "nearest" });
+  }, []);
+
   useEffect(() => {
     if (!onSteer) return;
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<{ runId?: string }>).detail;
-      if (!detail?.runId || detail.runId === runIdKey) steerInputRef.current?.focus();
+      if (!detail?.runId || detail.runId === runIdKey) focusSteerInputNow();
     };
     window.addEventListener("nezha:focus-collab-hub", handler);
     return () => window.removeEventListener("nezha:focus-collab-hub", handler);
-  }, [onSteer, runIdKey]);
+  }, [onSteer, runIdKey, focusSteerInputNow]);
+
+  // 显式点选协同主项 / 下拉切换后，等新 runIdKey 的输入框挂载提交完成再聚焦并滚入可视区（杜绝旧闭包 runId 不匹配丢事件）
+  useEffect(() => {
+    if (!onSteer || focusNonce <= 0) return;
+    focusSteerInputNow();
+  }, [focusNonce, runIdKey, onSteer, focusSteerInputNow]);
 
   useEffect(() => {
     const el = steerThreadRef.current;
@@ -88,8 +109,15 @@ export function CollabStatusBanner({
 
   const canSkipPlanner = paused && run.pausedFromStage === "planning" && !run.plan;
   const needsHumanConfirm = (run.budgetPauseReason ?? "").startsWith("需要确认");
-  const showResumeBtn = (paused || failed) && (manualPaused || needsHumanConfirm || failed);
-  const resumeLabel = manualPaused ? "继续协同" : needsHumanConfirm ? "确认后继续尝试" : "立即恢复";
+  // 预算已不限：任何已暂停/失败状态都提供可用的恢复按钮，绝不出现提示「点继续」却没按钮的死局
+  const showResumeBtn = paused || failed;
+  const resumeLabel = manualPaused
+    ? "继续协同"
+    : needsHumanConfirm
+      ? "确认后继续尝试"
+      : failed
+        ? "立即恢复"
+        : "立即继续";
 
   // 非自动推进阶段 + 有单一 Executor 目标 + 传入了追加回调 → 显示「追加要求」交互框
   const hasSingleExecutorTarget = Boolean(run.executorTaskId) || (!run.executorTaskId && run.workerTaskIds.length === 1);
@@ -143,6 +171,7 @@ export function CollabStatusBanner({
     <div className={onSteer ? "cl-banner cl-banner-hub" : "cl-banner"} data-testid="collab-status-banner" data-stage={run.stage}>
       <div className="cl-banner-head">
         <div className="cl-banner-title">
+          <span className="cl-hub-tag">协同总入口</span>
           <span className="au-pill" data-tone={run.stage === "done" ? "ok" : run.stage === "failed" ? "danger" : active || paused ? "accent" : "warn"}>
             {active ? <Loader2 size={11} className="au-spin" /> : paused ? <PauseCircle size={11} /> : null}
             {collabStageLabel(run)}
@@ -158,6 +187,26 @@ export function CollabStatusBanner({
         </button>
       </div>
 
+      {runOptions && runOptions.length > 1 && onSelectRun && (
+        <div className="cl-run-switcher-row">
+          <span className="au-muted cl-hint">切换协同：</span>
+          <select
+            className="cl-run-switcher"
+            aria-label="切换协同总入口"
+            data-testid="collab-run-switcher"
+            value={run.runId}
+            onChange={(e) => {
+              if (e.target.value && e.target.value !== run.runId) onSelectRun(e.target.value);
+            }}
+          >
+            {runOptions.map((opt) => (
+              <option key={opt.runId} value={opt.runId}>
+                {opt.objective.slice(0, 24)}（{collabStageLabel(opt)}）
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       <div className="cl-banner-objective" title={run.objective}>
         {run.objective.slice(0, 72)}
       </div>
