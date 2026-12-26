@@ -514,3 +514,634 @@
   width: 1px;
   background: var(--border-medium);
 }
+
+/* ══ 主区域「会话」协同总入口会话视图重做（Markdown 正文 + 单列居中聊天气泡 + 智能钉底 + 呼吸输入卡） ══ */
+.cl-session-root.cl-banner-session {
+  padding: 0;
+  gap: 0;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.cl-session-header {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 24px 12px;
+  border-bottom: 1px solid var(--border-dim);
+  background: var(--bg-panel);
+}
+
+.cl-session-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cl-session-title-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cl-session-root .cl-session-brand-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-strong);
+  background: var(--accent-subtle);
+  border: 1px solid var(--accent-soft);
+  padding: 2px 8px;
+  border-radius: 999px;
+  margin-right: 0;
+}
+
+.cl-session-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+  max-width: min(52vw, 560px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cl-session-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cl-session-close-btn {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cl-session-objective {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  max-width: 960px;
+}
+
+.cl-session-statusline {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.cl-session-statusline .cl-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-hint);
+}
+
+.cl-session-statusline[data-tone="accent"] {
+  color: var(--text-secondary);
+}
+
+.cl-session-statusline[data-tone="accent"] .cl-status-dot {
+  background: var(--accent);
+  animation: clSessionDotPulse 1.8s ease-in-out infinite;
+}
+
+.cl-session-statusline[data-tone="warn"] {
+  color: var(--warning);
+}
+
+.cl-session-statusline[data-tone="warn"] .cl-status-dot {
+  background: var(--warning);
+}
+
+.cl-session-statusline[data-tone="danger"] {
+  color: var(--danger-fg, var(--danger));
+}
+
+.cl-session-statusline[data-tone="danger"] .cl-status-dot {
+  background: var(--danger);
+}
+
+.cl-session-statusline .cl-status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+@keyframes clSessionDotPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+
+.cl-session-workers {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding-top: 1px;
+}
+
+.cl-worker-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 250px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-dim);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+  flex-shrink: 0;
+}
+
+.cl-worker-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-soft);
+}
+
+.cl-worker-chip[data-status="input_required"] {
+  border-color: var(--warning-border);
+  background: var(--warning-surface);
+}
+
+.cl-worker-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-hint);
+  flex-shrink: 0;
+}
+
+.cl-worker-dot[data-status="running"],
+.cl-worker-dot[data-status="pending"] {
+  background: var(--accent);
+}
+
+.cl-worker-dot[data-status="awaiting_review"] {
+  background: var(--accent-strong);
+}
+
+.cl-worker-dot[data-status="done"] {
+  background: var(--success);
+}
+
+.cl-worker-dot[data-status="failed"] {
+  background: var(--danger);
+}
+
+.cl-worker-dot[data-status="input_required"] {
+  background: var(--warning);
+}
+
+.cl-worker-role {
+  font-size: 11px;
+  color: var(--accent-strong);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.cl-worker-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  min-width: 0;
+}
+
+.cl-worker-state {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.cl-worker-go {
+  color: var(--text-hint);
+  flex-shrink: 0;
+}
+
+.cl-session-alert {
+  margin: 10px 24px 0;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--warning-border);
+  background: var(--warning-surface);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.cl-session-alert strong {
+  color: var(--warning);
+  margin-right: 4px;
+}
+
+.cl-session-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 24px 0;
+  flex-shrink: 0;
+}
+
+.cl-session-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.cl-session-root .cl-steer-thread.cl-session-thread {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  margin: 0;
+  padding: 18px 24px 12px;
+  border: none;
+  border-radius: 0;
+  background: var(--bg-panel);
+  display: block;
+  scrollbar-width: thin;
+}
+
+.cl-session-thread-inner {
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cl-session-root .cl-session-msg {
+  max-width: min(86%, 820px);
+  padding: 10px 14px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  border-radius: 14px;
+}
+
+.cl-session-root .cl-session-msg[data-role="user"] {
+  align-self: flex-end;
+  background: var(--accent-subtle);
+  border: 1px solid var(--accent-soft);
+  color: var(--text-primary);
+  border-bottom-right-radius: 4px;
+}
+
+.cl-session-root .cl-session-msg[data-role="hub"] {
+  align-self: flex-start;
+  background: var(--bg-card);
+  border: 1px solid var(--border-dim);
+  color: var(--text-primary);
+  border-bottom-left-radius: 4px;
+  box-shadow: 0 1px 3px var(--border-dim);
+}
+
+.cl-session-root .cl-session-msg[data-tone="attention"] {
+  background: var(--warning-surface);
+  border-color: var(--warning-border);
+  border-left: 3px solid var(--warning);
+}
+
+.cl-session-msg-role {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--text-muted);
+  margin-bottom: 5px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.cl-session-msg[data-role="user"] .cl-session-msg-role {
+  justify-content: flex-end;
+}
+
+.cl-msg-time {
+  font-size: 10.5px;
+  color: var(--text-hint);
+  font-family: var(--font-mono);
+}
+
+.cl-user-plain {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Markdown 正文：覆盖掉 .cl-steer-text 继承来的 pre-wrap，防止标签间换行变成多余空行 */
+.cl-session-root .cl-md {
+  white-space: normal;
+  word-break: break-word;
+}
+
+.cl-session-root .cl-md .md-preview {
+  white-space: normal;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text-primary);
+  width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cl-session-root .cl-md .md-preview p {
+  margin: 0 0 7px 0;
+}
+
+.cl-session-root .cl-md .md-preview p:last-child {
+  margin-bottom: 0;
+}
+
+.cl-session-root .cl-md .md-preview h1 {
+  font-size: 16.5px;
+  border: none;
+  padding-bottom: 0;
+  margin: 12px 0 6px;
+}
+
+.cl-session-root .cl-md .md-preview h2 {
+  font-size: 15.5px;
+  border: none;
+  padding-bottom: 0;
+  margin: 11px 0 5px;
+}
+
+.cl-session-root .cl-md .md-preview h3 {
+  font-size: 14.5px;
+  margin: 10px 0 4px;
+}
+
+.cl-session-root .cl-md .md-preview h4,
+.cl-session-root .cl-md .md-preview h5,
+.cl-session-root .cl-md .md-preview h6 {
+  font-size: 13.5px;
+  margin: 8px 0 4px;
+}
+
+.cl-session-root .cl-md .md-preview h1:first-child,
+.cl-session-root .cl-md .md-preview h2:first-child,
+.cl-session-root .cl-md .md-preview h3:first-child {
+  margin-top: 0;
+}
+
+.cl-session-root .cl-md .md-preview ul,
+.cl-session-root .cl-md .md-preview ol {
+  margin: 5px 0 8px;
+  padding-left: 20px;
+}
+
+.cl-session-root .cl-md .md-preview li {
+  margin: 2px 0;
+}
+
+.cl-session-root .cl-md .md-preview code {
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-dim);
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.cl-session-root .cl-md .md-preview pre {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-dim);
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.cl-session-root .cl-md .md-preview pre code {
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre;
+  word-break: normal;
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+.cl-session-root .cl-md .md-preview table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 8px 0;
+  font-size: 12.5px;
+}
+
+.cl-session-root .cl-md .md-preview th,
+.cl-session-root .cl-md .md-preview td {
+  border: 1px solid var(--border-dim);
+  padding: 4px 9px;
+}
+
+.cl-session-root .cl-md .md-preview blockquote {
+  margin: 6px 0;
+  padding: 5px 11px;
+  font-size: 13px;
+}
+
+.cl-session-root .cl-md .md-preview hr {
+  margin: 10px 0;
+}
+
+.cl-thinking-inner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cl-session-root .cl-thinking-text {
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.cl-typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.cl-typing-dots > span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: clSessionDotPulse 1.2s ease-in-out infinite;
+}
+
+.cl-typing-dots > span:nth-child(2) {
+  animation-delay: 0.18s;
+}
+
+.cl-typing-dots > span:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+.cl-jump-bottom-btn {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-medium);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: 0 2px 8px var(--border-dim);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cl-jump-bottom-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-soft);
+}
+
+.cl-session-root .cl-session-composer {
+  flex-shrink: 0;
+  margin-top: 0;
+  padding: 8px 24px 14px;
+  background: var(--bg-panel);
+}
+
+.cl-composer-card {
+  width: 100%;
+  max-width: 920px;
+  box-sizing: border-box;
+  margin: 0 auto;
+  border: 1px solid var(--border-medium);
+  border-radius: 14px;
+  background: var(--bg-card);
+  padding: 10px 12px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.cl-composer-card:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-subtle);
+}
+
+.cl-composer-input {
+  width: 100%;
+  box-sizing: border-box;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13.5px;
+  line-height: 1.55;
+  resize: none;
+  min-height: 44px;
+  max-height: 160px;
+  outline: none;
+  padding: 2px 4px;
+}
+
+.cl-composer-input::placeholder {
+  color: var(--text-hint);
+}
+
+.cl-composer-input:focus {
+  outline: none;
+  border: none;
+  box-shadow: none;
+}
+
+.cl-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cl-composer-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.cl-composer-send-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 15px;
+  border-radius: 9px;
+  border: none;
+  background: var(--accent);
+  color: var(--fg-on-accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.cl-composer-send-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.cl-composer-send-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.cl-composer-error {
+  width: 100%;
+  max-width: 920px;
+  box-sizing: border-box;
+  margin: 6px auto 0;
+  font-size: 12px;
+  color: var(--danger-fg, var(--danger));
+  line-height: 1.4;
+}

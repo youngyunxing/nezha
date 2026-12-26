@@ -326,6 +326,24 @@ interface Task {
   - **只在面板挂载（首次显示）或 `sessionContext`（`taskId`/`sessionPath`/`workDir`）变化时定位一次**；同一会话内用户手动展开/折叠/切根目录不被打断；`ProjectPage` 的 `sessionLocateContext` 用 `useMemo`（原始字符串依赖）保证引用稳定。无写工具记录兜底 `git_status`；`locateSeqRef` 与 `refreshIdRef` 防切会话/手动操作被迟到响应覆盖。
 - **测试环境坑（jsdom 虚拟列表）**：`FileExplorer` 虚拟列表 `endIdx` 依赖 `viewportHeight`（来自 `scrollRef.current.clientHeight`），jsdom 默认 `clientHeight=0` 会让 `endIdx = OVERSCAN(5)` 只渲染前 6 行，深一点的目标行其实已展开却不进 DOM！测试文件需在 `beforeAll` 里给 `HTMLElement.prototype.clientHeight` 定义 getter 返回如 `600`，或断言时确认目标索引在可视窗口内（不要在生产代码为测试乱改虚拟窗口）。
 - **后端 `session_modified_files`（`session.rs`）与样式红线**：`async` 命令在 `tauri::async_runtime::spawn_blocking` 里跑独立流式解析器 `extract_session_modified_paths_from_reader`（不能用 `extract_task_facts` 的 500 条上限/300 字截断；只收 `Write`/`Edit`/`MultiEdit`/`NotebookEdit`、绝对路径、`tool_result` `is_error=true` 剔除、倒序去重最多 60 个；先 `validate_session_path` 归属校验 `session_cwd`/`project_path`）。`TreeItem` 角标与顶部定位卡片全部使用 `file-explorer.css` 的 CSS 类与 `data-*` 属性，不新增 inline style。
+### 协同总入口「会话」渲染与界面规范（2026-12-26 用户拍板重做美化）
+
+- **用户反馈**：「协同总入口那个会话的渲染总感觉怪怪的，是不是没有渲染正确，是 Markdown 还是什么？协同总入口这个会话界面整体美化一下，让它看起来更舒服、操作更流畅。」
+- **根因（已实证）**：旧 `CollabStatusBanner` 把总控消息直接 `<div className="cl-steer-text">{m.text}</div>` 纯文本输出（`white-space: pre-wrap`），根本没走 Markdown 解析，模型返回的 `**粗体**`、`` `代码` ``、标题、列表符号全部裸露；且 `sessionView` 与普通卡共享扁平 flex 子项，造成「面板里套带边框灰底盒子、输入框再叠一条顶边线」的多层嵌套；旧 `useEffect` 无条件 `scrollTop = scrollHeight` 强拽底部；textarea 在 `followupBusy` 时直接 `disabled`，总控分析 30~60s 期间用户连下一句都不能先打。
+- **Markdown 渲染规范（硬性）**：
+  - **总控/助手消息（`role === "hub"`）必须走 Markdown 渲染**：统一用 `<CollabMarkdown>`（`src/components/collab/CollabMarkdown.tsx`，`React.memo` + `useMemo` 按 `text` 缓存，**防止输入框打字等无关重渲染重复 parse 60 条消息**）→ `renderChatMarkdownHtml`（`src/utils/markdownSafe.ts`，`new Marked({ gfm: true, breaks: true })` + `DOMPurify.sanitize`）。**必须 `breaks: true`** 保留聊天单换行（否则「摘要：\n具体内容」会被并成一段）；外层必须保持 `.cl-md { white-space: normal }`（`.cl-md .md-preview` 也 `normal`）**覆盖 `.cl-steer-text` 继承下来的 `pre-wrap`**，否则 HTML 标签之间的换行会被渲染成多余空行！
+  - 链接点击复用现成的 `MarkdownPreviewContent`（`src/components/file-viewer/MarkdownPreviewContent.tsx`）：`http(s)` 链接经 `classifyMarkdownHref`/`normalizeExternalHttpUrl` 校验后调 `@tauri-apps/plugin-opener` 的 `openUrl` 用系统浏览器打开，危险协议（`javascript:` 等）一律拦截不跳转 WebView；气泡内 `#锚点` 由 `handleJumpHeading` 在对话流内滚动定位。
+  - **用户自己的发言（`role === "user"`）保持纯文本** `<div className="cl-steer-text cl-user-plain">`（`white-space: pre-wrap`），不解析 Markdown，避免用户打的 `**` 或 `#` 被误转格式。
+  - 保留气泡外层 testid（`collab-steer-msg-user`/`collab-steer-msg-hub`）、`.cl-steer-text` 内层类（选中自动复制测试与 DOM 选区依赖）与 `🔔` 开头的 `data-tone="attention"` 高亮标识；`steerMessages` 原始字符串数据不改写。
+- **`sessionView` 专属布局与交互契约**：
+  - `CollabStatusBanner` 用独立 `if (sessionView) return (...)` 分支（放在原非 sessionView `return` 之前；**所有 Hooks 必须在 `if (!visible || !run) return null` 与任何分支返回之前**无条件执行），非 `sessionView` 普通卡/compact 分支完全不动。
+  - **测试硬契约保持**：根节点 `data-testid="collab-status-banner"`、`data-stage`、`data-session-view="true"`；品牌标签文字含「协同总入口」；对话流气泡 role 标签文字含「协同总控」（`thread.textContent` 断言依赖）；输入框 `data-testid="collab-steer-input"`、`placeholder` 精确为 **`对协同总入口说…`**、按 `runIdKey` 切换与 `focusNonce`/`nezha:focus-collab-hub` 自动聚焦；发送按钮 `data-testid="collab-steer-send"`；错误提示 `data-testid="collab-steer-error"`（`role="alert"`）；无对话且非 busy 时**不渲染 `collab-steer-thread` 与 `collab-steer-empty`**；绝不渲染 `collab-run-switcher`、`collab-manual-toggle`、`collab-manual-controls`、`collab-budget-line`、`collab-followup-input`（testid）或「保留现场结束编排」按钮；需要恢复时保留 `collab-banner-actions` / `collab-resume-btn`；提问等待保留 `collab-question-wait-hint`。
+  - **顶部信息区**（`.cl-session-header` 固定不滚动）：品牌胶囊 + 短标题 + 阶段胶囊 + `×` 返回普通会话按钮；完整目标最多两行 line-clamp（`title` 全文，不再硬 `slice(0,72)`）；实时状态行（`data-testid="collab-status-note"`，呼吸状态点，error/warn 变色，单行 ellipsis）；子 Agent 胶囊条（`data-testid="collab-linked-tasks"`，带状态色点 + 角色/名字 + 中文状态，点它 `onJumpTask` 直达对应子 Agent 会话，`input_required` 橙色警示样式）。
+  - **中部消息区**：外层 `max-width: 920px` 居中专栏，用户气泡靠右浅主题色、总控气泡靠左卡片底色圆角小尾巴 + 右上角 `HH:MM` 小时间；thinking 气泡用纯 CSS `.cl-typing-dots` 三点动画 + 保留「总控正在理解并安排子 Agent…」文本。
+  - **智能钉底滚动**：`stickToBottomRef` + `handleThreadScroll`（距底部 `<56px` 视为在底部）；切换 `runIdKey` 强制回底；新消息/`followupBusy` 变化时仅当 `stickToBottomRef.current` 为 true 才滚到底，用户往上翻历史时不拽动并浮出「回到底部」按钮（`collab-jump-bottom-btn`），点击回底并恢复跟随。
+  - **输入更流畅**：`sendSteer` 按下即清空草稿、失败且用户未输入新内容才退回原文（已有契约保留）；**textarea 在 `followupBusy` 时不设 `disabled`**，总控思考期间用户可以先把下一句打好（runner 的 `steerFromUser` 本身用 `steerChains` 按 run 串行执行），思考结束不抹掉已打的新草稿；发送按钮 busy 时禁用并显示「分析中…」。
+  - 新样式全部写在 `src/styles/collab.css` 的 `.cl-session-*` / `.cl-composer-*` / `.cl-md` 等 CSS 类（只用 `var(--*)` 主题变量），新 JSX 零 inline style。
+
 ### 会话内选中文字自动复制（2026-12-26 用户拍板，全类型会话统一）
 
 - **用户原话**：「我选中之后需要自动复制到粘贴板。那就是会话里面的文本，无论是哪个会话。」

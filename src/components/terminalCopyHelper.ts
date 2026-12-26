@@ -170,9 +170,10 @@ let copyOnSelectEnabled = true;
 let copyOnSelectWatcherStarted = false;
 
 function refreshCopyOnSelectSetting() {
-  invoke<{ terminal_copy_on_select?: unknown }>("load_app_settings")
+  // 兼容非 Tauri 环境/测试 mock 返回 undefined 或非 Promise：统一包成 Promise 避免裸调 .then 抛未捕获异常
+  Promise.resolve(invoke<{ terminal_copy_on_select?: unknown } | undefined>("load_app_settings"))
     .then((settings) => {
-      copyOnSelectEnabled = settings.terminal_copy_on_select !== false;
+      copyOnSelectEnabled = !settings || settings.terminal_copy_on_select !== false;
     })
     .catch(() => {
       copyOnSelectEnabled = true;

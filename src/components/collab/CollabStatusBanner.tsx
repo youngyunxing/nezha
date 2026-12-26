@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ExternalLink, Loader2, PauseCircle, Send, X } from "lucide-react";
+import { ChevronDown, ExternalLink, Loader2, PauseCircle, Send, X } from "lucide-react";
 import type { CollabRunRecord, Task } from "../../types";
 import {
   collabShortTitle,
@@ -9,6 +9,15 @@ import {
   collabStageLabel,
 } from "../../utils/collabLogic";
 import { useAutoCopyOnSelect } from "../../hooks/useAutoCopyOnSelect";
+import { CollabMarkdown } from "./CollabMarkdown";
+
+/** 气泡右上角小时间（HH:MM），输入固定时间戳输出确定，不依赖系统当前时间。 */
+function formatClockHm(ts: number): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
 
 const STATUS_ZH: Record<string, string> = {
   running: "运行中",
@@ -95,9 +104,30 @@ export function CollabStatusBanner({
     focusSteerInputNow();
   }, [focusNonce, runIdKey, onSteer, focusSteerInputNow]);
 
-  useEffect(() => {
+  // 会话滚动钉底：只有用户本身在底部附近时才自动跟随新汇报滚到底；往上翻历史时不强拽
+  const stickToBottomRef = useRef(true);
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const scrollThreadToBottomNow = useCallback(() => {
     const el = steerThreadRef.current;
     if (el) el.scrollTop = el.scrollHeight;
+    stickToBottomRef.current = true;
+    setShowJumpBottom(false);
+  }, []);
+
+  useEffect(() => {
+    stickToBottomRef.current = true;
+    setShowJumpBottom(false);
+  }, [runIdKey]);
+
+  useEffect(() => {
+    const el = steerThreadRef.current;
+    if (!el) return;
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+      setShowJumpBottom(false);
+    } else {
+      setShowJumpBottom(true);
+    }
   }, [steerMsgCount, runIdKey, followupBusy]);
 
   useEffect(() => {
@@ -190,6 +220,251 @@ export function CollabStatusBanner({
     e.preventDefault();
     void (onSteer ? sendSteer() : sendFollowup());
   };
+
+  // ── 主区域「会话」专属精致会话视图（独立于普通内嵌卡片渲染，不显示下拉/手动三按钮/冗长折叠块） ──
+  if (sessionView) {
+    const messages = run.steerMessages ?? [];
+    const statusText = run.error
+      ? `错误：${run.error}`
+      : run.budgetPauseReason
+        ? run.budgetPauseReason
+        : run.statusNote;
+    const statusTone = run.error
+      ? "danger"
+      : needsHumanConfirm || questionWaitPaused
+        ? "warn"
+        : active
+          ? "accent"
+          : "neutral";
+    const hasThread = messages.length > 0 || followupBusy;
+
+    const handleThreadScroll = () => {
+      const el = steerThreadRef.current;
+      if (!el) return;
+      const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const nearBottom = distanceToBottom < 56;
+      stickToBottomRef.current = nearBottom;
+      if (nearBottom && showJumpBottom) setShowJumpBottom(false);
+    };
+
+    const handleJumpHeading = (headingId: string) => {
+      const root = steerThreadRef.current;
+      if (!root) return;
+      const target = Array.from(root.querySelectorAll("h1,h2,h3,h4,h5,h6")).find(
+        (h) => h.id === headingId || (h.textContent ?? "").trim() === headingId.trim(),
+      );
+      target?.scrollIntoView({ block: "start", behavior: "smooth" });
+    };
+
+    return (
+      <div
+        ref={autoCopyRef}
+        className="cl-banner cl-banner-hub cl-banner-session cl-session-root"
+        data-testid="collab-status-banner"
+        data-stage={run.stage}
+        data-compact="false"
+        data-session-view="true"
+      >
+        <div className="cl-session-header">
+          <div className="cl-session-topbar">
+            <div className="cl-session-title-group">
+              <span className="cl-hub-tag cl-session-brand-tag">协同总入口</span>
+              <span className="cl-session-title" title={run.objective}>
+                {collabShortTitle(run.objective, 32)}
+              </span>
+              <span
+                className="au-pill cl-session-stage-pill"
+                data-tone={run.stage === "done" ? "ok" : run.stage === "failed" ? "danger" : active || paused ? "accent" : "warn"}
+              >
+                {active ? <Loader2 size={11} className="au-spin" /> : paused ? <PauseCircle size={11} /> : null}
+                {collabStageLabel(run)}
+              </span>
+              {(nonBudgetPaused || manualPaused) && (
+                <span className="au-pill cl-session-pause-tag" data-tone="warn" data-testid="collab-non-budget-tag">
+                  {manualPaused ? "手动暂停接管" : "非预算暂停"}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="au-icon-btn cl-session-close-btn"
+              aria-label="收起协同卡片（不取消任务）"
+              title="返回普通会话（协同在后台继续跑）"
+              onClick={onClose}
+            >
+              <X size={15} />
+            </button>
+          </div>
+
+          {run.objective.trim() && (
+            <div className="cl-session-objective" title={run.objective}>
+              {run.objective}
+            </div>
+          )}
+
+          <div className="cl-session-statusline" data-tone={statusTone} title={statusText} data-testid="collab-status-note">
+            <span className="cl-status-dot" />
+            <span className="cl-status-text">{statusText}</span>
+          </div>
+
+          {linkedTasks.length > 0 && (
+            <div className="cl-session-workers" data-testid="collab-linked-tasks">
+              {linkedTasks.map((t, idx) => {
+                const roleTag = run.parallelWorkers
+                  ? t.id === run.executorTaskId
+                    ? "主"
+                    : `#${idx}`
+                  : "执行";
+                const nameText = (t.name || t.prompt).slice(0, 12);
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className="cl-worker-chip"
+                    data-status={t.status}
+                    data-testid="collab-worker-chip"
+                    title={`${run.parallelWorkers && t.id !== run.executorTaskId ? "并行子任务" : "执行器"}「${t.name || t.prompt}」\n当前状态：${STATUS_ZH[t.status] ?? t.status}\n点击打开它的实时会话查看细节`}
+                    onClick={() => onJumpTask(run.projectId, t.id)}
+                  >
+                    <span className="cl-worker-dot" data-status={t.status} />
+                    <span className="cl-worker-role">{roleTag}</span>
+                    <span className="cl-worker-name">{nameText}</span>
+                    <span className="cl-worker-state">{STATUS_ZH[t.status] ?? t.status}</span>
+                    <ExternalLink size={11} className="cl-worker-go" />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {questionWaitPaused && (
+          <div className="cl-session-alert" data-tone="warn" data-testid="collab-question-wait-hint" role="status">
+            <strong>需要你拍板一下：</strong>
+            点上方带「待输入」的子 Agent 去回答它的提问，你答完后会自动接着跑（不用点继续）。
+          </div>
+        )}
+
+        {(showResumeBtn || canSkipPlanner) && (
+          <div className="cl-session-actions" data-testid="collab-banner-actions">
+            {showResumeBtn && (
+              <button
+                type="button"
+                className="au-btn au-btn-primary"
+                onClick={() => onResume(run.runId)}
+                data-testid="collab-resume-btn"
+              >
+                {resumeLabel}
+              </button>
+            )}
+            {canSkipPlanner && (
+              <button type="button" className="au-btn" onClick={() => onResume(run.runId, { skipPlanner: true })}>
+                跳过 Planner 直接执行
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="cl-session-body">
+          {hasThread && (
+            <div
+              className="cl-steer-thread cl-session-thread"
+              ref={steerThreadRef}
+              data-testid="collab-steer-thread"
+              onScroll={handleThreadScroll}
+            >
+              <div className="cl-session-thread-inner">
+                {messages.slice(-60).map((m) => (
+                  <div
+                    key={m.id}
+                    className="cl-steer-msg cl-session-msg"
+                    data-role={m.role}
+                    data-tone={m.role === "hub" && m.text.startsWith("🔔") ? "attention" : undefined}
+                    data-testid={`collab-steer-msg-${m.role}`}
+                  >
+                    <div className="cl-steer-role cl-session-msg-role">
+                      <span>{m.role === "user" ? "你" : "协同总控"}</span>
+                      {m.createdAt ? <span className="cl-msg-time">{formatClockHm(m.createdAt)}</span> : null}
+                    </div>
+                    {m.role === "hub" ? (
+                      <div className="cl-steer-text cl-md">
+                        <CollabMarkdown text={m.text} onJumpHeading={handleJumpHeading} />
+                      </div>
+                    ) : (
+                      <div className="cl-steer-text cl-user-plain">{m.text}</div>
+                    )}
+                  </div>
+                ))}
+                {followupBusy && (
+                  <div className="cl-steer-msg cl-session-msg" data-role="hub" data-testid="collab-steer-thinking">
+                    <div className="cl-steer-role cl-session-msg-role">协同总控</div>
+                    <div className="cl-thinking-inner">
+                      <span className="cl-typing-dots" aria-hidden="true">
+                        <span />
+                        <span />
+                        <span />
+                      </span>
+                      <span className="cl-steer-text cl-thinking-text">总控正在理解并安排子 Agent…</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+          {showJumpBottom && hasThread && (
+            <button
+              type="button"
+              className="cl-jump-bottom-btn"
+              data-testid="collab-jump-bottom-btn"
+              onClick={scrollThreadToBottomNow}
+            >
+              <ChevronDown size={13} />
+              回到底部
+            </button>
+          )}
+        </div>
+
+        {run.stage !== "cancelled" && (
+          <div className="cl-steer-box cl-session-composer" data-testid="collab-steer-box">
+            <div className="cl-composer-card">
+              <textarea
+                ref={steerInputRef}
+                className="cl-composer-input"
+                rows={2}
+                placeholder="对协同总入口说…"
+                value={followupDraft}
+                onChange={(e) => setFollowupDraft(e.target.value)}
+                onKeyDown={onFollowupKeyDown}
+                data-testid="collab-steer-input"
+              />
+              <div className="cl-composer-foot">
+                <span className="cl-composer-hint">
+                  {followupBusy
+                    ? "总控思考中（可先写下一句） · Enter 发送 · Shift+Enter 换行"
+                    : "Enter 发送 · Shift+Enter 换行"}
+                </span>
+                <button
+                  type="button"
+                  className="cl-composer-send-btn"
+                  onClick={() => void sendSteer()}
+                  disabled={followupBusy || !followupDraft.trim()}
+                  data-testid="collab-steer-send"
+                >
+                  <Send size={13} />
+                  {followupBusy ? "分析中…" : "发送"}
+                </button>
+              </div>
+            </div>
+            {followupError && (
+              <div className="cl-composer-error" role="alert" data-testid="collab-steer-error">
+                {followupError}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div
