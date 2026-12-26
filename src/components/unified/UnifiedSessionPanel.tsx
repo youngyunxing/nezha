@@ -312,16 +312,16 @@ export function UnifiedSessionPanel({
     // 先在右侧分拣「是否在对已有协同说话」：是则转给协同总控并把问答写进右侧时间线（在哪儿问就在哪儿回复）
     if (onCollabSteerSubmit) {
       setCollabSteerBusy(true);
+      // 发送即清空输入框（分拣与总控处理在后台异步进行）；若判定不是协同内容，直接把捕获的 text 传给普通 submit 派发
+      setDraft((prev) => (prev.trim() === text ? "" : prev));
       void onCollabSteerSubmit(text)
         .then((handled) => {
-          if (handled) {
-            setDraft((prev) => (prev.trim() === text ? "" : prev));
-          } else {
-            void submit();
+          if (!handled) {
+            void submit(text);
           }
         })
         .catch(() => {
-          void submit();
+          void submit(text);
         })
         .finally(() => setCollabSteerBusy(false));
       return;

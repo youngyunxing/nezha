@@ -145,14 +145,16 @@ export function CollabStatusBanner({
     if (!text || followupBusy || !onSubmitFollowUp) return;
     setFollowupBusy(true);
     setFollowupError(null);
+    // 发送即清空输入框（不阻塞在总控/模型回复上）；失败且用户未输入新内容时再退回草稿
+    setFollowupDraft("");
     try {
       const res = await onSubmitFollowUp(run.runId, text);
-      if (res.ok) {
-        setFollowupDraft("");
-      } else {
+      if (!res.ok) {
+        setFollowupDraft((prev) => (prev.trim() ? prev : text));
         setFollowupError(res.error ?? "发送失败，请稍后再试");
       }
     } catch (e) {
+      setFollowupDraft((prev) => (prev.trim() ? prev : text));
       setFollowupError(e instanceof Error ? e.message : String(e));
     } finally {
       setFollowupBusy(false);
@@ -164,11 +166,16 @@ export function CollabStatusBanner({
     if (!text || followupBusy || !onSteer) return;
     setFollowupBusy(true);
     setFollowupError(null);
+    // 发送瞬间立即清空输入框：总控裁决/下发在后台跑（你的话即时进入对话流与「总控分析中」气泡），失败再退回草稿
+    setFollowupDraft("");
     try {
       const res = await onSteer(run.runId, text);
-      if (res.ok) setFollowupDraft("");
-      else setFollowupError(res.error ?? "发送失败，请稍后再试");
+      if (!res.ok) {
+        setFollowupDraft((prev) => (prev.trim() ? prev : text));
+        setFollowupError(res.error ?? "发送失败，请稍后再试");
+      }
     } catch (err) {
+      setFollowupDraft((prev) => (prev.trim() ? prev : text));
       setFollowupError(err instanceof Error ? err.message : String(err));
     } finally {
       setFollowupBusy(false);

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useRef } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { CollabRunRecord, Project, Task } from "../types";
@@ -226,6 +226,83 @@ describe("协同入口在主区域「会话」里展示与交互，左侧列表�
     expect(hubs.length).toBe(2);
     expect(hubs[0].getAttribute("data-tone")).toBeNull();
     expect(hubs[1].getAttribute("data-tone")).toBe("attention");
+  });
+
+  test("协同总入口发送瞬间立即清空输入框（不等慢总控模型返回），且不清掉用户随后输入的新草稿", async () => {
+    let resolveSlow: ((v: { ok: boolean }) => void) | null = null;
+    const onSteer = vi.fn(
+      () =>
+        new Promise<{ ok: boolean }>((resolve) => {
+          resolveSlow = resolve;
+        }),
+    );
+    render(
+      <CollabStatusBanner
+        run={runA}
+        visible
+        sessionView
+        tasks={[mkTask("w1")]}
+        onClose={vi.fn()}
+        onJumpTask={vi.fn()}
+        onCancel={vi.fn()}
+        onResume={vi.fn()}
+        onFinishNow={vi.fn()}
+        onSteer={onSteer}
+      />,
+    );
+    const input = screen.getByTestId("collab-steer-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "封面改成白底" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    // 此刻 onSteer 的 Promise 仍 pending（总控还没裁决完），输入框必须已经立即清空
+    expect(onSteer).toHaveBeenCalledWith("run_a", "封面改成白底");
+    expect(input.value).toBe("");
+
+    // 用户在等待总控时又打了下一句 → 旧请求成功后不得清掉新输入的草稿
+    fireEvent.change(input, { target: { value: "顺便问下进度" } });
+    await act(async () => {
+      resolveSlow?.({ ok: true });
+      await Promise.resolve();
+    });
+    expect(input.value).toBe("顺便问下进度");
+  });
+
+  test("协同总入口发送失败（ok=false）时退回原草稿并显示错误；有更新草稿时不覆盖", async () => {
+    let call = 0;
+    const onSteer = vi.fn(async () => {
+      call += 1;
+      await new Promise((r) => setTimeout(r, 5));
+      return call === 1 ? { ok: false, error: "总控模型超时" } : { ok: false, error: "网络失败" };
+    });
+    render(
+      <CollabStatusBanner
+        run={runA}
+        visible
+        sessionView
+        tasks={[mkTask("w1")]}
+        onClose={vi.fn()}
+        onJumpTask={vi.fn()}
+        onCancel={vi.fn()}
+        onResume={vi.fn()}
+        onFinishNow={vi.fn()}
+        onSteer={onSteer}
+      />,
+    );
+    const input = screen.getByTestId("collab-steer-input") as HTMLTextAreaElement;
+
+    // 第一次失败且用户没打新字 → 草稿退回 + 错误提示
+    fireEvent.change(input, { target: { value: "帮我重发这条" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input.value).toBe("");
+    await waitFor(() => expect(input.value).toBe("帮我重发这条"));
+    expect(screen.getByTestId("collab-steer-error").textContent).toContain("总控模型超时");
+
+    // 第二次发送后用户在等待期间输入了新内容 → 失败提示照出但不覆盖用户新输入
+    fireEvent.change(input, { target: { value: "第二次发送" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "新草稿保护" } });
+    await waitFor(() => expect(screen.getByTestId("collab-steer-error").textContent).toContain("网络失败"));
+    expect(input.value).toBe("新草稿保护");
   });
 
   test("右侧显式协同前缀解析不抢桌面 /collab 新建协同指令；显式目标优先取当前打开的协同会话", () => {
