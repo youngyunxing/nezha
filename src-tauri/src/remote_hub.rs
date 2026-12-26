@@ -102,6 +102,20 @@ pub struct RemoteHubState {
     /// 给具体 (channel, chatKey) 推送过的权限审批记录：远程「允许/拒绝」只允许操作绑定的任务，绝不跨聊天/跨会话乱写
     #[serde(default)]
     pub perm_pushes: Vec<PermPushEntry>,
+    /// 每个 (channel, chatKey) 最近一次成功交互上下文（key 见 last_turn_key）：远程无按钮「连续追问 vs 新需求」自动判断依据
+    #[serde(default)]
+    pub last_turns: BTreeMap<String, RemoteLastTurn>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteLastTurn {
+    pub prompt: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub collab_run_id: Option<String>,
+    pub ts: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -235,7 +249,64 @@ pub(crate) fn pop_fifo_pending_for_task(pending: &mut Vec<PendingReply>, task_id
 
 /// 纯函数：仅在 prompt 真正下发到 PTY / resume 启动成功（`status == "sent"`）且带 taskId 时登记期望回复。
 /// `queued` 只是前端队列排队中，此时登记会把前一条正在跑的轮次回复错发给后排需求。
+fn last_turn_key(channel: &str, chat_key: &str) -> String {
+    format!("{channel}\n{chat_key}")
+}
+
+/// 纯函数：写入/滚动本聊天的最近一次任务会话交互（供下一条无按钮追问判关联；24h 清理、最多 500 聊天防膨胀）。
+pub(crate) fn record_task_turn_in(st: &mut RemoteHubState, channel: &str, chat_key: &str, prompt: &str, task_id: &str, now: i64) {
+    let p = prompt.trim();
+    if p.is_empty() || task_id.trim().is_empty() || channel.trim().is_empty() || chat_key.trim().is_empty() {
+        return;
+    }
+    st.last_turns.insert(
+        last_turn_key(channel, chat_key),
+        RemoteLastTurn {
+            prompt: truncate_chars(p, 500).0,
+            task_id: Some(task_id.trim().to_string()),
+            collab_run_id: None,
+            ts: now,
+        },
+    );
+    prune_last_turns(st, now);
+}
+
+/// 纯函数：写入本聊天的协同总控交互上下文（显式 `给协同说` 或自动分拣到协同追问后调用）。
+pub(crate) fn record_collab_turn_in(st: &mut RemoteHubState, channel: &str, chat_key: &str, prompt: &str, collab_run_id: Option<&str>, now: i64) {
+    let p = prompt.trim();
+    if p.is_empty() || channel.trim().is_empty() || chat_key.trim().is_empty() {
+        return;
+    }
+    st.last_turns.insert(
+        last_turn_key(channel, chat_key),
+        RemoteLastTurn {
+            prompt: truncate_chars(p, 500).0,
+            task_id: None,
+            collab_run_id: collab_run_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            ts: now,
+        },
+    );
+    prune_last_turns(st, now);
+}
+
+fn prune_last_turns(st: &mut RemoteHubState, now: i64) {
+    st.last_turns.retain(|_, v| now.saturating_sub(v.ts) <= 86_400_000);
+    if st.last_turns.len() >= 500 {
+        let mut by_ts: Vec<(String, i64)> = st.last_turns.iter().map(|(k, v)| (k.clone(), v.ts)).collect();
+        by_ts.sort_by_key(|(_, ts)| *ts);
+        let remove_n = by_ts.len().saturating_sub(499);
+        for (k, _) in by_ts.into_iter().take(remove_n) {
+            st.last_turns.remove(&k);
+        }
+    }
+}
+
 pub(crate) fn apply_report_to_state(st: &mut RemoteHubState, report: &RemoteExecutionReport, now: i64) -> Option<PendingReply> {
+    if report.status == "sent" || report.status == "queued" {
+        if let Some(tid) = report.target_task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            record_task_turn_in(st, &report.channel, &report.chat_key, &report.user_text, tid, now);
+        }
+    }
     if report.status != "sent" {
         return None;
     }
@@ -866,6 +937,7 @@ pub(crate) async fn handle_incoming(
                 "channel": channel,
                 "chatKey": chat_key,
             });
+            let _ = mutate_state(|st| record_collab_turn_in(st, channel, chat_key, &ins, None, chrono::Local::now().timestamp_millis()));
             if let Err(e) = app.emit("remote-hub:collab-steer", payload) {
                 let _ = send_remote_text(channel, chat_key, &format!("协同总入口暂时不可用（{}），请打开飞流桌面窗口后重试。", truncate_chars(&e.to_string(), 80).0)).await;
                 return;
@@ -904,9 +976,77 @@ pub(crate) async fn handle_incoming(
         format!("{}{}[{}]", route_base, ROUTE_IMAGE_HINT_PREFIX, all_image_paths.join(", "))
     };
 
-    // 4) 进入统一入口决策 dispatcher_decide
+    // 3.9) 无按钮远程连续追问：上一条若是协同总控对话且距今 ≤10 分钟，自动分拣本次是否为协同追问（是则直接续协同总控，无需再加前缀）
+    let now_ts = chrono::Local::now().timestamp_millis();
+    let last_turn = read_state().last_turns.get(&last_turn_key(channel, chat_key)).cloned();
+    if last_turn.as_ref().filter(|l| l.task_id.is_none() && now_ts.saturating_sub(l.ts) >= 0 && now_ts.saturating_sub(l.ts) <= 10 * 60_000).is_some() {
+        let clean_q = strip_route_image_hint(&route_prompt).trim().to_string();
+        let ask_text = if clean_q.is_empty() { user_text.trim().to_string() } else { clean_q };
+        if !ask_text.is_empty() {
+            let runs_list: Vec<crate::collab::CollabRunRecord> = crate::collab::store::runs_root()
+                .map(|dir| crate::collab::store::list_runs_in(&dir, 30))
+                .unwrap_or_default();
+            let cands: Vec<crate::collab::CollabClassifyCandidate> = runs_list
+                .iter()
+                .filter(|r| r.stage != "cancelled")
+                .take(5)
+                .map(|r| crate::collab::CollabClassifyCandidate {
+                    run_id: r.run_id.clone(),
+                    objective: r.objective.clone(),
+                    stage: r.stage.clone(),
+                    status_note: r.status_note.clone(),
+                })
+                .collect();
+            if !cands.is_empty() {
+                let first_pid = runs_list.iter().find(|r| r.run_id == cands[0].run_id).map(|r| r.project_id.clone());
+                let project_root = first_pid
+                    .and_then(|pid| crate::storage::load_projects().ok()?.into_iter().find(|p| p.id == pid).map(|p| p.path))
+                    .unwrap_or_default();
+                let classify_res = tokio::time::timeout(
+                    std::time::Duration::from_secs(22),
+                    crate::collab::collab_classify_input(ask_text.clone(), project_root, cands),
+                )
+                .await;
+                if let Ok(Ok(cls)) = classify_res {
+                    if cls.route == "steer" {
+                        if let Some(target_run_id) = cls.run_id {
+                            let _ = mutate_state(|st| record_collab_turn_in(st, channel, chat_key, user_text.trim(), Some(&target_run_id), now_ts));
+                            let req_cs = format!("cs_{}", uuid::Uuid::new_v4().simple());
+                            if app
+                                .emit(
+                                    "remote-hub:collab-steer",
+                                    json!({
+                                        "requestId": req_cs,
+                                        "instruction": user_text.trim(),
+                                        "channel": channel,
+                                        "chatKey": chat_key,
+                                        "targetRunId": target_run_id,
+                                    }),
+                                )
+                                .is_ok()
+                            {
+                                // 总控回复会由前端 dispatchRemoteCollabSteer 自动发回原聊天，不额外刷屏
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4) 进入统一入口决策 dispatcher_decide（附上本聊天上一次任务交互上下文，由路由模型判断关联续上一条还是新需求）
+    let followup_context = last_turn
+        .as_ref()
+        .filter(|l| l.task_id.is_some() && now_ts.saturating_sub(l.ts) >= 0 && now_ts.saturating_sub(l.ts) <= crate::dispatcher::sticky::FOLLOWUP_CONTEXT_WINDOW_MS)
+        .map(|l| crate::dispatcher::types::DispatchFollowupContext {
+            last_prompt: l.prompt.clone(),
+            last_task_id: l.task_id.clone(),
+            last_task_title: l.task_id.as_deref().map(|tid| resolve_task_label(tid, None)).unwrap_or_default(),
+            elapsed_ms: now_ts - l.ts,
+        });
     let req_id = uuid::Uuid::new_v4().to_string();
-    let req = DispatchRequest { request_id: Some(req_id.clone()), prompt: route_input, project_id_hint: project_hint, channel: Some(channel.to_string()) };
+    let req = DispatchRequest { request_id: Some(req_id.clone()), prompt: route_input, project_id_hint: project_hint, channel: Some(channel.to_string()), followup_context };
     let decided = crate::dispatcher::dispatcher_decide(app.clone(), req).await;
     let mut d = match decided {
         Ok(d) => d,
@@ -1536,7 +1676,29 @@ pub async fn remote_hub_notify_peers(text: String) -> Result<u32, String> {
 }
 
 #[tauri::command]
-pub async fn remote_hub_collab_steer_reply(channel: String, chat_key: String, text: String) -> Result<(), String> {
+pub async fn remote_hub_collab_steer_reply(
+    channel: String,
+    chat_key: String,
+    text: String,
+    run_id: Option<String>,
+    instruction: Option<String>,
+) -> Result<(), String> {
+    // 回填这次协同总控回执对应的 runId 到本聊天的 last_turn（供用户下一条不带前缀追问继续自动找到同一协同）
+    if let Some(rid) = run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let rid_owned = rid.to_string();
+        let ins_clean = instruction.as_deref().map(|s| truncate_chars(s.trim(), 500).0);
+        let now_ms = chrono::Local::now().timestamp_millis();
+        let _ = mutate_state(|st| {
+            if let Some(lt) = st.last_turns.get_mut(&last_turn_key(&channel, &chat_key)) {
+                let prompt_matches = ins_clean.as_ref().map(|c| c == &lt.prompt).unwrap_or(false);
+                let recent_collab_turn = lt.task_id.is_none() && now_ms.saturating_sub(lt.ts) < 600_000;
+                if prompt_matches || recent_collab_turn {
+                    lt.collab_run_id = Some(rid_owned);
+                    lt.task_id = None;
+                }
+            }
+        });
+    }
     let clean = truncate_chars(text.trim(), 3500).0;
     if clean.is_empty() {
         return Err("协同回执内容为空".to_string());
@@ -1579,6 +1741,49 @@ mod tests {
             kind: None,
             message: None,
         }
+    }
+
+    #[test]
+    fn last_turn_tracking_is_isolated_by_chat_and_updated_by_execution_reports() {
+        let mut st = RemoteHubState::default();
+        let now = 1_000_000i64;
+        // A 聊天发了任务 1；B 聊天发任务 2 不污染 A 的 last_turn
+        let mut rep_a = report("sent", Some("task-A"));
+        rep_a.chat_key = "chatA".into();
+        rep_a.user_text = "期权一级超跌会通知吗".into();
+        apply_report_to_state(&mut st, &rep_a, now);
+
+        let mut rep_b = report("sent", Some("task-B"));
+        rep_b.chat_key = "chatB".into();
+        rep_b.user_text = "B 的事".into();
+        apply_report_to_state(&mut st, &rep_b, now + 1000);
+
+        assert_eq!(st.last_turns.get(&last_turn_key("wechat", "chatA")).unwrap().task_id.as_deref(), Some("task-A"));
+        assert_eq!(st.last_turns.get(&last_turn_key("wechat", "chatB")).unwrap().task_id.as_deref(), Some("task-B"));
+
+        // queued 也滚动 last_turn（用户连续追问排进了同一任务）；failed 不更新
+        let mut rep_q = report("queued", Some("task-A"));
+        rep_q.chat_key = "chatA".into();
+        rep_q.user_text = "那二级呢？".into();
+        assert!(apply_report_to_state(&mut st, &rep_q, now + 2000).is_none());
+        assert_eq!(st.last_turns.get(&last_turn_key("wechat", "chatA")).unwrap().prompt, "那二级呢？");
+
+        let mut rep_fail = report("failed", Some("task-X"));
+        rep_fail.chat_key = "chatA".into();
+        apply_report_to_state(&mut st, &rep_fail, now + 3000);
+        assert_eq!(st.last_turns.get(&last_turn_key("wechat", "chatA")).unwrap().task_id.as_deref(), Some("task-A"));
+
+        // 协同总控记录覆盖 task_id（collab_run_id 由 reply command 回填）
+        record_collab_turn_in(&mut st, "wechat", "chatA", "先别发视频", None, now + 4000);
+        let clt = st.last_turns.get(&last_turn_key("wechat", "chatA")).unwrap();
+        assert_eq!(clt.task_id, None);
+        assert_eq!(clt.prompt, "先别发视频");
+
+        // 超过 24h 的历史条目在下一次新交互清理时自动清除
+        record_task_turn_in(&mut st, "wechat", "oldChat", "昨天的事", "task-old", now - 86_401_000);
+        assert!(st.last_turns.get(&last_turn_key("wechat", "oldChat")).is_some());
+        record_task_turn_in(&mut st, "wechat", "newChat", "现在的事", "task-new", now);
+        assert!(st.last_turns.get(&last_turn_key("wechat", "oldChat")).is_none());
     }
 
     #[test]

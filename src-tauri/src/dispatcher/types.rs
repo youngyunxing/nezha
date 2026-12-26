@@ -23,6 +23,22 @@ pub struct DispatchRequest {
     /// 来源渠道（"desktop" / "wechat" / "feishu"），缺省按桌面处理；用于路由审计遥测与远程默认落点项目
     #[serde(default)]
     pub channel: Option<String>,
+    /// 本聊天「上一条」上下文（由调用方按聊天隔离提供，仅窗口期内用于 LLM 判断承接上一条还是新话题）
+    #[serde(default)]
+    pub followup_context: Option<DispatchFollowupContext>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchFollowupContext {
+    #[serde(default)]
+    pub last_prompt: String,
+    #[serde(default)]
+    pub last_task_id: Option<String>,
+    #[serde(default)]
+    pub last_task_title: String,
+    #[serde(default)]
+    pub elapsed_ms: i64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

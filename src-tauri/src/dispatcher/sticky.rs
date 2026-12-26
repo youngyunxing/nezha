@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use super::audit::{RecentDispatch, RECENT_OK};
 
 pub(crate) const DEFAULT_STICKY_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// 远程聊天「上一条关联上下文」窗口：15 分钟（窗口内带追问由 LLM 判关联；超过窗口默认按新需求走原路由）
+pub(crate) const FOLLOWUP_CONTEXT_WINDOW_MS: i64 = 15 * 60 * 1000;
 
 fn normalize_short(text: &str) -> String {
     text.trim()
@@ -42,6 +44,24 @@ pub(crate) fn is_short_followup(
         return true;
     }
     false
+}
+
+/// 纯函数：明确的「继续干」动作指令（0ms 快路径用；刻意不含裸「好/OK/可以」，防把简单回执当成继续干活指令）。
+pub(crate) fn is_explicit_continue_prompt(prompt: &str) -> bool {
+    let raw_len = prompt.trim().chars().count();
+    if raw_len == 0 || raw_len > 30 {
+        return false;
+    }
+    let norm = normalize_short(prompt);
+    const EXACT: [&str; 19] = [
+        "继续", "继续吧", "接着", "接着做", "接着来", "接着干", "继续做", "继续做吧", "接着做吧",
+        "继续往下做", "往下做", "按你说的做", "按你说的来", "就这么办", "就这么做", "再来一次",
+        "再试一次", "再跑一次", "continue",
+    ];
+    if EXACT.contains(&norm.as_str()) {
+        return true;
+    }
+    norm.chars().count() <= 12 && norm.starts_with("继续")
 }
 
 /// 取最近一次**已成功执行**的派发目标（状态为 RECENT_OK、任务仍存在未删、非 cancelled 由调用方过滤）。
@@ -93,6 +113,18 @@ mod tests {
         assert!(is_short_followup("好的！", 300_000, now - 10_000, now));
         assert!(is_short_followup("OK", 300_000, now - 299_000, now));
         assert!(is_short_followup("继续改一下颜色", 300_000, now - 1000, now));
+    }
+
+    #[test]
+    fn explicit_continue_prompt_matches_action_words_only() {
+        assert!(is_explicit_continue_prompt("继续"));
+        assert!(is_explicit_continue_prompt("接着做吧！"));
+        assert!(is_explicit_continue_prompt("按你说的做"));
+        assert!(is_explicit_continue_prompt("继续改一下颜色"));
+        assert!(!is_explicit_continue_prompt("好的"));
+        assert!(!is_explicit_continue_prompt("ok"));
+        assert!(!is_explicit_continue_prompt("再帮我写一个新脚本"));
+        assert!(!is_explicit_continue_prompt(""));
     }
 
     #[test]

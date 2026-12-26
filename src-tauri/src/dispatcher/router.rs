@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::autonomy::store::truncate_chars;
 
 use super::index::{sanitize_snippet, ScoredCard};
-use super::types::VALID_ACTIONS;
+use super::types::{DispatchFollowupContext, VALID_ACTIONS};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LlmRouteOut {
@@ -45,6 +45,7 @@ pub(crate) fn build_router_prompt(
     candidates: &[ScoredCard],
     projects: &[(String, String)],
     context_project_id: Option<&str>,
+    followup: Option<&DispatchFollowupContext>,
 ) -> String {
     let (input_short, _) = truncate_chars(user_input, 2000);
     let mut prompt = String::from(
@@ -104,6 +105,18 @@ pub(crate) fn build_router_prompt(
         }
         budget_left -= line.len();
         prompt.push_str(&line);
+    }
+    if let Some(f) = followup.filter(|f| !f.last_prompt.trim().is_empty()) {
+        let mins = (f.elapsed_ms.max(0) / 60_000).max(1);
+        let lp = sanitize_snippet(&f.last_prompt, 160);
+        prompt.push_str(&format!("\n【本聊天上一条上下文（仅用于判断是否承接上一条）】\n- 用户上一条输入：「{lp}」（约 {mins} 分钟前）\n"));
+        if let Some(ltid) = f.last_task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let lt = sanitize_snippet(&f.last_task_title, 40);
+            prompt.push_str(&format!("- 上一条目标会话：「{lt}」，taskId={ltid}\n"));
+            prompt.push_str(
+                "关联判断规则：若【用户本次需求】是对上面上一条的**追问、补充、修改意见、解释要求或继续**（哪怕很短、带指代如「那个」「那…呢」「为什么」「改成…」「再…」），且属于同一件事：请选 continue_active 或 resume_inactive（按该会话 processAlive），taskId 用上面的上一条 taskId，confidence 给 0.92~0.98；若【用户本次需求】是**新话题、独立新需求、明确指定别的会话/项目/新建**，或与上一条**没有实质关联**：不要勉强粘上一条，正常选择其他目标或 create_new。\n",
+            );
+        }
     }
     prompt.push_str(&format!("\n【用户本次需求】\n{input_short}\n"));
     prompt
@@ -246,12 +259,30 @@ mod tests {
     #[test]
     fn router_prompt_contains_candidates_status_and_budgeted_input() {
         let projects = vec![("p1".to_string(), "nezha".to_string())];
-        let prompt = build_router_prompt(&"需求内容".repeat(2000), &scored(), &projects, Some("p1"));
+        let prompt = build_router_prompt(&"需求内容".repeat(2000), &scored(), &projects, Some("p1"), None);
         assert!(prompt.contains("用户当前正在项目「nezha」"));
         assert!(prompt.contains("taskId=t-login") && prompt.contains("taskId=t-backtest"));
         assert!(prompt.contains("状态=idle") && prompt.contains("processAlive=true"));
         assert!(prompt.contains("p1：nezha"));
         assert!(prompt.chars().count() < 14000, "prompt bounded under budget, got {}", prompt.chars().count());
+    }
+
+    #[test]
+    fn router_prompt_followup_block_appears_only_with_context_and_states_both_rules() {
+        let projects = vec![("p1".to_string(), "JQuanStrategy".to_string())];
+        let none_p = build_router_prompt("那二级呢", &scored(), &projects, Some("p1"), None);
+        assert!(!none_p.contains("本聊天上一条上下文"));
+
+        let fc = DispatchFollowupContext {
+            last_prompt: "期权一级超跌会发飞书通知吗".into(),
+            last_task_id: Some("t-login".into()),
+            last_task_title: "期权辅助面板".into(),
+            elapsed_ms: 120_000,
+        };
+        let p = build_router_prompt("那二级超跌呢？", &scored(), &projects, Some("p1"), Some(&fc));
+        assert!(p.contains("本聊天上一条上下文") && p.contains("期权一级超跌会发飞书通知吗"));
+        assert!(p.contains("taskId=t-login") && p.contains("上一条目标会话"));
+        assert!(p.contains("没有实质关联") && p.contains("create_new"));
     }
 
     #[test]
@@ -275,7 +306,7 @@ mod tests {
             })
             .collect();
         let projects = vec![("p1".to_string(), "JQuanStrategy".to_string())];
-        let p = build_router_prompt("接着改二级超跌提醒", &many, &projects, Some("p1"));
+        let p = build_router_prompt("接着改二级超跌提醒", &many, &projects, Some("p1"), None);
         assert!(p.contains("taskId=task-0") && p.contains("taskId=task-7"));
         assert!(!p.contains("taskId=task-8"), "prompt 不应塞入第 9 个候选");
         assert!(!p.contains("意图丙"), "每条候选最多带 2 条意图");

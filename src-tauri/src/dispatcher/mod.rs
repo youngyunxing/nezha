@@ -32,7 +32,7 @@ use self::index::{
 };
 use self::policy::{decide_direct_new, decide_direct_target, gate_llm, trusted_paths_from_claude_json, GateParams};
 use self::router::{build_router_prompt, parse_llm_route_json, route_schema};
-use self::types::{DispatchRequest, RouteDecision, VALID_ACTIONS};
+use self::types::{DispatchFollowupContext, DispatchRequest, RouteDecision, VALID_ACTIONS};
 
 const MAX_ROUTER_CARDS: usize = 20;
 const COARSE_READ_LIMIT: usize = 30;
@@ -291,6 +291,50 @@ pub async fn dispatcher_decide(
         }
     }
 
+    // 本聊天「上一条」关联上下文（由 remote_hub 按 channel+chatKey 隔离传入）：显式 /new、分叉、#会话 指令时不启用
+    let followup: Option<DispatchFollowupContext> = if explicit.force_new || explicit.force_fork || explicit.session_hint.is_some() {
+        None
+    } else {
+        request.followup_context.clone().and_then(|mut f| {
+            if f.last_prompt.trim().is_empty() || f.elapsed_ms < 0 || f.elapsed_ms > sticky::FOLLOWUP_CONTEXT_WINDOW_MS {
+                return None;
+            }
+            // last_task_id 必须在有效候选卡内（未删除、非 cancelled 由 light_cards 保证）
+            if let Some(tid) = f.last_task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !light_cards.iter().any(|c| c.task_id == tid) {
+                    f.last_task_id = None;
+                } else if f.last_task_title.trim().is_empty() {
+                    if let Some(c) = light_cards.iter().find(|c| c.task_id == tid) {
+                        f.last_task_title = c.title.clone();
+                    }
+                }
+            }
+            Some(f)
+        })
+    };
+
+    // 确保上一条目标会话一定在送给 LLM 的前 8 个候选中（短代词「那…呢」字面上召不回长标题也能被看到）
+    if let Some(ftid) = followup.as_ref().and_then(|f| f.last_task_id.as_deref()) {
+        if !scored.iter().any(|sc| sc.card.task_id == ftid) {
+            if let Some(lc) = light_cards.iter().find(|c| c.task_id == ftid).cloned() {
+                scored.insert(
+                    0,
+                    ScoredCard { card: lc, score: 99.0, reason: "本聊天上一条目标会话".to_string() },
+                );
+            }
+        }
+    }
+
+    // 0ms 明确继续指令快路径：目标不在 input_required 时直接沿用本聊天上一条会话（不经 LLM、不弹确认）
+    let followup_fast_target: Option<String> = followup
+        .as_ref()
+        .and_then(|f| f.last_task_id.as_deref())
+        .filter(|tid| {
+            let status_ok = light_cards.iter().find(|c| &c.task_id == tid).map(|c| c.status.as_str()) != Some("input_required");
+            status_ok && sticky::is_explicit_continue_prompt(&prompt_trim)
+        })
+        .map(str::to_string);
+
     let params = GateParams {
         explicit: &explicit,
         explicit_project_id: explicit_project_id.clone(),
@@ -326,6 +370,18 @@ pub async fn dispatcher_decide(
             decide_direct_target(&request_id, fork_tid.as_deref(), 1.0, "显式请求分叉会话", &params),
             None,
             Some("slash"),
+        )
+    } else if let Some(ftid) = followup_fast_target.as_deref() {
+        (
+            decide_direct_target(
+                &request_id,
+                Some(ftid),
+                1.0,
+                "本聊天 15 分钟内明确继续指令，沿用上一条会话",
+                &params,
+            ),
+            None,
+            Some("followup_sticky"),
         )
     } else if let Some(stid) = sticky_tid.as_deref() {
         (
@@ -370,7 +426,7 @@ pub async fn dispatcher_decide(
             from_llm_router = true;
             let (d, rm) = run_llm_router(
                 &request_id, &prompt_trim, &scored, &projects_id_name, &project_id_to_path,
-                &data.models_file, &known_project_ids, &params,
+                &data.models_file, &known_project_ids, &params, followup.as_ref(),
             )
             .await;
             (d, rm, Some("mention"))
@@ -403,7 +459,7 @@ pub async fn dispatcher_decide(
         from_llm_router = true;
         let (d, rm) = run_llm_router(
             &request_id, &prompt_trim, &scored, &projects_id_name, &project_id_to_path,
-            &data.models_file, &known_project_ids, &params,
+            &data.models_file, &known_project_ids, &params, followup.as_ref(),
         )
         .await;
         (d, rm, explicit_project_id.as_ref().map(|_| "mention"))
@@ -510,6 +566,7 @@ async fn run_llm_router(
     models_file: &crate::model_provider::ModelsFile,
     known_project_ids: &HashSet<String>,
     params: &GateParams<'_>,
+    followup: Option<&DispatchFollowupContext>,
 ) -> (RouteDecision, Option<String>) {
     let router_profile = resolve_profile_for_role(&models_file.policy, "router", &models_file.profiles, None);
     let router_cli_model = router_profile.as_ref().and_then(model_cli_arg);
@@ -526,6 +583,7 @@ async fn run_llm_router(
         scored,
         projects_id_name,
         params.context_project_id.as_deref(),
+        followup,
     );
     let out = run_headless_assist(HeadlessAssistOpts {
         agent: "claude".to_string(),
@@ -864,7 +922,7 @@ mod tests {
             "去量化策略研究项目新建个任务，写一个统计各行业股息率的全新脚本",
         ];
         for text in probes {
-            let p = build_router_prompt(text, &scored, &projects, params.context_project_id.as_deref());
+            let p = build_router_prompt(text, &scored, &projects, params.context_project_id.as_deref(), None);
             let models_file = load_models_internal();
             let rp = resolve_profile_for_role(&models_file.policy, "router", &models_file.profiles, None);
             let model_arg = rp.as_ref().and_then(model_cli_arg);

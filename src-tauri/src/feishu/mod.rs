@@ -763,6 +763,7 @@ async fn process_inbound_message(app: AppHandle, m: model::InboundMessage) {
         prompt: m.text.clone(),
         project_id_hint: None,
         channel: Some("feishu".to_string()),
+        followup_context: None,
     };
     match crate::dispatcher::dispatcher_decide(app.clone(), req).await {
         Ok(mut d) => {
