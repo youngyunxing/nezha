@@ -105,13 +105,49 @@ export async function loadTreeNodes(
   return changed ? nextNodes : previousNodes;
 }
 
+/** 用某个根目录的最新一层 entries 生成根子节点列表，尽量保留同名已加载节点的展开/子树状态。 */
+export function buildDirNodesFromEntries(entries: FsEntry[], previousNodes: TreeNode[]): TreeNode[] {
+  const prevByPath = new Map(previousNodes.map((n) => [n.path, n]));
+  return entries.map((entry) => {
+    const prev = prevByPath.get(entry.path);
+    return {
+      ...entry,
+      expanded: entry.is_dir ? (prev?.expanded ?? false) : false,
+      children: entry.is_dir ? (prev?.children ?? null) : null,
+    };
+  });
+}
+
 /**
- * 把某个目录的最新 entries 合并进它当前的子节点列表(仅这一层)。
- * 与 loadTreeNodes 不同,不递归重拉已展开的子目录——事件驱动模式下每个展开
- * 目录都有自己的 watch,深层变更会触发各自的 fs-changed。
- * 拆成同步函数是为了能放进 setNodes 的函数式更新里,基于**最新** state 合并,
- * 避免 async 快照覆盖用户在 await 期间的展开/折叠操作(issue #194 同款竞态)。
+ * 一次性原子把 entriesByDir 中的目录都设为已展开并挂上新加载的 children（纯函数，递归任意深度）：
+ * 用于会话自动定位时整条祖先链一次展开，避免逐层 handleToggle 的异步时序竞态。未在 map 里的已展开目录保留原状。
  */
+export function applyExpandedDirs(
+  nodes: TreeNode[],
+  entriesByDir: Map<string, FsEntry[]>,
+): TreeNode[] {
+  const applyDir = (node: TreeNode): TreeNode => {
+    if (node.is_dir && entriesByDir.has(node.path)) {
+      const entries = entriesByDir.get(node.path)!;
+      const prevChildren = node.children ?? [];
+      const prevByPath = new Map(prevChildren.map((c) => [c.path, c]));
+      const children = entries.map((entry) => {
+        const prev = prevByPath.get(entry.path);
+        const base: TreeNode = prev
+          ? { ...entry, expanded: prev.expanded, children: prev.children }
+          : { ...entry, expanded: false, children: null };
+        return applyDir(base);
+      });
+      return { ...node, expanded: true, children };
+    }
+    if (node.is_dir && node.expanded && node.children) {
+      return { ...node, children: node.children.map(applyDir) };
+    }
+    return node;
+  };
+  return nodes.map(applyDir);
+}
+
 export function mergeDirLevel(entries: FsEntry[], previousNodes: TreeNode[]): TreeNode[] {
   const previousByPath = new Map(previousNodes.map((node) => [node.path, node]));
   let changed = entries.length !== previousNodes.length;

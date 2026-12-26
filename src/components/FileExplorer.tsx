@@ -31,6 +31,8 @@ import {
   type TreeNode,
 } from "./file-explorer/types";
 import {
+  applyExpandedDirs,
+  buildDirNodesFromEntries,
   collectWatchTargets,
   findNode,
   flattenVisible,
@@ -41,6 +43,17 @@ import {
   pathSeparator,
   updateNode,
 } from "./file-explorer/treeUtils";
+import {
+  baseNameOf,
+  chooseBrowseRootAfterFiles,
+  computeLocatePlan,
+  initialBrowseRootForTask,
+  isAbsoluteFsPath,
+  normalizeFsPath,
+  relativePathWithin,
+  type SessionFileLocateContext,
+  type SessionLocatePlan,
+} from "./file-explorer/locateUtils";
 
 function setIconButtonHoverStyle(element: HTMLElement, hovering: boolean) {
   element.style.color = hovering ? "var(--text-primary)" : "var(--text-hint)";
@@ -53,13 +66,20 @@ export function FileExplorer({
   onFileSelect,
   active = true,
   width = 240,
+  sessionContext = null,
 }: {
   projectPath: string;
   projectName: string;
   onFileSelect: (path: string, name: string) => void;
   active?: boolean;
   width?: number;
+  sessionContext?: SessionFileLocateContext | null;
 }) {
+  const [browseRoot, setBrowseRoot] = useState<string>(() => initialBrowseRootForTask(sessionContext, projectPath));
+  const [locateFiles, setLocateFiles] = useState<string[]>([]);
+  const [locateNote, setLocateNote] = useState<string | null>(null);
+  const [pendingScrollPath, setPendingScrollPath] = useState<string | null>(null);
+  const locateSeqRef = useRef(0);
   const { t } = useI18n();
   const [nodes, setNodes] = useState<TreeNode[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
@@ -118,12 +138,12 @@ export function FileExplorer({
       setCtxMenu({
         x: e.clientX,
         y: e.clientY,
-        path: projectPath,
+        path: browseRoot,
         isDir: true,
         isRoot: true,
       });
     },
-    [projectPath],
+    [browseRoot],
   );
 
   const closeCtxMenu = useCallback(() => setCtxMenu(null), []);
@@ -135,13 +155,13 @@ export function FileExplorer({
       setCtxMenu(null);
 
       try {
-        await invoke("open_in_system_file_manager", { path, projectPath });
+        await invoke("open_in_system_file_manager", { path, projectPath: browseRoot });
       } catch (error) {
         console.error("Failed to open file in system folder", error);
         showToast(t("file.failedOpenSystemFolder", { error: String(error) }));
       }
     },
-    [projectPath, showToast, t],
+    [browseRoot, showToast, t],
   );
 
   const copyPath = useCallback(async (event: React.MouseEvent, path: string, withAt: boolean) => {
@@ -174,12 +194,14 @@ export function FileExplorer({
   }, [nodes]);
 
   // 文件名 + 类型两个条件都空时不算搜索，面板照常显示文件树。
-  const search = useFileSearch(projectPath, (result) => onFileSelect(result.path, result.name));
+  const search = useFileSearch(browseRoot, (result) => onFileSelect(result.path, result.name));
+  const clearSearchRef = useRef(search.clear);
+  clearSearchRef.current = search.clear;
 
   const readEntries = useCallback(
     (path: string) =>
-      safeInvoke<FsEntry[]>("read_dir_entries", { path, projectPath }),
-    [projectPath, safeInvoke],
+      safeInvoke<FsEntry[]>("read_dir_entries", { path, projectPath: browseRoot }),
+    [browseRoot, safeInvoke],
   );
 
   const refresh = useCallback(
@@ -189,7 +211,7 @@ export function FileExplorer({
       if (showLoading) setLoading(true);
 
       try {
-        const nextNodes = await loadTreeNodes(projectPath, nodesRef.current, readEntries);
+        const nextNodes = await loadTreeNodes(browseRoot, nodesRef.current, readEntries);
         if (nextNodes === null || refreshId !== refreshIdRef.current) return;
         if (nextNodes !== nodesRef.current) {
           setNodes(nextNodes);
@@ -201,7 +223,7 @@ export function FileExplorer({
         }
       }
     },
-    [isCancelled, projectPath, readEntries],
+    [isCancelled, browseRoot, readEntries],
   );
 
   /**
@@ -213,7 +235,7 @@ export function FileExplorer({
       // 事件目录可能已经不在树里(刚被删除,或该层从未加载过):向上回退到最近的
       // 已存在层级整层重拉,而不是空跑一次读目录。
       let target = dirPath;
-      while (target !== projectPath && !findNode(nodesRef.current, target)) {
+      while (target !== browseRoot && !findNode(nodesRef.current, target)) {
         const parent = parentPathOf(target);
         if (parent === target) return;
         target = parent;
@@ -221,7 +243,7 @@ export function FileExplorer({
       try {
         const entries = await readEntries(target);
         if (entries === null || isCancelled()) return;
-        if (target === projectPath) {
+        if (target === browseRoot) {
           setNodes((prev) => mergeDirLevel(entries, prev));
           return;
         }
@@ -236,24 +258,144 @@ export function FileExplorer({
         // 目录可能刚被删除;父目录的 fs-changed 会把它从树里移除。
       }
     },
-    [isCancelled, projectPath, readEntries],
+    [isCancelled, browseRoot, readEntries],
   );
 
   useEffect(() => {
     if (!active) return;
     void refresh(true);
-  }, [active, projectPath, refresh]);
+  }, [active, browseRoot, refresh]);
+
+  // 切到「文件」面板（本组件重新 mount）或切换当前会话时：自动定位到该会话的工作目录与修改文件所在目录。
+  // 只在本 effect 触发时定位一次；同一会话内用户手动在树里浏览/折叠不会被打断，也绝不自动打开文件顶掉会话。
+  useEffect(() => {
+    if (!active) return;
+    if (!sessionContext) {
+      setBrowseRoot(normalizeFsPath(projectPath));
+      setLocateFiles([]);
+      setLocateNote(null);
+      setSelectedPath(null);
+      return;
+    }
+
+    const seq = ++locateSeqRef.current;
+    const isStale = () => seq !== locateSeqRef.current;
+    const projectRootNorm = normalizeFsPath(projectPath);
+    setLocateFiles([]);
+    setSelectedPath(null);
+    setLocateNote("正在定位当前会话目录…");
+    setPendingScrollPath(null);
+    clearSearchRef.current();
+
+    const readDirForRoot = async (dir: string, root: string): Promise<FsEntry[] | null> => {
+      try {
+        return await invoke<FsEntry[]>("read_dir_entries", { path: dir, projectPath: root });
+      } catch {
+        return null;
+      }
+    };
+
+    const fetchSessionFiles = async (): Promise<string[]> => {
+      if (!sessionContext.sessionPath) return [];
+      try {
+        const res = await invoke<string[]>("session_modified_files", {
+          sessionPath: sessionContext.sessionPath,
+          sessionCwd: sessionContext.workDir || null,
+          projectPath,
+        });
+        return Array.isArray(res) ? res : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const buildPlanForRoot = async (root: string, sessionFiles: string[]): Promise<SessionLocatePlan> => {
+      let plan = computeLocatePlan(root, sessionFiles);
+      if (plan.modifiedFiles.length === 0) {
+        // 会话 JSONL 未找到写文件记录（例如纯终端会话或用 bash 写文件）时，兜底读该目录的 git 未提交改动
+        try {
+          const gs = await invoke<Array<{ path: string }>>("git_status", { projectPath: root });
+          const abs = (gs ?? []).map((c) =>
+            isAbsoluteFsPath(c.path) ? c.path : joinPath(root, c.path),
+          );
+          plan = computeLocatePlan(root, abs);
+        } catch {
+          // 非 git 目录或无改动就定位到会话工作目录本身
+        }
+      }
+      return plan;
+    };
+
+    const loadRootTree = async (root: string, plan: SessionLocatePlan) => {
+      const entriesByDir = new Map<string, FsEntry[]>();
+      const rootEntries = await readDirForRoot(root, root);
+      if (rootEntries !== null) entriesByDir.set(root, rootEntries);
+      await Promise.all(
+        plan.expandDirs.map(async (dir) => {
+          const entries = await readDirForRoot(dir, root);
+          if (entries !== null) entriesByDir.set(dir, entries);
+        }),
+      );
+      return { rootEntries, entriesByDir };
+    };
+
+    void (async () => {
+      const sessionFiles = await fetchSessionFiles();
+      if (isStale()) return;
+      let root = chooseBrowseRootAfterFiles(sessionContext, projectRootNorm, sessionFiles);
+      let plan = await buildPlanForRoot(root, sessionFiles);
+      if (isStale()) return;
+      let tree = await loadRootTree(root, plan);
+
+      // worktree 目录已被清理/合并删除导致读不到根目录时，回退项目根目录再定位一次
+      if (tree.rootEntries === null && root !== projectRootNorm) {
+        root = projectRootNorm;
+        plan = await buildPlanForRoot(root, sessionFiles);
+        if (isStale()) return;
+        tree = await loadRootTree(root, plan);
+      }
+      if (isStale()) return;
+
+      setBrowseRoot(root);
+      if (tree.rootEntries !== null) {
+        refreshIdRef.current += 1; // 让常规 refresh 的过期响应作废，不覆盖刚展开的自动定位结构
+        const entriesByDir = tree.entriesByDir;
+        const rootEntries = tree.rootEntries;
+        setNodes((prev) =>
+          applyExpandedDirs(buildDirNodesFromEntries(rootEntries, prev), entriesByDir),
+        );
+      }
+      setLoading(false);
+      setSelectedPath(plan.highlightPath);
+      setLocateFiles(plan.modifiedFiles);
+      setLocateNote(
+        plan.highlightPath
+          ? `已定位会话改动位置（共 ${plan.modifiedFiles.length} 个文件），点下方文件名可直接查看`
+          : "已定位到会话工作目录（暂未检测到已修改文件）",
+      );
+      if (plan.highlightPath) {
+        setPendingScrollPath(plan.highlightPath);
+      } else {
+        if (scrollRef.current) scrollRef.current.scrollTop = 0;
+        setScrollTop(0);
+      }
+    })();
+
+    return () => {
+      locateSeqRef.current += 1;
+    };
+  }, [sessionContext, projectPath, active]);
 
   // 把 watch 集合同步为「项目根 + 可见的已展开目录」:展开即挂 watch,折叠/
   // 删除/面板隐藏即摘除。后端按引用计数容忍多实例重复注册。
   useEffect(() => {
-    const targets = active ? collectWatchTargets(nodes, projectPath) : new Set<string>();
+    const targets = active ? collectWatchTargets(nodes, browseRoot) : new Set<string>();
     const watched = watchedRef.current;
     const pending = pendingWatchRef.current;
     for (const dir of targets) {
       if (watched.has(dir)) continue;
       watched.add(dir);
-      const request = invoke<boolean>("watch_dir", { path: dir, projectPath })
+      const request = invoke<boolean>("watch_dir", { path: dir, projectPath: browseRoot })
         .then((ok) => {
           if (!ok && watchedRef.current.has(dir)) setWatcherFailed(true);
         })
@@ -272,7 +414,7 @@ export function FileExplorer({
       const inflight = pending.get(dir) ?? Promise.resolve();
       void inflight.then(() => invoke("unwatch_dir", { path: dir })).catch(() => {});
     }
-  }, [active, nodes, projectPath]);
+  }, [active, nodes, browseRoot]);
 
   // 卸载时摘除全部 watch,避免后端残留引用计数。
   useEffect(() => {
@@ -335,8 +477,55 @@ export function FileExplorer({
   }, []);
 
   const flat = useMemo(
-    () => flattenVisible(nodes, projectPath, creating),
-    [nodes, projectPath, creating],
+    () => flattenVisible(nodes, browseRoot, creating),
+    [nodes, browseRoot, creating],
+  );
+
+  // 定位目标渲染进 flat 列表后滚动到可视区域（只滚树，不打开文件、不打断主区会话）
+  useEffect(() => {
+    if (!pendingScrollPath) return;
+    const idx = flat.findIndex((r) => r.kind === "node" && r.node.path === pendingScrollPath);
+    const el = scrollRef.current;
+    if (el && idx >= 0) {
+      const nextTop = Math.max(0, idx * ROW_HEIGHT - Math.max(32, el.clientHeight / 3));
+      el.scrollTop = nextTop;
+      setScrollTop(nextTop);
+    }
+    setPendingScrollPath(null);
+  }, [pendingScrollPath, flat]);
+
+  // 点顶部改动文件芯片：展开它的祖先目录、在树里滚动到它，并在主区打开该文件
+  const handleLocateChipClick = useCallback(
+    (filePath: string) => {
+      setSelectedPath(filePath);
+      onFileSelect(filePath, baseNameOf(filePath));
+      void (async () => {
+        const plan = computeLocatePlan(browseRoot, [filePath]);
+        if (!plan.highlightPath) return;
+        const missingDirs = plan.expandDirs.filter(
+          (d) => !findNode(nodesRef.current, d)?.expanded,
+        );
+        const entriesByDir = new Map<string, FsEntry[]>();
+        await Promise.all(
+          missingDirs.map(async (dir) => {
+            try {
+              const entries = await invoke<FsEntry[]>("read_dir_entries", {
+                path: dir,
+                projectPath: browseRoot,
+              });
+              entriesByDir.set(dir, entries);
+            } catch {
+              // 目录可能刚被删；忽略该层即可
+            }
+          }),
+        );
+        if (entriesByDir.size > 0) {
+          setNodes((prev) => applyExpandedDirs(prev, entriesByDir));
+        }
+        setPendingScrollPath(filePath);
+      })();
+    },
+    [browseRoot, onFileSelect],
   );
 
   // The create-input row is rendered outside the virtualized slice (see render block) so its
@@ -521,13 +710,13 @@ export function FileExplorer({
 
   const ensureExpanded = useCallback(
     (dirPath: string) => {
-      if (dirPath === projectPath) return;
+      if (dirPath === browseRoot) return;
       const current = findNode(nodesRef.current, dirPath);
       if (!current?.expanded) {
         handleToggle(dirPath);
       }
     },
-    [handleToggle, projectPath],
+    [handleToggle, browseRoot],
   );
 
   const startCreate = useCallback(
@@ -535,7 +724,7 @@ export function FileExplorer({
       if (!ctxMenu) return;
       let parentPath: string;
       if (ctxMenu.isRoot) {
-        parentPath = projectPath;
+        parentPath = browseRoot;
       } else if (ctxMenu.isDir) {
         parentPath = ctxMenu.path;
         ensureExpanded(parentPath);
@@ -546,7 +735,7 @@ export function FileExplorer({
       setCreatingValue("");
       setCreating({ parentPath, kind });
     },
-    [ctxMenu, ensureExpanded, projectPath],
+    [ctxMenu, ensureExpanded, browseRoot],
   );
 
   const cancelCreate = useCallback(() => {
@@ -572,14 +761,14 @@ export function FileExplorer({
     const parentPath = creating.parentPath;
     try {
       if (kind === "file") {
-        await safeInvoke("create_file", { path: fullPath, projectPath });
+        await safeInvoke("create_file", { path: fullPath, projectPath: browseRoot });
       } else {
-        await safeInvoke("create_directory", { path: fullPath, projectPath });
+        await safeInvoke("create_directory", { path: fullPath, projectPath: browseRoot });
       }
       if (isCancelled()) return;
       setCreating(null);
       setCreatingValue("");
-      if (parentPath !== projectPath) {
+      if (parentPath !== browseRoot) {
         ensureExpanded(parentPath);
       }
       await refresh();
@@ -602,7 +791,7 @@ export function FileExplorer({
     ensureExpanded,
     isCancelled,
     onFileSelect,
-    projectPath,
+    browseRoot,
     refresh,
     safeInvoke,
     showToast,
@@ -649,7 +838,7 @@ export function FileExplorer({
 
     deleteInFlightRef.current = true;
     try {
-      await safeInvoke("delete_path", { path: targetPath, projectPath });
+      await safeInvoke("delete_path", { path: targetPath, projectPath: browseRoot });
       if (isCancelled()) return;
       const sep = pathSeparator(targetPath);
       const descendantPrefix = targetPath + sep;
@@ -667,7 +856,7 @@ export function FileExplorer({
     } finally {
       deleteInFlightRef.current = false;
     }
-  }, [ctxMenu, isCancelled, projectPath, refresh, safeInvoke, showToast, t]);
+  }, [ctxMenu, isCancelled, browseRoot, refresh, safeInvoke, showToast, t]);
 
   return (
     <div style={{ ...s.fileExplorerRoot, width }}>
@@ -729,8 +918,57 @@ export function FileExplorer({
         {/* Project root label */}
         <div style={s.fileExplorerRootLabel}>
           <span style={s.fileExplorerRootIcon} />
-          {projectName}
+          {browseRoot !== normalizeFsPath(projectPath) ? `${projectName} · ${baseNameOf(browseRoot)}` : projectName}
         </div>
+        {sessionContext && (locateNote || browseRoot !== normalizeFsPath(projectPath) || locateFiles.length > 0) && (
+          <div className="file-session-locate-box" data-testid="file-session-locate-box">
+            <div className="file-session-locate-row">
+              <span className="file-session-locate-note" title={`${browseRoot}${locateNote ? ` · ${locateNote}` : ""}`}>
+                {locateNote ?? "当前会话目录"}
+              </span>
+              {browseRoot !== normalizeFsPath(projectPath) && (
+                <button
+                  type="button"
+                  className="file-session-locate-root-btn"
+                  data-testid="file-locate-project-root-btn"
+                  onClick={() => {
+                    refreshIdRef.current += 1;
+                    setBrowseRoot(normalizeFsPath(projectPath));
+                    setSelectedPath(null);
+                    setPendingScrollPath(null);
+                    setLocateNote("已切回项目根目录");
+                    setScrollTop(0);
+                    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+                  }}
+                >
+                  项目根目录
+                </button>
+              )}
+            </div>
+            {locateFiles.length > 0 && (
+              <div className="file-session-chip-row">
+                {locateFiles.slice(0, 5).map((fp) => (
+                  <button
+                    key={fp}
+                    type="button"
+                    className="file-session-chip"
+                    data-testid="session-changed-file-chip"
+                    data-path={fp}
+                    title={`定位并查看该会话修改的文件：${fp}`}
+                    onClick={() => handleLocateChipClick(fp)}
+                  >
+                    {relativePathWithin(browseRoot, fp)}
+                  </button>
+                ))}
+                {locateFiles.length > 5 && (
+                  <span className="file-session-chip-more" data-testid="session-changed-file-more">
+                    +{locateFiles.length - 5}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         {/* Tree */}
         <div
           ref={scrollRef}

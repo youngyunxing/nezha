@@ -119,6 +119,149 @@ pub fn session_file_size(path: String) -> u64 {
     std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
 }
 
+/// 提取该会话写入/编辑过的文件绝对路径（去重、最近修改排最前；排除 Read/Bash 等非写入工具与失败调用）。
+/// 用于切到「文件」面板时自动定位当前会话改动的文件夹与文件。
+/// 单独走流式解析而不复用 extract_task_facts：后者只保留前 500 条工具调用且把路径截断到 300 字符，
+/// 长会话后半程的改动会漏掉。读取放到阻塞线程池，避免大 JSONL 卡住 UI 主线程。
+#[tauri::command]
+pub async fn session_modified_files(
+    session_path: String,
+    session_cwd: Option<String>,
+    project_path: String,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let cwd = session_cwd.unwrap_or_default();
+        let cwd_trimmed = cwd.trim();
+        let canon = if cwd_trimmed.is_empty() {
+            validate_session_path(&session_path, &project_path)?
+        } else {
+            validate_session_path(&session_path, cwd_trimmed)
+                .or_else(|_| validate_session_path(&session_path, &project_path))?
+        };
+        let file = File::open(&canon).map_err(|e| format!("open session jsonl: {e}"))?;
+        Ok(extract_session_modified_paths_from_reader(BufReader::new(file), 60))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn is_file_write_tool_name(lname: &str) -> bool {
+    matches!(
+        lname,
+        "write" | "edit" | "multiedit" | "notebookedit" | "notebook_edit"
+    )
+}
+
+pub(crate) fn extract_session_modified_paths_from_reader<R: BufRead>(
+    reader: R,
+    limit: usize,
+) -> Vec<String> {
+    use std::collections::{HashMap, HashSet};
+
+    // (tool_use_id, abs_path, is_error)；按 JSONL 出现顺序记录，不设置条数上限
+    let mut calls: Vec<(String, String, bool)> = Vec::new();
+    let mut call_index_by_id: HashMap<String, usize> = HashMap::new();
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else { break };
+        if line.trim().is_empty() || line.len() > 4_000_000 {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(blocks) = value
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        for block in blocks {
+            match block.get("type").and_then(serde_json::Value::as_str) {
+                Some("tool_use") => {
+                    let Some(name) = block.get("name").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    if !is_file_write_tool_name(&name.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let input = block.get("input");
+                    let raw_path = ["file_path", "notebook_path", "path"]
+                        .iter()
+                        .find_map(|key| {
+                            input
+                                .and_then(|i| i.get(key))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("");
+                    if !raw_path.starts_with('/') {
+                        continue;
+                    }
+                    // 合并连续斜杠并去掉尾部斜杠（根目录 "/" 除外）
+                    let mut normalized = String::with_capacity(raw_path.len());
+                    for ch in raw_path.chars() {
+                        if ch == '/' && normalized.ends_with('/') {
+                            continue;
+                        }
+                        normalized.push(ch);
+                    }
+                    if normalized.len() > 1 {
+                        while normalized.ends_with('/') {
+                            normalized.pop();
+                        }
+                    }
+                    let id = block
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let idx = calls.len();
+                    calls.push((id.clone(), normalized, false));
+                    if !id.is_empty() {
+                        call_index_by_id.entry(id).or_insert(idx);
+                    }
+                }
+                Some("tool_result") => {
+                    if block.get("is_error").and_then(serde_json::Value::as_bool) != Some(true) {
+                        continue;
+                    }
+                    let Some(tid) = block
+                        .get("tool_use_id")
+                        .and_then(serde_json::Value::as_str)
+                    else {
+                        continue;
+                    };
+                    if let Some(&idx) = call_index_by_id.get(tid) {
+                        if let Some(entry) = calls.get_mut(idx) {
+                            entry.2 = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for (_, path, failed) in calls.into_iter().rev() {
+        if failed || !seen.insert(path.clone()) {
+            continue;
+        }
+        out.push(path);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
 /// 本机 Claude Code 自己产生的一条会话记录（不属于 Nezha 的任何任务）。
 #[derive(serde::Serialize)]
 pub struct LocalClaudeSession {
@@ -2604,5 +2747,76 @@ mod replay_fallback_tests {
         // 原文件与归档均不存在时返回 Err，由 search_session_texts 的 continue 跳过而不中断整批
         assert!(resolve_search_source_path_in(&tmp.join("nope.jsonl").to_string_lossy(), Some(&tmp)).is_err());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_modified_paths_extracts_recent_writes_dedupes_and_skips_errors() {
+        use serde_json::{json, Value};
+        let jsonl_lines = |values: &[Value]| {
+            let mut s = values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+            s.push('\n');
+            s
+        };
+        let raw = jsonl_lines(&[
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"w1","name":"Write","input":{"file_path":"/proj/src/a.ts","content":"a"}},
+                {"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"/proj/src/read-only.ts"}},
+                {"type":"tool_use","id":"b1","name":"Bash","input":{"command":"echo hi"}}
+            ]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"w1","is_error":false,"content":"ok"}
+            ]}}),
+            json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":"w2","name":"Edit","input":{"file_path":"src/relative.ts"}},
+                {"type":"tool_use","id":"w3","name":"Edit","input":{"file_path":"/proj/src/fail.ts"}},
+                {"type":"tool_use","id":"w4","name":"MultiEdit","input":{"file_path":"/proj/src/b.ts"}},
+                {"type":"tool_use","id":"w5","name":"NotebookEdit","input":{"notebook_path":"/proj/nb/book.ipynb"}},
+                {"type":"tool_use","id":"w6","name":"Write","input":{"file_path":"/proj//src///a.ts/"}}
+            ]}}),
+            json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"w3","is_error":true,"content":"permission denied"}
+            ]}}),
+            json!({"type":"assistant","isSidechain":true,"message":{"content":[
+                {"type":"tool_use","id":"sub1","name":"Write","input":{"file_path":"/proj/src/sub-agent.ts"}}
+            ]}}),
+        ]);
+        let out = extract_session_modified_paths_from_reader(raw.as_bytes(), 60);
+        assert_eq!(
+            out,
+            vec![
+                "/proj/src/sub-agent.ts",
+                "/proj/src/a.ts",
+                "/proj/nb/book.ipynb",
+                "/proj/src/b.ts",
+            ]
+        );
+    }
+
+    #[test]
+    fn session_modified_paths_not_limited_by_500_tool_calls_or_300_char_target() {
+        use serde_json::{json, Value};
+        let jsonl_lines = |values: &[Value]| {
+            let mut s = values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n");
+            s.push('\n');
+            s
+        };
+        let mut lines: Vec<serde_json::Value> = Vec::new();
+        for i in 0..600 {
+            lines.push(json!({"type":"assistant","message":{"content":[
+                {"type":"tool_use","id":format!("read{i}"),"name":"Read","input":{"file_path":format!("/proj/read/{i}.rs")}}
+            ]}}));
+        }
+        let long_dir = "d".repeat(320);
+        let long_file = format!("/proj/{long_dir}/deep.ts");
+        lines.push(json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"late-edit","name":"Edit","input":{"file_path":long_file}}
+        ]}}));
+        lines.push(json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"cap-check","name":"Write","input":{"file_path":"/proj/first.ts"}}
+        ]}}));
+        let raw = jsonl_lines(&lines);
+        let out = extract_session_modified_paths_from_reader(raw.as_bytes(), 10);
+        assert_eq!(out, vec!["/proj/first.ts".to_string(), long_file]);
+        assert_eq!(extract_session_modified_paths_from_reader(raw.as_bytes(), 0).len(), 0);
     }
 }

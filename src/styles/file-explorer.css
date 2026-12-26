@@ -13,3 +13,83 @@
   opacity: 0.55;
   filter: grayscale(1);
 }
+
+/* 当前会话自动定位卡片区（纯 CSS 类，无新增 inline style） */
+.file-session-locate-box {
+  margin: 4px 8px 2px 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-dim);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.file-session-locate-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.file-session-locate-note {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.file-session-locate-root-btn {
+  flex-shrink: 0;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-dim);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.file-session-locate-root-btn:hover {
+  background: var(--bg-hover);
+}
+
+.file-session-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.file-session-chip {
+  font-size: 11px;
+  line-height: 16px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-dim);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+
+.file-session-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+}
+
+.file-session-chip-more {
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}

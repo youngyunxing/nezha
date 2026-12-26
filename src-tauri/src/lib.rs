@@ -266,6 +266,7 @@ pub fn run() {
             session::search_session_texts,
             session::list_local_claude_sessions,
             session::session_file_size,
+            session::session_modified_files,
             session::export_session_markdown,
             config::get_agent_config_file_path,
             config::read_agent_config_file,

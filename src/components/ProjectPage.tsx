@@ -293,6 +293,37 @@ export function ProjectPage({
   );
   const selectedTask = projectTasks.find((t) => t.id === selectedTaskId) ?? null;
 
+  // 「文件」面板自动定位上下文：对齐当前正在看的会话（协同总入口对齐执行器/Worker 任务，
+  // 本地会话对齐本地 Claude 记录，其余对齐选中任务）。依赖全部用原始字符串保证对象引用稳定。
+  const locateTargetTask = useMemo(() => {
+    if (localSession || isNewTask) return null;
+    if (activeCollabSessionRun) {
+      return (
+        projectTasks.find((t) => t.id === activeCollabSessionRun.executorTaskId) ??
+        projectTasks.find((t) => activeCollabSessionRun.workerTaskIds.includes(t.id)) ??
+        null
+      );
+    }
+    return selectedTask;
+  }, [localSession, isNewTask, activeCollabSessionRun, projectTasks, selectedTask]);
+  const locateTaskId = localSession
+    ? localSession.sessionId
+    : (locateTargetTask?.id ?? (activeCollabSessionRun ? `collab:${activeCollabSessionRun.runId}` : ""));
+  const locateSessionPath = localSession
+    ? localSession.sessionPath
+    : (locateTargetTask ? (taskSessionPath(locateTargetTask) ?? null) : null);
+  const locateWorkDir =
+    locateTargetTask?.worktreePath && !locateTargetTask.worktreeDiscarded
+      ? locateTargetTask.worktreePath
+      : project.path;
+  const sessionLocateContext = useMemo(
+    () =>
+      locateTaskId
+        ? { taskId: locateTaskId, sessionPath: locateSessionPath, workDir: locateWorkDir }
+        : null,
+    [locateTaskId, locateSessionPath, locateWorkDir],
+  );
+
   // 本机 Claude Code 直接在该目录产生的会话。已被 Nezha 接管的（任务里带 session id）
   // 排除掉，同一条会话不会既当任务又当本地记录出现两次 —— **删掉的任务也算接管**
   // （claimedClaudeSessionIds 不过滤 deleted）：它有「历史」组那个家，那儿显示的是任务名；
@@ -669,6 +700,7 @@ export function ProjectPage({
                 onFileSelect={handleFileSelect}
                 active={visible}
                 width={rightPanelWidth}
+                sessionContext={sessionLocateContext}
               />
             </ErrorBoundary>
           )}
