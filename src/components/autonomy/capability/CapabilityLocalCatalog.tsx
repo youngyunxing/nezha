@@ -206,7 +206,7 @@ export function CapabilityLocalCatalog({ projectId, runG1, reloadSignal }: { pro
               {(item.categories ?? []).map((c) => (
                 <span key={c} className="au-pill">{categoryLabelZh(c)}</span>
               ))}
-              {item.managedByNezha && <span className="au-pill" data-tone="ok">Flow Router 受管</span>}
+              {item.managedByNezha && <span className="au-pill" data-tone="ok">飞流受管</span>}
               {item.needsAuth && <span className="au-pill" data-tone="warn">缺环境变量</span>}
               {item.version && <span className="au-muted">v{item.version}</span>}
             </div>

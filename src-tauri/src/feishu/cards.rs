@@ -161,7 +161,7 @@ pub(crate) fn build_final_card(action: &str, result: &str, target_label: &str, d
 
 pub(crate) fn build_help_card(online_note: &str) -> Value {
     build_card_2(
-        "Flow Router（飞流）远程入口",
+        "飞流（FlowRouter）远程入口",
         "indigo",
         &[
             "直接发送自然语言需求即可自动路由到对应项目/会话（与桌面 ⌘K 统一入口同一套路由决策）。".to_string(),

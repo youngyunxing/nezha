@@ -15,11 +15,11 @@
 
 ## 项目概述
 
-**飞流（Flow Router）**（原名 Nezha / 哪吒的个人 fork，主显示名 `Flow Router`，中文品牌名「飞流」）是一款面向 AI 编程智能体（Claude Code）的桌面工作台与统一入口：所有需求从统一入口（`⌘K`）进来，**按事分流到会话**（新建 / 唤醒 / 续聊 / 分叉），**按难度分流到模型**（默认两档：基础/快速 DeepSeek 与高级/复杂 Kimi），并在会话之上提供自我记忆（worklog、错误指纹、规则沉淀与 Hook 按需注入、`CLAUDE.md` 托管区块）、能力自给（本机/外部 Skill 与 MCP 发现、G0/G1/G2 安全审计、安装回滚、task 级按需挂载与 AI 生成 Skill）、活文档与 Insights 复盘、多模型协同（Plan → Execute → 交叉 Review，预算不限自动持续执行，总入口在主区域「会话」视图展示与交互）与微信/飞书统一远程入口（含无按钮上一条关联追问自动判断；两端原生直连唯一汇合点 `remote_hub` → 统一入口 Dispatcher，纯文字远程权限审批免卡片回调配置，「设置 → 远程入口」配置与查看状态，见 `docs/dispatcher-prd.md` §9.0）。
+**飞流（FlowRouter）**（原名 Nezha / 哪吒的个人 fork，主显示名 `FlowRouter`，中文品牌名「飞流」）是一款面向 AI 编程智能体（Claude Code）的桌面工作台与统一入口：所有需求从统一入口（`⌘K`）进来，**按事分流到会话**（新建 / 唤醒 / 续聊 / 分叉），**按难度分流到模型**（默认两档：基础/快速 DeepSeek 与高级/复杂 Kimi），并在会话之上提供自我记忆（worklog、错误指纹、规则沉淀与 Hook 按需注入、`CLAUDE.md` 托管区块）、能力自给（本机/外部 Skill 与 MCP 发现、G0/G1/G2 安全审计、安装回滚、task 级按需挂载与 AI 生成 Skill）、活文档与 Insights 复盘、多模型协同（Plan → Execute → 交叉 Review，预算不限自动持续执行，总入口在主区域「会话」视图展示与交互）与微信/飞书统一远程入口（含无按钮上一条关联追问自动判断；两端原生直连唯一汇合点 `remote_hub` → 统一入口 Dispatcher，纯文字远程权限审批免卡片回调配置，「设置 → 远程入口」配置与查看状态，见 `docs/dispatcher-prd.md` §9.0）。
 
 **品牌护栏（红线，不可因改名破坏）**：
-- 主显示名 = `productName: "Flow Router"` / 窗口标题 `"Flow Router"` / `CFBundleDisplayName` 与 `CFBundleName` `"Flow Router"` / UI 左上角品牌标「Flow Router」（副标「飞流」）；
-- **不改**：数据目录 `~/.nezha`、bundle identifier `com.hanshutx.nezha`（保护 TCC 授权与钥匙串身份）、crate/库名 `nezha` 与 `nezha_lib`、内部标识 `_nezha_managed` 与 hook 事件名；安装路径仍使用 `/Applications/NeZha.app`（保护 Dock 固定项与 TCC 路径授权）。
+- 主显示名（Dock、菜单栏左上角、窗口标题、`CFBundleName`、`CFBundleDisplayName`、`productName`）= 中文 **`飞流`**；英文品牌名统一为无空格 **`FlowRouter`**（`APP_BRAND_EN = "FlowRouter"`、`brand.nameEn = "FlowRouter"`）；UI 左上角项目栏品牌头为主标「飞流」+ 右侧副标「FlowRouter」并排；界面、洞察导出报告、能力面板、Hook/预设说明内不再出现 `Nezha`/`NeZha` 旧品牌字样（报告标题统一为「飞流（FlowRouter）聚合导出报告」）；
+- **不改的内部兼容标识**：数据目录 `~/.nezha`、bundle identifier `com.hanshutx.nezha`（保护 TCC 授权与钥匙串身份）、crate/库名 `nezha` 与 `nezha_lib`、主二进制 `CFBundleExecutable = nezha`、内部标识 `_nezha_managed` 与 `managedByNezha` JSON 字段名、hook 事件名；安装路径仍使用 `/Applications/NeZha.app`（保护 Dock 固定项路径与路径授权；macOS Dock/菜单栏/Finder 按 `CFBundleDisplayName`/`CFBundleName` 显示中文「飞流」；方式 A 替换后执行 `touch` + `lsregister -f` 刷新 LaunchServices 名称缓存）。
 - **应用图标与品牌 Logo 配色（2026-12-25 用户拍板纯色橙底 + 内部全白统一）**：方向 A「汇流分岔」形状不变，**背景为纯色鲜亮橙 `#FF6A00`（不用渐变，避免 8-bit 渐变色带 banding 产生横向条纹，用户反馈渐变有很多行很奇怪后改纯色）**；**内部汇流主干、汇流圆点与三条分支流线及端点全部统一纯白 `#FFFFFF`**。SVG 母版内**禁止放 `<linearGradient>`**（前端与 Rust 品牌测试均断言纯色且无 `<linearGradient>`）。母版 `docs/design/brand-concepts/concept-a.svg` 与 `public/fenliu-logo.svg`、`src/assets/fenliu-logo.svg` 三份 SVG 内容保持一致；`src-tauri/icons/` 下 PNG（32、128、256、512）与 `icon.icns`、`docs/images/logo.png` 均由该母版重新渲染生成，禁止回退旧蓝底。
 
 **开源与密钥护栏（公开仓库红线）**：
@@ -57,7 +57,7 @@ Rust 后端位于 `src-tauri/`，修改后需重启 `tauri dev`。
 | `App.tsx` | 根组件；持有所有状态（projects、tasks、buffers）及 Tauri 事件监听器 |
 | `types.ts` | TypeScript 接口的权威定义——修改数据结构时优先编辑此文件 |
 | `styles/index.ts` + `styles/*` | 模块化 CSS-in-JS 样式入口；按 layout / panels / task / terminal / dialogs / common 拆分（新增 CSS 文件如 `dispatcher.css` / `autonomy.css` / `collab.css` 在 `App.css` 顶部 `@import`，组件禁 inline `style={{}}`） |
-| `constants/brand.ts` | 品牌显示名常量（`APP_BRAND_NAME`/`APP_BRAND_EN = "Flow Router"`、`APP_BRAND_ZH = "飞流"`）；项目栏顶部品牌头 `.rail-brand-header`（`ProjectDrawer.tsx` 内，收起态仅显示方向 A 图标 `/fenliu-logo.svg`） |
+| `constants/brand.ts` | 品牌显示名常量（`APP_BRAND_NAME`/`APP_BRAND_NAME = "飞流"`、`APP_BRAND_EN = "FlowRouter"`、`APP_BRAND_ZH = "飞流"`）；项目栏顶部品牌头 `.rail-brand-header`（`ProjectDrawer.tsx` 内，收起态仅显示方向 A 图标 `/fenliu-logo.svg`） |
 | `App.css` | 仅用于暗色/亮色主题的 CSS 自定义属性 |
 | `utils.ts` | UI 工具函数：路径缩短、localStorage 辅助方法 |
 | `projectAvatar.ts` | 项目头像外观解析：16 色预设色板 key、自动缩写 / 配色的同屏去重、用户自定义（颜色 / emoji / 缩写）归一化；`hooks/useProjectAppearance.tsx` 在 App 根部按全量 projects 解析一次供各处 `ProjectAvatar` 读取 |

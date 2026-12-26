@@ -14,7 +14,7 @@ const FLOW_LOGO_PNG: &[u8] = include_bytes!("../icons/icon.png");
 const SKILL_MARKER_NAME: &str = ".flow-router-managed";
 const SKILL_MARKER_BODY: &str = "flow-router-builtin-v1\n";
 
-const HELP_TEXT: &str = r#"flow-tool — Flow Router 本地内置工具（供 Claude 会话 Bash 调用）
+const HELP_TEXT: &str = r#"flow-tool — 飞流（FlowRouter）本地内置工具（供 Claude 会话 Bash 调用）
 
 用法：
   flow-tool send-file --path <文件路径> [--channel wechat|feishu|both] [--to auto|origin|self|wechat:<id>|feishu:<chatId>|open_id:<ou_id>] [--caption <说明文字>] [--confirm-external]

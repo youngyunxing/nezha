@@ -467,9 +467,9 @@ pub(crate) fn scan_local_in<F: Fn(&str) -> bool + Copy>(
             kind: entry.kind.clone(),
             name: entry.name.clone(),
             description: if entry.kind == "mcp" {
-                format!("Nezha 受管 MCP · {}", mcp_spec.and_then(|m| m.command.clone()).unwrap_or_else(|| entry.manifest.source.clone()))
+                format!("飞流受管 MCP · {}", mcp_spec.and_then(|m| m.command.clone()).unwrap_or_else(|| entry.manifest.source.clone()))
             } else {
-                format!("Nezha 受管 {} 能力包（{}）", entry.kind, entry.state)
+                format!("飞流受管 {} 能力包（{}）", entry.kind, entry.state)
             },
             version: Some(entry.version.clone()),
             scope: if entry.scope == "project" { "project".into() } else { "user".into() },

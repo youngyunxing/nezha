@@ -1162,7 +1162,7 @@ pub(crate) fn pin_entry_to_project_in(
     let target_canon = Path::new(&entry.installed_path).canonicalize().map_err(|e| format!("包目录无效：{e}"))?;
     let pkgs_canon = packages_root.canonicalize().unwrap_or_else(|_| packages_root.to_path_buf());
     if !target_canon.starts_with(&pkgs_canon) {
-        return Err("包目标目录不在 Nezha capability/packages 内，拒绝软链".to_string());
+        return Err("包目标目录不在飞流 capability/packages 内，拒绝软链".to_string());
     }
 
     let link_name = safe_file_part(&entry.manifest.name);
@@ -1177,7 +1177,7 @@ pub(crate) fn pin_entry_to_project_in(
         let cur_target = fs::read_link(&link_path).ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let is_ours = links.iter().any(|l| l.link == link_path.to_string_lossy()) || cur_target.starts_with(&pkgs_canon.to_string_lossy().to_string());
         if !is_ours {
-            return Err(format!(".claude/skills/{link_name} 已有非 Nezha 管理的软链，拒绝覆盖"));
+            return Err(format!(".claude/skills/{link_name} 已有非飞流管理的软链，拒绝覆盖"));
         }
     }
 

@@ -13,8 +13,8 @@ interface I18nContextValue {
 
 const translations: Record<string, string> = {
   "appSettings.title": "应用设置",
-  "brand.name": "Flow Router",
-  "brand.nameEn": "Flow Router",
+  "brand.name": "飞流",
+  "brand.nameEn": "FlowRouter",
   "brand.tagline": "所有需求一个入口进来，按事分流到会话、按难度分流到模型",
   "appSettings.section.application": "应用",
   "appSettings.section.agents": "Agents",
@@ -34,7 +34,7 @@ const translations: Record<string, string> = {
   "dispatcher.entryHint": "所有需求在一个入口说，自动分流到会话（⌘K）",
   "newTask.modelAuto": "自动（沿用默认映射，不传 --model）",
   "appSettings.hooks.description":
-    "Nezha 会向 Claude Code 的全局配置注入轻量 hook，用于获取更可靠的任务状态与会话关联。Hook 仅对 Nezha 启动的任务生效，从其它终端发起的调用不受影响。",
+    "飞流会向 Claude Code 的全局配置注入轻量 hook，用于获取更可靠的任务状态与会话关联。Hook 仅对飞流启动的任务生效，从其它终端发起的调用不受影响。",
   "appSettings.hooks.nodeFound": "已检测到 Node:{path}",
   "appSettings.hooks.nodeMissing":
     "未在 PATH 中找到 Node。安装 Node 18+ 即可启用基于 hook 的任务状态与通知。",
@@ -315,7 +315,7 @@ const translations: Record<string, string> = {
   "preset.agent": "类型",
   "preset.command": "要执行的命令",
   "preset.commandPlaceholder": "比如 opencode、pnpm test",
-  "preset.commandHint": "留空 = 普通交互式终端。走终端方式创建的第三方 CLI 只有终端，没有 Nezha 的会话集成（状态、恢复、新回复都不跟踪）；要这些得做成 Claude 那样的类型。",
+  "preset.commandHint": "留空 = 普通交互式终端。走终端方式创建的第三方 CLI 只有终端，没有飞流的会话集成（状态、恢复、新回复都不跟踪）；要这些得做成 Claude 那样的类型。",
   "preset.worktreeHint": "基于项目当前分支开独立副本",
   "preset.saved": "已保存快捷按钮「{name}」",
   "preset.deleted": "已删除快捷按钮",

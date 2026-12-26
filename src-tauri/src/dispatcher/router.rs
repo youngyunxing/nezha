@@ -49,7 +49,7 @@ pub(crate) fn build_router_prompt(
 ) -> String {
     let (input_short, _) = truncate_chars(user_input, 2000);
     let mut prompt = String::from(
-        "你是 Nezha 的会话路由判断器（只判断路由，不执行任何操作、不调用工具）。\n\
+        "你是飞流的会话路由判断器（只判断路由，不执行任何操作、不调用工具）。\n\
          判断用户的新需求应该：\n\
          - continue_active：交给一个已活着的相关会话继续（taskId 必须来自候选）；\n\
          - resume_inactive：唤醒一个休眠但主题相关的会话继续做（taskId 必须来自候选）；\n\

@@ -168,7 +168,7 @@ export function AutonomySettingsPanel() {
 
       <div className="au-set-group">
         <div className="au-set-group-title">Hook 通道与统一入口</div>
-        {sw("globalHooks", "claude_global_hooks", "claudeGlobalHooks", "注入全局 Claude Hook（~/.claude/settings.json）", "开启后手动在终端起的 Claude 也支持 cwd 规则匹配注入；关闭则清理全局 marker，仅保留 Nezha 任务 --settings 注入")}
+        {sw("globalHooks", "claude_global_hooks", "claudeGlobalHooks", "注入全局 Claude Hook（~/.claude/settings.json）", "开启后手动在终端起的 Claude 也支持 cwd 规则匹配注入；关闭则清理全局 marker，仅保留飞流任务 --settings 注入")}
         {sw("autoJump", "dispatcher_auto_jump", "dispatcherAutoJump", "路由后自动跳转", "统一入口派发成功后自动跳到目标会话（5 秒「返回」可撤销）")}
       </div>
 

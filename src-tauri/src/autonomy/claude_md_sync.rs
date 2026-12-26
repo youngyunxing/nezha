@@ -82,7 +82,7 @@ pub(crate) fn active_project_rules_for_native(rules: &[Rule]) -> Vec<&Rule> {
 /// 渲染托管区块 span（不含尾部换行）：`START_FULL\nbody\nEND_FULL`。
 pub(crate) fn render_managed_block_span(rules: &[Rule]) -> String {
     let sorted = active_project_rules_for_native(rules);
-    let mut body = String::from("## 项目规则（Nezha 自动维护）\n");
+    let mut body = String::from("## 项目规则（飞流自动维护）\n");
     for r in sorted {
         let line = format!(
             "- [{}] {}（原因：{}）\n",
@@ -546,7 +546,7 @@ mod tests {
         let rules = vec![rule("r_a1", "构建用临时 outDir", "preference", "active", "project", 10)];
         let orig = "# 手写标题\n\n这里是用户自己的说明。\n";
         let added = apply_managed_block(orig, Some(&render_managed_block_span(&rules)));
-        assert!(added.contains("## 项目规则（Nezha 自动维护）"));
+        assert!(added.contains("## 项目规则（飞流自动维护）"));
         assert!(added.contains("这里是用户自己的说明。"));
         let span1 = extract_managed_span(&added).unwrap().to_string();
         assert_eq!(hash16_hex(&span1), hash16_hex(&render_managed_block_span(&rules)));

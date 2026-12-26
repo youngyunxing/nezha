@@ -157,7 +157,7 @@ export function CapabilityManagedSection({
   return (
     <div data-testid="capability-managed-section">
       <div className="au-toolbar">
-        <div className="au-muted">Nezha 受管安装包（存于 ~/.nezha/capability/packages/，按任务按需挂载）</div>
+        <div className="au-muted">飞流受管安装包（存于 ~/.nezha/capability/packages/，按任务按需挂载）</div>
         <div className="au-chips">
           <button type="button" className="au-btn" onClick={() => setGenOpen((v) => !v)}>
             <Sparkles size={12} />
@@ -225,7 +225,7 @@ export function CapabilityManagedSection({
       {loading && entries.length === 0 ? (
         <div className="au-muted">正在加载受管包…</div>
       ) : entries.length === 0 ? (
-        <div className="au-muted">还没有通过 Nezha 安装的受管包。可在下方「外部免费源发现」里搜索并安装 Skill 或 MCP。</div>
+        <div className="au-muted">还没有通过飞流安装的受管包。可在下方「外部免费源发现」里搜索并安装 Skill 或 MCP。</div>
       ) : (
         entries.map((e) => {
           const sm = stateMeta(e.state);
@@ -289,7 +289,7 @@ export function CapabilityManagedSection({
               </div>
               {confirmUninstall === e.key && (
                 <div className="au-muted">
-                  包目录会移入 ~/.nezha/trash/ 可恢复，仅清理 Nezha 托管软链，绝不动你的其他文件。
+                  包目录会移入 ~/.nezha/trash/ 可恢复，仅清理飞流托管软链，绝不动你的其他文件。
                   <button type="button" className="au-btn au-btn-ghost" onClick={() => setConfirmUninstall(null)}>
                     取消
                   </button>

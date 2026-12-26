@@ -60,7 +60,8 @@ if ! node "$REPO_ROOT/node_modules/@tauri-apps/cli/tauri.js" build --target "$TA
   exit 1
 fi
 
-APP_PATH="src-tauri/target/$TARGET/release/bundle/macos/Flow Router.app"
+APP_NAME="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["productName"])')"
+APP_PATH="src-tauri/target/$TARGET/release/bundle/macos/${APP_NAME}.app"
 if [ ! -d "$APP_PATH" ]; then
   echo "ERROR: expected app bundle not found at $APP_PATH" >&2
   exit 1
@@ -124,13 +125,13 @@ PY
 echo "==> [6/6] Create unsigned DMG directly with hdiutil (no certificate on DMG)"
 STAGE="$WORK_DIR/dmg-stage"
 mkdir -p "$STAGE"
-ditto "$APP_PATH" "$STAGE/Flow Router.app"
+ditto "$APP_PATH" "$STAGE/${APP_NAME}.app"
 ln -s /Applications "$STAGE/Applications"
 ARCH_LABEL="$TARGET"
 if [ "$TARGET" = "aarch64-apple-darwin" ]; then ARCH_LABEL="aarch64"; elif [ "$TARGET" = "x86_64-apple-darwin" ]; then ARCH_LABEL="x64"; fi
-DMG_OUT="$OUT_DIR/Flow.Router_${VERSION}_${ARCH_LABEL}.dmg"
+DMG_OUT="$OUT_DIR/FlowRouter_${VERSION}_${ARCH_LABEL}.dmg"
 rm -f "$DMG_OUT"
-hdiutil create -volname "Flow Router" -srcfolder "$STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null
+hdiutil create -volname "飞流" -srcfolder "$STAGE" -ov -format UDZO "$DMG_OUT" >/dev/null
 # Ensure DMG itself carries zero code signature
 codesign --remove-signature "$DMG_OUT" 2>/dev/null || true
 if codesign -dvvv "$DMG_OUT" >/dev/null 2>&1; then

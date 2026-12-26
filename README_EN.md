@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/images/logo.png" alt="Flow Router Logo" width="128" />
+  <img src="docs/images/logo.png" alt="FlowRouter Logo" width="128" />
 </p>
 
-<h1 align="center">Flow Router (飞流) — One Entry, Routed to the Right Session, Model, and Tools</h1>
+<h1 align="center">FlowRouter (飞流) — One Entry, Routed to the Right Session, Model, and Tools</h1>
 
 <p align="center">
   A macOS workspace for Claude Code with a unified dispatcher, two-tier model routing, self-memory, audited capabilities, and autonomous budget-unlimited multi-model workflows.
@@ -10,7 +10,7 @@
 
 ## About
 
-**Flow Router (飞流)** is an open-source fork of [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha), distributed under GPL-3.0. It builds on native Claude Code terminal sessions with multi-project task management and adds one central idea: **every request enters through one dispatcher, which routes it to the right session, picks an appropriate model tier, mounts only relevant rules and capabilities, and turns mistakes into reusable memory.**
+**FlowRouter (飞流)** is an open-source fork of [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha), distributed under GPL-3.0. It builds on native Claude Code terminal sessions with multi-project task management and adds one central idea: **every request enters through one dispatcher, which routes it to the right session, picks an appropriate model tier, mounts only relevant rules and capabilities, and turns mistakes into reusable memory.**
 
 - Only the display brand changes. The data directory stays `~/.nezha` and the bundle identifier stays `com.hanshutx.nezha`, so existing projects, tasks, rules, and logs remain intact.
 - Focused on macOS (developed and verified on Apple Silicon). Requires Claude Code CLI ≥ 2.1.110 (`node` on `PATH`).
@@ -31,7 +31,7 @@
 - New tasks auto-select a tier from difficulty 1–5 (default thresholds: 1–3 → fast, ≥4 → deep), falling back safely to standard (fast model) on router errors. Explicit `/fast` / `/deep` always overrides; resuming an existing session keeps its model.
 
 ### 3. Multi-Project Workspace & Flicker-Free Terminal
-- Collapsible project rail (48px icon rail / 220px drawer) with a persistent “Flow Router / 飞流” brand mark, custom avatars/colors, event-driven active project reordering, drag-to-reorder, unread & Dock badges, Git Worktree tasks, prompt presets, and session handoff/Fork/Markdown export.
+- Collapsible project rail (48px icon rail / 220px drawer) with a persistent “FlowRouter / 飞流” brand mark, custom avatars/colors, event-driven active project reordering, drag-to-reorder, unread & Dock badges, Git Worktree tasks, prompt presets, and session handoff/Fork/Markdown export.
 - Tuned xterm.js integration with **three-layer protection against duplicate redraws**: frontend `createFitStabilizer` size confirmation + a 300ms Rust PTY resize coalescing gate + two-phase WebGL glyph atlas refresh. Switching tasks or resizing no longer floods scrollback with repeated Claude frames.
 
 <p align="center">
@@ -83,13 +83,13 @@
 - **Full-access mode by default, `rm` auto-routed to Trash — zero prompts in daily use**: sessions start/resume with `--permission-mode bypassPermissions` and `NEZHA_SMART_PERM=1`; a PreToolUse hook allows all routine operations **and rewrites `rm` to move targets into macOS Trash (`~/.Trash`)** instead of deleting permanently. For non-full-access sessions only, plain-text replies `允许` / `拒绝` still work on verified live `permission_prompt` screens (never on question menus; `card.action.trigger` never needed).
 - **No-button follow-up auto-detection on WeChat / Feishu**: pure-text chats have no reply button, so routing automatically decides **related to the previous turn vs. a new request**. Within **15 minutes** in the **same `(channel, chatKey)`** (strictly isolated from other chats or desktop activity), follow-ups like “那二级呢？” / “改成 5%” continue the previous session, while unrelated new requests start/route normally (`/new` always forces a new session). For **10 minutes** after a collab-orchestrator exchange, prefix-free follow-ups are auto-classified and routed back to the right collab orchestrator.
 - **Fail-closed sender whitelists & strict queue pairing**: Feishu `allowedUserOpenIds` and WeChat `allowedUserIds` restrict access to your own accounts. Queued items only register reply expectations once actually delivered to the PTY (or resumed), preventing cross-paired replies.
-- **Process boundary & first-run setup UX**: native WeChat/Feishu adapters live inside the Flow Router process (online when minimized or window-closed to Dock; paused only while fully quit with `⌘Q`, auto-reconnecting on relaunch). The Remote panel under Settings (设置 → 远程入口) shows read-only status with no toggles once configured, and shows first-time setup forms only until credentials are saved. Never share one WeChat token or Feishu `app_id` between this app and another bot host (e.g. `cc-connect`).
+- **Process boundary & first-run setup UX**: native WeChat/Feishu adapters live inside the FlowRouter process (online when minimized or window-closed to Dock; paused only while fully quit with `⌘Q`, auto-reconnecting on relaunch). The Remote panel under Settings (设置 → 远程入口) shows read-only status with no toggles once configured, and shows first-time setup forms only until credentials are saved. Never share one WeChat token or Feishu `app_id` between this app and another bot host (e.g. `cc-connect`).
 
 ## Installation & Quick Start
 
 Full setup details (model credentials, WeChat/Feishu onboarding, whitelist auto-lock, backup & uninstall) are in the [**Setup & Configuration Guide (中文)**](./docs/使用与配置指南.md). Short version:
 
-1. **Prerequisites**: macOS, Node 20+ & pnpm 9, Rust stable, and **Claude Code ≥ 2.1.110** working in your terminal (`claude`). Authentication uses whatever makes Claude Code itself work (Anthropic login, `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` in `~/.claude/settings.json`, or CC Switch). **Flow Router never stores your model API keys** — it only passes `--model` and `CLAUDE_CODE_SUBAGENT_MODEL` to Claude Code.
+1. **Prerequisites**: macOS, Node 20+ & pnpm 9, Rust stable, and **Claude Code ≥ 2.1.110** working in your terminal (`claude`). Authentication uses whatever makes Claude Code itself work (Anthropic login, `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` in `~/.claude/settings.json`, or CC Switch). **FlowRouter never stores your model API keys** — it only passes `--model` and `CLAUDE_CODE_SUBAGENT_MODEL` to Claude Code.
 2. **Build & run locally**:
    ```bash
    pnpm install
@@ -97,7 +97,7 @@ Full setup details (model credentials, WeChat/Feishu onboarding, whitelist auto-
    # or build .app:
    pnpm build && pnpm tauri build --bundles app
    ```
-   Bundles appear at `src-tauri/target/release/bundle/macos/Flow Router.app` (ad-hoc signed unless you supply your own signing config below). If macOS blocks an unsigned DMG/bundle, run `xattr -rd com.apple.quarantine <path>`.
+   Bundles appear at `src-tauri/target/release/bundle/macos/FlowRouter.app` (ad-hoc signed unless you supply your own signing config below). If macOS blocks an unsigned DMG/bundle, run `xattr -rd com.apple.quarantine <path>`.
 3. **Private config lives outside the repo**: all runtime settings and secrets are written under **`~/.nezha/`** (0700 dirs / 0600 files — model policy `models.json`, WeChat `channels/wechat/`, Feishu `channels/feishu/`, remote hub `remote-hub/`). Nothing is stored in the repository, and the app **does not read a project `.env`** for credentials. Reference templates (no real secrets) are in [`docs/examples/`](./docs/examples/). `.gitignore` already excludes `.env*`, `FORK-tools/`, `*.p12` and `*tauri.signing.json`.
 4. **Optional remote entry (Settings → 远程入口)**: the panel only shows first-time forms when a channel is **not yet configured** (otherwise read-only status, zero toggles):
    - **WeChat**: native iLink long-poll (text, quoted text, voice-to-text, images with CDN AES decryption). Either click “从本机 cc-connect 导入” to copy token + cursor from `~/.cc-connect/config.toml` (read-only on cc-connect — you must then disable that `weixin` platform in cc-connect yourself to avoid two pollers competing), or paste an existing iLink token. With an empty allowlist, a 10-minute owner lock window opens: your first message to the bot automatically becomes the only allowed sender.
@@ -132,7 +132,7 @@ pnpm tauri build --bundles app \
   --config '{"build":{"beforeBuildCommand":"","frontendDist":"/tmp/nezha-signed-dist"}}'
 ```
 
-The produced bundle folder under `src-tauri/target/release/bundle/macos/` is named after `productName` (`Flow Router.app`). Locate it with `ls -dt src-tauri/target/release/bundle/macos/*.app | head -n 1` and verify:
+The produced bundle folder under `src-tauri/target/release/bundle/macos/` is named after `productName` (`FlowRouter.app`). Locate it with `ls -dt src-tauri/target/release/bundle/macos/*.app | head -n 1` and verify:
 
 ```bash
 app=$(ls -dt src-tauri/target/release/bundle/macos/*.app | head -n 1)
@@ -145,7 +145,7 @@ Expect `Identifier=com.hanshutx.nezha`, an `Apple Development` authority, the ma
 
 ### Installation Path & Replacement
 
-We keep the installed bundle at `/Applications/NeZha.app` (and bundle id `com.hanshutx.nezha`, data dir `~/.nezha`) to preserve TCC permissions and Dock pinning; the menu bar, window title, and About panel show “Flow Router” (Chinese brand name “飞流”).
+We keep the installed bundle at `/Applications/NeZha.app` (and bundle id `com.hanshutx.nezha`, data dir `~/.nezha`) to preserve TCC permissions and Dock pinning; the menu bar, window title, and About panel show “FlowRouter” (Chinese brand name “飞流”).
 
 - **Normal replacement**: quit the running app (`⌘Q`), `mv /Applications/NeZha.app /tmp/NeZha-prev.app`, then `ditto "$app" /Applications/NeZha.app` and verify `codesign` + `cmp`.
 - **Zero-downtime replacement (no kill)**: atomically `mv` the old `.app` into a fresh `/tmp` backup directory (preserving inode for running processes), `ditto` the new `.app` into `/Applications/NeZha.app`, verify `codesign --verify --deep --strict` and `cmp`, and let the user manually restart when convenient.
@@ -158,4 +158,4 @@ We keep the installed bundle at `/Applications/NeZha.app` (and bundle id `com.ha
 
 ## License & Credits
 
-Modified from [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) and distributed under [GPL-3.0](./LICENSE) (see also [`NOTICE`](./NOTICE) for copyright and modification attribution). Redistribution of modified versions must also be under GPL-3.0 with source code and upstream copyright notices preserved. Built on [Tauri](https://github.com/tauri-apps/tauri), [React](https://github.com/facebook/react), [xterm.js](https://github.com/xtermjs/xterm.js), and [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme). Brand name “Flow Router (飞流)” and Concept A “Converge & Diverge” icon belong to this fork's redesign.
+Modified from [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) and distributed under [GPL-3.0](./LICENSE) (see also [`NOTICE`](./NOTICE) for copyright and modification attribution). Redistribution of modified versions must also be under GPL-3.0 with source code and upstream copyright notices preserved. Built on [Tauri](https://github.com/tauri-apps/tauri), [React](https://github.com/facebook/react), [xterm.js](https://github.com/xtermjs/xterm.js), and [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme). Brand name “FlowRouter (飞流)” and Concept A “Converge & Diverge” icon belong to this fork's redesign.

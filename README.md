@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/images/logo.png" alt="Flow Router Logo" width="128" />
+  <img src="docs/images/logo.png" alt="FlowRouter Logo" width="128" />
 </p>
 
-<h1 align="center">Flow Router（飞流）：一个入口进来，按事分流到会话，按难度分流到模型</h1>
+<h1 align="center">飞流（FlowRouter）：一个入口进来，按事分流到会话，按难度分流到模型</h1>
 
 <p align="center">
   面向 Claude Code 的 AI 编程工作台 · 统一入口 · 两档模型智能分流 · 自我记忆与能力闭环
@@ -10,7 +10,7 @@
 
 ## 关于这个项目
 
-「飞流」（英文 `Flow Router`，取“飞流汇聚、百川分流”之意）是基于 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)（哪吒）扩展的开源 fork，继续以 **GPL-3.0** 分发。它在原生 Claude Code 终端之上提供多项目任务管理，并围绕一个理念扩展：**把需求从统一入口放进来，由系统决定交给哪个会话、用哪档模型、挂载哪些能力与规则，并把每次踩坑沉淀成下次可复用的记忆。**
+「飞流」（英文 `FlowRouter`，取“飞流汇聚、百川分流”之意）是基于 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)（哪吒）扩展的开源 fork，继续以 **GPL-3.0** 分发。它在原生 Claude Code 终端之上提供多项目任务管理，并围绕一个理念扩展：**把需求从统一入口放进来，由系统决定交给哪个会话、用哪档模型、挂载哪些能力与规则，并把每次踩坑沉淀成下次可复用的记忆。**
 
 - 品牌名仅改变对外显示名；数据目录仍是 `~/.nezha`，bundle identifier 仍是 `com.hanshutx.nezha`，原有项目、任务、规则与日志完整兼容。
 - 专注 macOS 桌面端（在 Apple Silicon 上开发与验证）；运行前需安装好 Claude Code（≥2.1.110）。
@@ -36,7 +36,7 @@
 - 手动新建会话也可直接选「自动 / 基础快速 / 高级复杂」并查看「为什么选这档」。
 
 ### 3. 多项目工作台与打磨过的终端体验
-- 左侧项目栏支持收起为 48px 图标栏（顶部常驻品牌图标，展开时显示「Flow Router 飞流」品牌字标）、项目自定义头像/颜色/缩写、活跃项目事件上浮与用户拖拽排序；未读与 Dock 角标提醒。
+- 左侧项目栏支持收起为 48px 图标栏（顶部常驻品牌图标，展开时显示「飞流 FlowRouter」品牌字标）、项目自定义头像/颜色/缩写、活跃项目事件上浮与用户拖拽排序；未读与 Dock 角标提醒。
 - 任务列表分组清晰（活跃统一进「活跃」档不按日期乱沉底，已完成按日期分组）；支持 Git Worktree 隔离开发、快捷指令预设与流转（回放、导出 Markdown、Fork、转交）。
 - 原生 xterm.js 终端：IME 中文输入、屏幕回放、字体调节、白天/黑夜/护眼主题；针对 Claude Code TUI 做了**三层防重复渲染治理**（前端 `createFitStabilizer` 尺寸稳定确认 + Rust PTY 300ms resize 合并闸门 + WebGL atlas 两阶段刷新），切任务/缩放窗口不再整屏重画叠帧。
 - `Cmd + ↑/↓` 与按钮快速跳到底部/顶部；文件浏览器、只读代码/Markdown 查看、图片预览。
@@ -124,7 +124,7 @@
    ```bash
    pnpm install
    pnpm build && pnpm tauri build --bundles app
-   # 产物在 src-tauri/target/release/bundle/macos/Flow Router.app
+   # 产物在 src-tauri/target/release/bundle/macos/飞流.app
    ```
 3. **配置是外置私有的**：所有运行时配置、任务和凭证都在 **`~/.nezha/`**（0600/0700，不在仓库目录里，天然不会被 git 提交）。飞流也不读根目录 `.env` 配模型或远程凭证。
 4. **远程微信/飞书（可选）**：「设置 → 远程入口」面板在**未配置时**会显示简洁的首次配置卡片（已配置后只显示状态、无输入框）：
@@ -132,7 +132,7 @@
    - 飞书：填自建应用 `App ID` / `App Secret` 保存后 10 分钟内给机器人发一条飞书私信，自动锁定你的 `open_id` 白名单。纯文本收发，**无需配置卡片回调**。
    - 注意：微信 token 或飞书 `app_id` 不要同时交给 cc-connect 和飞流两边收消息（会互抢/分流导致消息丢失）。
 5. **权限默认零打扰智能放权**：日常操作与代码修改自动执行不打扰你；删文件 `rm` 自动移入 macOS 废纸篓（可找回、不弹窗），其余操作不再找你批权限。
-6. 安装路径保持 `/Applications/NeZha.app`、bundle id `com.hanshutx.nezha`、数据目录 `~/.nezha`，以保护老用户的 TCC 权限与既有数据（菜单栏/窗口标题显示 `Flow Router`）。
+6. 安装路径保持 `/Applications/NeZha.app`、bundle id `com.hanshutx.nezha`、数据目录 `~/.nezha`，以保护老用户的 TCC 权限与既有数据（菜单栏/Dock/窗口标题显示中文 `飞流`（英文品牌名统一无空格 `FlowRouter`））。
 
 ## 开发与构建
 
@@ -155,7 +155,7 @@ pnpm tauri dev        # 完整桌面开发模式
 ### 版本与发布约定
 
 - 版本号同步修改四处：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
-- 显示名（`productName`）为 `"Flow Router"`（中文名「飞流」）；bundle identifier（`com.hanshutx.nezha`）与数据目录 `~/.nezha` 不改。
+- 显示名（`productName`）为 `"飞流"`（Dock/菜单栏显示中文「飞流」，英文品牌名为无空格 `FlowRouter`）；bundle identifier（`com.hanshutx.nezha`）与数据目录 `~/.nezha` 不改。
 - 发版流程：版本号同步后推送 annotated tag `v<version>`（例如 `v1.2.4`）→ `.github/workflows/release-desktop.yml` 可校验版本一致性并构建 macOS ARM64 / Intel DMG 发布到 GitHub Release（CI 仅产出无证书身份的 ad-hoc 包，**切勿把证书文件或含个人证书签名的配置提交进仓库**）。
 - **公开 Release 严禁带个人签名信息（红线）**：用本机 `Apple Development` 个人证书签名的安装包包含开发者实名和 Team ID，**只能留在本机自用**（保持完全磁盘访问等 TCC 授权稳定），**绝不传 GitHub**。公开发布包一律为无个人身份的 `ad-hoc` 应用签名 + **未签名的 DMG 镜像**，推荐直接用仓库脚本产出并自检：
   ```bash
@@ -190,7 +190,7 @@ pnpm tauri build --bundles app \
   --config '{"build":{"beforeBuildCommand":"","frontendDist":"/tmp/nezha-signed-dist"}}'
 ```
 
-> `tauri-bundler` 输出的 `.app` 目录名随 `productName` 变化（当前为 `Flow Router.app`）；构建后用 `ls -d src-tauri/target/release/bundle/macos/*.app` 确认实际产物路径，并核对 `Contents/Info.plist` 中的 `CFBundleExecutable` 与 `Contents/MacOS/` 内可执行文件名一致。
+> `tauri-bundler` 输出的 `.app` 目录名随 `productName` 变化（当前为 `飞流.app`）；构建后用 `ls -d src-tauri/target/release/bundle/macos/*.app` 确认实际产物路径，并核对 `Contents/Info.plist` 中的 `CFBundleExecutable` 与 `Contents/MacOS/` 内可执行文件名一致。
 >
 > 签名配置只保存在本地忽略文件中，不要提交到公开的 `tauri.conf.json`。Tauri 不读取 `.env` 里的 `APPLE_SIGNING_IDENTITY`，显式 `--config` 才是可靠方式。更换签名证书后需重新授权一次 TCC。
 
@@ -226,7 +226,7 @@ codesign -d -r- "$app" 2>&1
 
 ## 许可证与鸣谢
 
-本项目基于上游 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)，以 [GPL-3.0](./LICENSE) 开源分发。「Flow Router / 飞流」品牌名与方向 A「汇流分岔」图标设计为本个人 fork 迭代。
+本项目基于上游 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)，以 [GPL-3.0](./LICENSE) 开源分发。「飞流 / FlowRouter」品牌名与方向 A「汇流分岔」图标设计为本个人 fork 迭代。
 
 感谢上游与以下开源项目：
 - [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) — 原始「哪吒」项目

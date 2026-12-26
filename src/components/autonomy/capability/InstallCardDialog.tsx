@@ -152,7 +152,7 @@ export function InstallCardDialog({
                   </div>
                   <div className="au-muted">
                     {mountMode === "project-pin"
-                      ? "会在项目 .claude/skills 下建指向受管包的软链（若同名非 Nezha 目录已存在则拒绝覆盖）。"
+                      ? "会在项目 .claude/skills 下建指向受管包的软链（若同名非飞流目录已存在则拒绝覆盖）。"
                       : card.kind === "mcp"
                         ? "启动匹配关键词的 Claude 任务时通过 --mcp-config 传入；默认不加 --strict-mcp-config，保留原有 MCP。"
                         : "启动匹配关键词的 Claude 任务时通过任务级 --plugin-dir 挂载，不污染项目目录。"}

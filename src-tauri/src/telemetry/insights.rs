@@ -894,7 +894,7 @@ fn render_insights_markdown(s: &InsightsSummary) -> String {
         models_md.push_str(&format!("| {} | {} | {} | {} |\n", m.model_id, m.routed, m.done, m.failed));
     }
     format!(
-        "# Nezha Telemetry 聚合导出报告\n\n- 范围：{} ~ {}（{} 天）\n- 项目过滤：{}\n- 扫描事件数：{}\n\n## 任务与质量\n\n| 指标 | 值 |\n|---|---|\n| 新建任务 | {} |\n| 完成 / 失败 / 取消 | {} / {} / {} |\n| 完成率 | {:.1}% |\n| 平均耗时（ms） | {} |\n| 用户纠正 / 重复提问 | {} / {} |\n| 路由决策数 / 纠正数 / 准确率 | {} / {} / {:.1}% |\n\n## 模型表现（A/B 参考）\n\n| 模型 | 路由次数 | 完成 | 失败 |\n|---|---|---|---|\n{}\n",
+        "# 飞流（FlowRouter）聚合导出报告\n\n- 范围：{} ~ {}（{} 天）\n- 项目过滤：{}\n- 扫描事件数：{}\n\n## 任务与质量\n\n| 指标 | 值 |\n|---|---|\n| 新建任务 | {} |\n| 完成 / 失败 / 取消 | {} / {} / {} |\n| 完成率 | {:.1}% |\n| 平均耗时（ms） | {} |\n| 用户纠正 / 重复提问 | {} / {} |\n| 路由决策数 / 纠正数 / 准确率 | {} / {} / {:.1}% |\n\n## 模型表现（A/B 参考）\n\n| 模型 | 路由次数 | 完成 | 失败 |\n|---|---|---|---|\n{}\n",
         s.date_from,
         s.date_to,
         s.days,
@@ -1088,7 +1088,7 @@ mod tests {
 
         let r_md = export_telemetry_in(&tmp.path, Some(1), None, None, "md").unwrap();
         assert_eq!(r_md["format"], json!("md"));
-        assert!(fs::read_to_string(r_md["path"].as_str().unwrap()).unwrap().contains("Nezha Telemetry 聚合导出报告"));
+        assert!(fs::read_to_string(r_md["path"].as_str().unwrap()).unwrap().contains("飞流（FlowRouter）聚合导出报告"));
 
         assert!(export_telemetry_in(&tmp.path, Some(1), Some(vec!["bad_domain".into()]), None, "jsonl").is_err());
         assert!(export_telemetry_in(&tmp.path, Some(1), None, None, "csv").is_err());
