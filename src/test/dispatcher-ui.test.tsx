@@ -357,19 +357,18 @@ describe("右侧统一会话面板 UnifiedSessionPanel", () => {
   });
 });
 
-describe("协同指挥卡移到左侧会话列表、右侧统一会话只留聊天时间线", () => {
-  test("右侧 UnifiedSessionPanel 不再渲染协同卡片 collabDock；App 把紧凑协同卡渲染进左侧 TaskList 且非全局悬浮", () => {
+describe("协同总入口在主区域「会话」展示交互、右侧统一会话只留聊天时间线", () => {
+  test("右侧 UnifiedSessionPanel 不含协同卡片；左侧列表不内嵌大卡片；App 通过 renderCollabSessionMain 放进主区会话视图", () => {
     render(<Harness tasks={[makeTask("t0")]} />);
     expect(screen.getByTestId("unified-session-panel")).toBeTruthy();
     expect(screen.queryByTestId("collab-status-banner")).toBeNull();
     expect(document.querySelector(".us-composer")).toBeTruthy();
 
-    // App 不再往右栏塞 collabDock，统一通过 renderCollabHubCard 交给左侧 TaskList 内嵌渲染
     expect(appTsxRaw).not.toContain("collabDock");
     expect(appTsxRaw).not.toContain("renderCollabDockForProject");
-    expect(appTsxRaw).toContain("renderCollabHubCard");
-    expect(appTsxRaw).toContain("compact");
-    expect(taskListTsxRaw).toContain('"collabHubCard"');
-    expect(taskListTsxRaw).toContain("renderCollabHubCard");
+    expect(appTsxRaw).toContain("renderCollabSessionMain");
+    expect(appTsxRaw).toContain("sessionView");
+    expect(taskListTsxRaw).not.toContain('"collabHubCard"');
+    expect(taskListTsxRaw).not.toContain("renderCollabHubCard");
   });
 });

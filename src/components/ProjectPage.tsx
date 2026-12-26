@@ -16,6 +16,7 @@ import type {
   LocalClaudeSession,
 } from "../types";
 import { taskSessionPath } from "../types";
+import { collabShortTitle } from "../utils/collabLogic";
 import type { AttentionSeenMap } from "../attentionSeen";
 import type { TaskPreset } from "../taskPresets";
 import type { QuickInput as QuickInputItem } from "../quickInputs";
@@ -124,8 +125,8 @@ export function ProjectPage({
   onUserNavigate,
   collabRuns,
   onOpenCollabHub,
-  expandedCollabHubRunId = null,
-  renderCollabHubCard,
+  collabSessionRunId = null,
+  renderCollabSessionMain,
   onCollabSteerSubmit,
   onCollabSteerToRun,
 }: {
@@ -222,9 +223,9 @@ export function ProjectPage({
   onUserNavigate?: () => void;
   collabRuns?: import("../types").CollabRunRecord[];
   onOpenCollabHub?: (runId: string) => void;
-  /** 左侧会话列表中当前内嵌展开总入口指挥卡的协同 run（null 全收起） */
-  expandedCollabHubRunId?: string | null;
-  renderCollabHubCard?: (run: import("../types").CollabRunRecord) => ReactNode;
+  /** 在主区域「会话」标签展示总入口会话的协同 runId（null 展示普通任务会话） */
+  collabSessionRunId?: string | null;
+  renderCollabSessionMain?: (run: import("../types").CollabRunRecord) => ReactNode;
   /** 右侧统一输入框发送前尝试分拣到协同总控；返回 true 表示已接管（右侧时间线直接展示问答），false 走普通统一派发 */
   onCollabSteerSubmit?: (text: string) => Promise<boolean>;
   /** 右侧时间线卡片「回复继续处理」锁定协同后：直接对指定协同 runId 追问并把回复写回右侧时间线 */
@@ -242,6 +243,7 @@ export function ProjectPage({
     openFiles,
     activeFilePath,
     openDiff,
+    mainView,
     showingFile,
     previewModes,
     rightPanelWidth,
@@ -270,6 +272,17 @@ export function ProjectPage({
   } = useProjectPanels({ sessionColorKey });
 
   const [mountedTaskIds, setMountedTaskIds] = useState<Set<string>>(() => new Set());
+
+  // 协同总入口会话：在主区域「会话」标签里展示与交互（点左侧协同主项进入；点普通任务/本地会话或卡片右上角 × 切回）
+  const activeCollabSessionRun =
+    collabSessionRunId && !localSession && !isNewTask
+      ? (collabRuns ?? []).find((r) => r.runId === collabSessionRunId && r.projectId === project.id && r.stage !== "cancelled") ?? null
+      : null;
+  const activeCollabSessionRunKey = activeCollabSessionRun?.runId ?? null;
+  const showingCollabSession = Boolean(activeCollabSessionRun && mainView === "session" && !openDiff && !showingFile);
+  useEffect(() => {
+    if (activeCollabSessionRunKey) showSessionView();
+  }, [activeCollabSessionRunKey, showSessionView]);
   // 改名中的任务（列表行里就地出输入框）与「会话标签上右键」的菜单坐标
   const [renamingTaskId, setRenamingTaskId] = useState<string | null>(null);
   const [sessionTabMenu, setSessionTabMenu] = useState<{ x: number; y: number } | null>(null);
@@ -387,17 +400,19 @@ export function ProjectPage({
   // 会话标签的标题：本地会话 / 当前任务 / 新建任务时占位。都没有就不显示会话标签。
   const sessionTabLabel = localSession
     ? t("mainTabs.localSession")
-    : selectedTask
-      ? (selectedTask.name ?? selectedTask.prompt)
-      : isNewTask
-        ? t("task.newTask")
-        : null;
+    : activeCollabSessionRun
+      ? `协同：${collabShortTitle(activeCollabSessionRun.objective, 16)}`
+      : selectedTask
+        ? (selectedTask.name ?? selectedTask.prompt)
+        : isNewTask
+          ? t("task.newTask")
+          : null;
   const activeFileTab = openFiles.find((tab) => tab.path === activeFilePath) ?? null;
   // 记录标签读的是当前选中任务的会话文件。**没有会话的任务不该有这个标签** ——
   // 否则切到这种任务时，终端被 showingRecord 藏起来、记录又渲染不出来，主区域就白了。
   const recordSessionPath = selectedTask ? taskSessionPath(selectedTask) : undefined;
-  const recordTabOpen = recordOpen && Boolean(recordSessionPath);
-  const showingRecordTab = showingRecord && Boolean(recordSessionPath);
+  const recordTabOpen = !activeCollabSessionRun && recordOpen && Boolean(recordSessionPath);
+  const showingRecordTab = !activeCollabSessionRun && showingRecord && Boolean(recordSessionPath);
   // 会话是一号标签，文件挨着它往后排，diff 作为覆盖层占最后一个标签。
   const mainTabKey: MainTabKey | null = openDiff
     ? "diff"
@@ -467,8 +482,7 @@ export function ProjectPage({
         onTaskDisplayWindowChange={onTaskDisplayWindowChange}
         collabRuns={collabRuns}
         onOpenCollabHub={onOpenCollabHub}
-        expandedCollabHubRunId={expandedCollabHubRunId}
-        renderCollabHubCard={renderCollabHubCard}
+        activeCollabSessionRunId={showingCollabSession ? activeCollabSessionRunKey : null}
       />
       <div style={s.mainContent}>
         {(sessionTabLabel !== null || openFiles.length > 0 || openDiff) && (
@@ -497,10 +511,10 @@ export function ProjectPage({
             onSelectRecord={openRecord}
             onCloseRecord={closeRecord}
             colors={tabColors}
-            sessionColorKey={sessionColorKey}
+            sessionColorKey={activeCollabSessionRun ? null : sessionColorKey}
             onPickColor={setTabColor}
             onSessionContextMenu={
-              selectedTask
+              !activeCollabSessionRun && selectedTask
                 ? (event) => {
                     // 标签上右键 = 对这条任务右键：同样的重命名 / 收藏 / 删除
                     event.preventDefault();
@@ -583,6 +597,10 @@ export function ProjectPage({
                   onResume={() => onResumeLocalSession(localSession)}
                   active={visible}
                 />
+              ) : showingCollabSession && activeCollabSessionRun ? (
+                <div className="collab-session-stage" data-testid="collab-session-main-stage">
+                  {renderCollabSessionMain?.(activeCollabSessionRun)}
+                </div>
               ) : null}
             </Suspense>
           </ErrorBoundary>
@@ -598,6 +616,7 @@ export function ProjectPage({
                 !openDiff &&
                 !isNewTask &&
                 !localSession &&
+                !showingCollabSession &&
                 !!selectedTask &&
                 task.id === selectedTaskId;
               return (

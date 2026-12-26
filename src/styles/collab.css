@@ -389,6 +389,81 @@
   gap: 4px;
 }
 
+/* ── 主区域「会话」视图里的协同总入口（铺满会话区，展示与交互都在会话窗口内） ── */
+.collab-session-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  position: relative;
+  z-index: 2;
+}
+
+.cl-banner-session {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  overflow: hidden;
+  border: none;
+  border-radius: 0;
+  background: var(--bg-panel);
+  padding: 10px 18px 12px;
+  gap: 6px;
+}
+
+.cl-banner-session .cl-banner-head {
+  flex-shrink: 0;
+}
+
+.cl-banner-session .cl-run-switcher-row {
+  flex-shrink: 0;
+}
+
+.cl-banner-session .cl-banner-objective {
+  flex-shrink: 0;
+}
+
+.cl-banner-session .cl-task-group {
+  flex-shrink: 0;
+  max-height: 58px;
+  overflow-y: auto;
+}
+
+.cl-banner-session .cl-steer-thread {
+  flex: 1 1 auto;
+  min-height: 60px;
+  max-height: none;
+  overflow-y: auto;
+  margin: 2px 0;
+  padding: 10px 12px;
+  gap: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-dim);
+  border-radius: 10px;
+}
+
+.cl-banner-session .cl-steer-msg {
+  max-width: 82%;
+  padding: 7px 11px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.cl-banner-session .cl-steer-box {
+  flex-shrink: 0;
+}
+
+.cl-banner-session .cl-followup-box {
+  flex-shrink: 0;
+}
+
+.cl-banner-session .cl-manual-row {
+  flex-shrink: 0;
+}
+
 .tl-collab-hub-title {
   display: flex;
   align-items: center;

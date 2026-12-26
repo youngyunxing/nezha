@@ -58,7 +58,6 @@ import {
   parseUnifiedCollabExplicitPrefix,
   pickCollabRunForRemoteSteer,
   pickCollabTargetForExplicitSteer,
-  resolveCollabRunForProject,
   migrateCollabTaskOwnership,
 } from "./utils/collabLogic";
 import { CollabStatusBanner } from "./components/collab/CollabStatusBanner";
@@ -2013,7 +2012,7 @@ function App() {
   /** 统一会话面板点击历史记录：切到左侧/主工作区对应会话窗口（活跃进 RunningView 终端，done 进回放，纯历史走 LocalSessionView） */
   function handleOpenUnifiedSessionTarget(target: import("./components/unified/UnifiedSessionPanel").UnifiedSessionOpenTarget) {
     userNavEpochRef.current += 1;
-    // 协同来源的统一会话记录：在左侧会话列表内嵌展开「这一条」协同的总入口对话卡并选中它的主执行任务（不再停留在别的协同上）
+    // 协同来源的统一会话记录：在主区域「会话」视图打开「这一条」协同的总入口并选中它的主执行任务
     if (target.collabRunId) {
       const targetRun = collab.runs.find((r) => r.runId === target.collabRunId);
       const pid = targetRun?.projectId ?? target.projectId;
@@ -2025,7 +2024,7 @@ function App() {
         if (primaryTaskId) {
           updateProjectView(pid, { selectedTaskId: primaryTaskId, isNewTask: false, localSession: null });
         }
-        openCollabHubInlineAndFocus(pid, target.collabRunId);
+        openCollabSessionInMain(pid, target.collabRunId);
         window.dispatchEvent(new CustomEvent("nezha:navigate-to-task", { detail: { projectId: pid, taskId: primaryTaskId } }));
         return;
       }
@@ -2305,47 +2304,45 @@ function App() {
     commitAndMerge: handleNaturalLanguageCommit,
   });
 
-  // 左侧会话列表内嵌协同指挥卡：记录「用户显式展开/收起」状态（未操作过的项目默认展开当前最相关的一条协同指挥卡，开箱即可在左侧对话）
-  // map 的 key 存在即表示用户显式操作过（值为 null 代表用户主动收起全部卡片，区别于 undefined 未设置走默认展开）
-  const [expandedCollabHubByProject, setExpandedCollabHubByProject] = useState<Record<string, string | null>>({});
+  // 协同总入口会话：点左侧协同主项在主区域「会话」视图打开（展示与交互都在会话窗口里），点普通任务/× 切回原会话
+  const [selectedCollabSessionByProject, setSelectedCollabSessionByProject] = useState<Record<string, string | null>>({});
   const [collabHubFocusNonce, setCollabHubFocusNonce] = useState(0);
 
-  function getExpandedCollabHubRunId(projectId: string): string | null {
-    if (Object.prototype.hasOwnProperty.call(expandedCollabHubByProject, projectId)) {
-      const explicitId = expandedCollabHubByProject[projectId];
-      if (explicitId && collab.runs.some((r) => r.runId === explicitId && r.projectId === projectId && r.stage !== "cancelled")) {
-        return explicitId;
-      }
-      return null;
-    }
-    return resolveCollabRunForProject(collab.runs, projectId)?.runId ?? null;
+  function getActiveCollabSessionRunId(projectId: string): string | null {
+    const id = selectedCollabSessionByProject[projectId] ?? null;
+    if (!id) return null;
+    return collab.runs.some((r) => r.runId === id && r.projectId === projectId && r.stage !== "cancelled") ? id : null;
   }
 
-  function toggleCollabHubInline(projectId: string, runId: string) {
-    const cur = getExpandedCollabHubRunId(projectId);
-    if (cur === runId) {
-      setExpandedCollabHubByProject((prev) => ({ ...prev, [projectId]: null }));
-      return;
-    }
-    setExpandedCollabHubByProject((prev) => ({ ...prev, [projectId]: runId }));
+  function clearCollabSessionSelection(projectId: string) {
+    setSelectedCollabSessionByProject((prev) => (prev[projectId] == null ? prev : { ...prev, [projectId]: null }));
+  }
+
+  function openCollabSessionInMain(projectId: string, runId: string) {
+    setSelectedCollabSessionByProject((prev) => ({ ...prev, [projectId]: runId }));
     setCollabHubFocusNonce((n) => n + 1);
+    const run = collab.runs.find((r) => r.runId === runId);
+    const primaryTaskId = run?.executorTaskId ?? run?.workerTaskIds?.[0] ?? getProjectView(projectId).selectedTaskId;
+    updateProjectView(projectId, {
+      selectedTaskId: primaryTaskId,
+      isNewTask: false,
+      localSession: null,
+    });
   }
 
-  function openCollabHubInlineAndFocus(projectId: string, runId: string) {
-    setExpandedCollabHubByProject((prev) => ({ ...prev, [projectId]: runId }));
-    setCollabHubFocusNonce((n) => n + 1);
-  }
-
-  // 渲染内嵌在左侧会话列表协同主项下方的总入口对话卡（对话流与回复都留在这里，不往右侧聊天框塞）
-  function renderCollabHubCardForProject(projectId: string, run: CollabRunRecord) {
+  // 渲染主区域「会话」标签里的协同总入口会话界面（对话流 + 输入框，交互发生在会话视图内）
+  function renderCollabSessionMainForProject(projectId: string, run: CollabRunRecord) {
     return (
       <CollabStatusBanner
         run={run}
         visible
-        compact
+        sessionView
         tasks={tasks}
-        onClose={() => setExpandedCollabHubByProject((prev) => ({ ...prev, [projectId]: null }))}
-        onJumpTask={navigateToDispatchTask}
+        onClose={() => clearCollabSessionSelection(projectId)}
+        onJumpTask={(pid, tid) => {
+          clearCollabSessionSelection(pid);
+          navigateToDispatchTask(pid, tid);
+        }}
         onCancel={collab.cancelRun}
         onResume={(id, opts) => {
           collab.resumeRun(id, opts);
@@ -2354,6 +2351,8 @@ function App() {
         onSubmitFollowUp={collab.submitFollowUp}
         onSteer={collab.steerFromUser}
         onPauseForUser={collab.pauseForUser}
+        runOptions={listCollabRunsForProject(collab.runs, projectId).slice(0, 10)}
+        onSelectRun={(targetRunId) => openCollabSessionInMain(projectId, targetRunId)}
         focusNonce={collabHubFocusNonce}
       />
     );
@@ -2456,7 +2455,7 @@ function App() {
     if (explicitIns !== null) {
       // 显式「给协同说… / 给总控说…」：本地直达协同总控，不等分拣模型
       instruction = explicitIns.trim();
-      targetRun = pid ? pickCollabTargetForExplicitSteer(pool, getExpandedCollabHubRunId(pid)) : null;
+      targetRun = pid ? pickCollabTargetForExplicitSteer(pool, getActiveCollabSessionRunId(pid)) : null;
       if (!targetRun) targetRun = pickCollabRunForRemoteSteer(collab.runs);
       if (!targetRun) {
         const reqId = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -2515,15 +2514,19 @@ function App() {
               selectedTaskId={view.selectedTaskId}
               isNewTask={view.isNewTask}
               localSession={view.localSession}
-              onSelectLocalSession={(session) => handleSelectLocalSession(project, session)}
+              onSelectLocalSession={(session) => {
+                clearCollabSessionSelection(project.id);
+                handleSelectLocalSession(project, session);
+              }}
               onResumeLocalSession={(session) => handleResumeLocalSession(project, session)}
-              onSelectTask={(id) =>
+              onSelectTask={(id) => {
+                clearCollabSessionSelection(project.id);
                 updateProjectView(project.id, {
                   selectedTaskId: id,
                   isNewTask: false,
                   localSession: null,
-                })
-              }
+                });
+              }}
               onDeleteTask={handleDeleteTask}
               onRestoreTask={handleRestoreTask}
               onToggleTaskStar={handleToggleTaskStar}
@@ -2575,9 +2578,9 @@ function App() {
               onMonoFontFamilyChange={setMonoFontFamily}
               dispatcher={dispatcher}
               collabRuns={collab.runs}
-              expandedCollabHubRunId={getExpandedCollabHubRunId(project.id)}
-              renderCollabHubCard={(run) => renderCollabHubCardForProject(project.id, run)}
-              onOpenCollabHub={(runId) => toggleCollabHubInline(project.id, runId)}
+              collabSessionRunId={getActiveCollabSessionRunId(project.id)}
+              renderCollabSessionMain={(run) => renderCollabSessionMainForProject(project.id, run)}
+              onOpenCollabHub={(runId) => openCollabSessionInMain(project.id, runId)}
               onCollabSteerSubmit={handleUnifiedCollabSteerFromRight}
               onCollabSteerToRun={sendUnifiedCollabSteerToRun}
               onOpenUnifiedRecord={handleOpenUnifiedSessionTarget}

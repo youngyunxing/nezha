@@ -36,6 +36,7 @@ export function CollabStatusBanner({
   onSelectRun,
   focusNonce = 0,
   compact = false,
+  sessionView = false,
 }: {
   run: CollabRunRecord | null;
   visible: boolean;
@@ -55,6 +56,8 @@ export function CollabStatusBanner({
   focusNonce?: number;
   /** 左侧会话列表内嵌紧凑模式：去掉冗长说明与折叠详情，固定高度内对话流弹性滚动、输入框固定底部 */
   compact?: boolean;
+  /** 主区域「会话」视图全尺寸模式：铺满会话区，对话流弹性滚动、底部固定输入框，展示与交互都在会话窗口里 */
+  sessionView?: boolean;
 }) {
   const [showPlan, setShowPlan] = useState(false);
   const [showReview, setShowReview] = useState(false);
@@ -181,10 +184,11 @@ export function CollabStatusBanner({
 
   return (
     <div
-      className={`${onSteer ? "cl-banner cl-banner-hub" : "cl-banner"}${compact ? " cl-banner-compact" : ""}`}
+      className={`${onSteer ? "cl-banner cl-banner-hub" : "cl-banner"}${compact ? " cl-banner-compact" : ""}${sessionView ? " cl-banner-session" : ""}`}
       data-testid="collab-status-banner"
       data-stage={run.stage}
       data-compact={compact ? "true" : "false"}
+      data-session-view={sessionView ? "true" : "false"}
     >
       <div className="cl-banner-head">
         <div className="cl-banner-title">
@@ -237,7 +241,7 @@ export function CollabStatusBanner({
         {run.error ? `错误：${run.error}` : run.budgetPauseReason ? run.budgetPauseReason : run.statusNote}
       </div>
 
-      {!compact && (
+      {!compact && !sessionView && (
       <div className="au-muted" data-testid="collab-budget-line">
         已用 token {run.usedTotalTokens.toLocaleString()}（预算不限 · 自动持续执行）· 已自动修复 {run.fixRoundsCompleted} 轮（最多 {run.limits.maxFixRounds} 轮）· 15 分钟无进展先自动轻推
         {manualPaused ? "（你已手动暂停编排，进程未终止）" : needsHumanConfirm ? "（需要你确认，已推送提醒）" : ""}
@@ -262,7 +266,7 @@ export function CollabStatusBanner({
               </button>
             ))}
           </div>
-          {!compact && (
+          {!compact && !sessionView && (
             <div className="au-muted cl-hint">
               {onSteer
                 ? "平时不用你盯着也不用点按钮：想改方向直接在下面跟协同总入口说（运行中也能说）；只有卡住需要你拍板时才会主动通知你。点上方芯片可看子 Agent 终端。"
@@ -271,11 +275,11 @@ export function CollabStatusBanner({
           )}
         </>
       )}
-      {!compact && run.parallelWorkers && linkedTasks.length > 0 && (
+      {!compact && !sessionView && run.parallelWorkers && linkedTasks.length > 0 && (
         <div className="au-muted">并行 worktree 跑完会自动原子合入主工作区（不 commit）；只有你说「提交」才会 git commit。</div>
       )}
 
-      {!compact && run.plan && (
+      {!compact && !sessionView && run.plan && (
         <div className="au-details">
           <button type="button" className="au-btn au-btn-ghost" onClick={() => setShowPlan((v) => !v)}>
             {showPlan ? "收起" : "展开"} Planner 计划（{run.plan.steps.length} 步）
@@ -294,7 +298,7 @@ export function CollabStatusBanner({
         </div>
       )}
 
-      {!compact && lastReview && (
+      {!compact && !sessionView && lastReview && (
         <div className="au-details">
           <button type="button" className="au-btn au-btn-ghost" onClick={() => setShowReview((v) => !v)}>
             {showReview ? "收起" : "展开"} 最近审查：{lastReview.effectivePass ? "通过" : "需修改"}（{lastReview.findings.length} 条）
@@ -389,7 +393,7 @@ export function CollabStatusBanner({
         </div>
       )}
 
-      {!compact && canShowFollowup && onSubmitFollowUp && (
+      {!compact && !sessionView && canShowFollowup && onSubmitFollowUp && (
         <div className="cl-followup-box" data-testid="collab-followup-box">
           <textarea
             className="cl-followup-input"
