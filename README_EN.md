@@ -145,10 +145,10 @@ Expect `Identifier=com.hanshutx.nezha`, an `Apple Development` authority, the ma
 
 ### Installation Path & Replacement
 
-We keep the installed bundle at `/Applications/NeZha.app` (and bundle id `com.hanshutx.nezha`, data dir `~/.nezha`) to preserve TCC permissions and Dock pinning; the menu bar, window title, and About panel show “FlowRouter” (Chinese brand name “飞流”).
+Install the bundle at `/Applications/飞流.app` (on-disk basename `飞流.app`, so Finder/Dock show the Chinese name “飞流”; macOS shows `NeZha` when the file itself is named `NeZha.app` for non-localized bundles). Keep bundle id `com.hanshutx.nezha`, data dir `~/.nezha`, and `CFBundleExecutable = nezha` unchanged to preserve TCC permissions and data. English brand name is **`FlowRouter`** (no space).
 
-- **Normal replacement**: quit the running app (`⌘Q`), `mv /Applications/NeZha.app /tmp/NeZha-prev.app`, then `ditto "$app" /Applications/NeZha.app` and verify `codesign` + `cmp`.
-- **Zero-downtime replacement (no kill)**: atomically `mv` the old `.app` into a fresh `/tmp` backup directory (preserving inode for running processes), `ditto` the new `.app` into `/Applications/NeZha.app`, verify `codesign --verify --deep --strict` and `cmp`, and let the user manually restart when convenient.
+- **Normal replacement**: quit the running app (`⌘Q`), move any old `NeZha.app` / `飞流.app` in `/Applications` to a `/tmp` backup, set `app="src-tauri/target/release/bundle/macos/飞流.app"`, run `ditto "$app" /Applications/飞流.app`, then `touch` + `lsregister -f` and verify `codesign` + `cmp` and Finder `displayed name` = `飞流`.
+- **Zero-downtime replacement (no kill)**: atomically `mv` the old `.app` into a fresh `/tmp` backup directory (preserving inode for running processes), `ditto` the new `飞流.app` into `/Applications/飞流.app`, run `touch` + `lsregister -f` and verify `codesign --verify --deep --strict`, `cmp` and Finder `displayed name` = `飞流`, and let the user manually restart when convenient (if an old Dock pin pointed to `/Applications/NeZha.app` shows a question mark, drag `飞流` from Applications back onto the Dock).
 
 ### Notes & Known Limits
 

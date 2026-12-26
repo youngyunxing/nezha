@@ -120,7 +120,7 @@
 详细配置说明（模型 Key、微信/飞书首次接入、白名单本人锁定、文件存放位置、备份卸载）请直接阅读 [**《使用与配置指南》**](./docs/使用与配置指南.md)。最简上手路径：
 
 1. **先装好 Claude Code（≥2.1.110）并确保终端里 `claude` 能正常对话**（官方订阅、`~/.claude/settings.json` 配 `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`、或 CC Switch 三选一均可）。飞流**本身不保存模型 API Key**。
-2. **获取 App**：从 GitHub Release 下载 DMG（CI 默认未做 Apple 公证，首次打开如提示「已损坏」，执行 `xattr -rd com.apple.quarantine /Applications/NeZha.app`），或本地运行：
+2. **获取 App**：从 GitHub Release 下载 DMG（CI 默认未做 Apple 公证，首次打开如提示「已损坏」，执行 `xattr -rd com.apple.quarantine /Applications/飞流.app`），或本地运行：
    ```bash
    pnpm install
    pnpm build && pnpm tauri build --bundles app
@@ -132,7 +132,7 @@
    - 飞书：填自建应用 `App ID` / `App Secret` 保存后 10 分钟内给机器人发一条飞书私信，自动锁定你的 `open_id` 白名单。纯文本收发，**无需配置卡片回调**。
    - 注意：微信 token 或飞书 `app_id` 不要同时交给 cc-connect 和飞流两边收消息（会互抢/分流导致消息丢失）。
 5. **权限默认零打扰智能放权**：日常操作与代码修改自动执行不打扰你；删文件 `rm` 自动移入 macOS 废纸篓（可找回、不弹窗），其余操作不再找你批权限。
-6. 安装路径保持 `/Applications/NeZha.app`、bundle id `com.hanshutx.nezha`、数据目录 `~/.nezha`，以保护老用户的 TCC 权限与既有数据（菜单栏/Dock/窗口标题显示中文 `飞流`（英文品牌名统一无空格 `FlowRouter`））。
+6. 安装路径为 `/Applications/飞流.app`（磁盘文件名就叫「飞流.app」，保证 Dock/Finder 按文件名显示中文「飞流」；macOS 对非本地化 bundle 在文件名叫 `NeZha.app` 时 Finder 会显示 `NeZha`）；bundle id 仍为 `com.hanshutx.nezha`、数据目录仍为 `~/.nezha`、主二进制仍为 `nezha`，保护 TCC 权限与既有数据。英文品牌名统一无空格 `FlowRouter`。
 
 ## 开发与构建
 
@@ -207,8 +207,8 @@ codesign -d -r- "$app" 2>&1
 
 替换已安装应用：
 
-- **常规方式（推荐先正常退出）**：在 App 内 `⌘Q` 退出后执行 `mv /Applications/NeZha.app /tmp/NeZha-prev.app && ditto "$app" /Applications/NeZha.app`，再 `codesign --verify --deep --strict /Applications/NeZha.app`，确认 `CFBundleExecutable` 对应的二进制 `cmp` 一致。
-- **不中断运行中会话的原子替换（方式 A）**：当旧 App 仍在跑且不想打断子会话时，先 `mktemp -d /tmp/nezha-prev-XXXXXX`，`mv /Applications/NeZha.app <备份目录>/NeZha.app`（同卷原子移动保留 inode，运行中进程继续使用旧二进制句柄），再 `ditto "$app" /Applications/NeZha.app` 并用 `cmp` 比对二进制、`codesign --verify --deep --strict` 验签。**不要强杀旧进程**；手动退出旧 App 重开即生效，确认无误后再清理备份（`/usr/bin/trash <备份目录>`）。
+- **常规方式（推荐先正常退出）**：设 `app="src-tauri/target/release/bundle/macos/飞流.app"`。在 App 内 `⌘Q` 退出后把旧 App（`NeZha.app` 或旧 `飞流.app`）移到 `/tmp` 备份，再 `ditto "$app" /Applications/飞流.app`，执行 `touch /Applications/飞流.app` 与 `lsregister -f /Applications/飞流.app`，用 `codesign --verify --deep --strict /Applications/飞流.app` 验签并核对 `CFBundleDisplayName = 飞流`、`cmp` 二进制一致。若 `/Applications` 曾同时存在旧 `NeZha.app`，替换完务必让目录里只保留 `飞流.app` 一个（否则 Spotlight 会出现两个）。
+- **不中断运行中会话的原子替换（方式 A）**：设 `app="src-tauri/target/release/bundle/macos/飞流.app"`。当旧 App 仍在跑且不想打断子会话时，先 `mktemp -d /tmp/feiliu-prev-XXXXXX`，把当前运行的旧包（`/Applications/NeZha.app` 或旧的 `/Applications/飞流.app`）`mv` 到 `<备份目录>/`（同卷原子移动保留 inode，运行中进程继续使用旧二进制句柄），再 `ditto "$app" /Applications/飞流.app` 并执行 `touch` + `lsregister -f` 刷新 LaunchServices、`cmp` 主程序与 `flow-tool` sidecar、`codesign --verify --deep --strict` 验签、核对 `Authority` 证书链一致。**不要强杀旧进程**；用户 `⌘Q` 退出后从 Dock/应用程序里的「飞流」重开即生效。**注意**：若 Dock 上固定的是旧的 `/Applications/NeZha.app` 图标，因路径改名旧固定项可能失效（显示问号），直接从应用程序文件夹把「飞流」拖进 Dock 固定即可。
 
 ### 常见构建问题
 
