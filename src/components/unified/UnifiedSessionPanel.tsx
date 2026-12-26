@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowUpRight, Check, Copy, Loader2, MessageSquare, Send, X } from "lucide-react";
@@ -31,6 +31,7 @@ interface TimelineRow {
   collabRunId?: string | null;
   collabStageText?: string | null;
   collabStageOk?: boolean;
+  isCollabReply?: boolean;
   projectId?: string | null;
   sessionId?: string | null;
   sessionPath?: string | null;
@@ -61,8 +62,8 @@ export function UnifiedSessionPanel({
   onOpenTarget,
   onClosePanel,
   active = true,
-  collabDock,
   collabRuns = [],
+  onCollabSteerSubmit,
 }: {
   dispatcher: DispatcherApi;
   tasks: Task[];
@@ -70,9 +71,9 @@ export function UnifiedSessionPanel({
   onOpenTarget: (target: UnifiedSessionOpenTarget) => void;
   onClosePanel?: () => void;
   active?: boolean;
-  /** 内嵌在输入框正上方的协同进度/交互插槽（流式布局，绝不覆盖输入框） */
-  collabDock?: ReactNode;
   collabRuns?: CollabRunRecord[];
+  /** 右侧统一输入框发送前分拣协同意图；返回 true 表示已转给协同总控并把问答展示在右侧时间线 */
+  onCollabSteerSubmit?: (text: string) => Promise<boolean>;
 }) {
   const {
     draft,
@@ -92,6 +93,7 @@ export function UnifiedSessionPanel({
   const [records, setRecords] = useState<UnifiedSessionRecord[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [collabSteerBusy, setCollabSteerBusy] = useState(false);
 
   const initialFocusEnabledRef = useRef(active);
 
@@ -204,7 +206,7 @@ export function UnifiedSessionPanel({
         : t?.name || r.taskTitle || "会话";
       const liveCollabReply =
         isCollabRow && boundRun
-          ? `这次协同当前状态：${collabStageLabel(boundRun)}${boundRun.statusNote ? ` · ${boundRun.statusNote}` : ""}。点此条直接打开这次协同的总入口（右下协同卡与主区对应任务一起切过去）。`
+          ? `这次协同当前状态：${collabStageLabel(boundRun)}${boundRun.statusNote ? ` · ${boundRun.statusNote}` : ""}。点此条打开这次协同的总入口（左侧会话列表里的协同对话卡展开，主区同步切到对应任务）。`
           : r.replyText;
       out.push({
         key: `r:${r.id}`,
@@ -221,6 +223,8 @@ export function UnifiedSessionPanel({
         collabRunId: boundRun?.runId ?? r.collabRunId ?? undefined,
         collabStageText: boundRun ? collabStageLabel(boundRun) : null,
         collabStageOk: boundRun ? boundRun.stage === "done" : undefined,
+        isCollabReply:
+          !isCollabRow && !r.taskId && (Boolean(r.collabRunId) || r.taskTitle.startsWith("协同：") || r.taskTitle === "协同总入口"),
       });
     }
 
@@ -247,8 +251,26 @@ export function UnifiedSessionPanel({
   const showConfirmPanel = snapshot.phase === "confirm";
 
   const handleSend = () => {
-    if (!draft.trim() || routing) return;
+    const text = draft.trim();
+    if (!text || routing || collabSteerBusy) return;
     stickToBottomRef.current = true;
+    // 先在右侧分拣「是否在对已有协同说话」：是则转给协同总控并把问答写进右侧时间线（在哪儿问就在哪儿回复）
+    if (onCollabSteerSubmit) {
+      setCollabSteerBusy(true);
+      void onCollabSteerSubmit(text)
+        .then((handled) => {
+          if (handled) {
+            setDraft((prev) => (prev.trim() === text ? "" : prev));
+          } else {
+            void submit();
+          }
+        })
+        .catch(() => {
+          void submit();
+        })
+        .finally(() => setCollabSteerBusy(false));
+      return;
+    }
     void submit();
   };
 
@@ -290,8 +312,11 @@ export function UnifiedSessionPanel({
             const liveTask = row.taskId ? tasks.find((t) => t.id === row.taskId) : undefined;
             const isQueued = row.status === "queued";
             const isWaiting = row.status === "waiting_reply";
-            const badge =
-              isQueued
+            const badge = row.isCollabReply
+              ? row.status === "waiting_reply"
+                ? "协同回复中…"
+                : "协同总控回复"
+              : isQueued
                 ? `排队第 ${row.queuePos ?? 1} 位`
                 : isWaiting
                   ? liveTask?.status === "input_required"
@@ -302,15 +327,17 @@ export function UnifiedSessionPanel({
                     : row.status === "collab"
                       ? row.collabStageText ?? "多模型协同"
                       : "已派发";
-            const tone = isQueued
-              ? "warn"
-              : isWaiting
-                ? "info"
-                : row.status === "completed" || row.collabStageOk
-                  ? "ok"
-                  : row.collabStageText
-                    ? "info"
-                    : "muted";
+            const tone = row.isCollabReply
+              ? "info"
+              : isQueued
+                ? "warn"
+                : isWaiting
+                  ? "info"
+                  : row.status === "completed" || row.collabStageOk
+                    ? "ok"
+                    : row.collabStageText
+                      ? "info"
+                      : "muted";
             const needExpand = Boolean(row.replyText && row.replyText.length > 420);
             const shownReply = row.replyText && !expanded[row.key] ? row.replyText.slice(0, 420) : row.replyText;
             const testKey = row.key.replace(":", "-");
@@ -482,14 +509,13 @@ export function UnifiedSessionPanel({
           </div>
         )}
 
-        {collabDock}
         <div className="us-composer">
           <textarea
             ref={taRef}
             className="us-textarea"
             aria-label="统一会话需求输入"
             rows={3}
-            placeholder="直接说需求（可说「用 Kimi」指定模型、「提交」自动提交代码）…"
+            placeholder="直接说需求（问协同可写「给协同说…」或直接提协同进展；也可说「用 Kimi」、「提交」）…"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -503,9 +529,9 @@ export function UnifiedSessionPanel({
             <span className="us-composer-foot-left">
               <span className="us-hint">Enter 发送 · Shift+Enter 换行 · 自动跳转</span>
             </span>
-            <button type="button" className="us-send-btn" disabled={!draft.trim() || routing} onClick={handleSend}>
-              {routing ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}
-              {routing ? "判断中…" : "发送"}
+            <button type="button" className="us-send-btn" disabled={!draft.trim() || routing || collabSteerBusy} onClick={handleSend}>
+              {routing || collabSteerBusy ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}
+              {collabSteerBusy ? "总控处理中…" : routing ? "判断中…" : "发送"}
             </button>
           </div>
         </div>

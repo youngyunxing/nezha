@@ -35,7 +35,8 @@ export function TaskPanel({
   taskDisplayWindow,
   collabRuns,
   onOpenCollabHub,
-  activeCollabRunId = null,
+  expandedCollabHubRunId = null,
+  renderCollabHubCard,
   onTaskDisplayWindowChange,
 }: {
   project: Project;
@@ -72,7 +73,8 @@ export function TaskPanel({
   onTaskDisplayWindowChange: (window: TaskDisplayWindow) => void;
   collabRuns?: CollabRunRecord[];
   onOpenCollabHub?: (runId: string) => void;
-  activeCollabRunId?: string | null;
+  expandedCollabHubRunId?: string | null;
+  renderCollabHubCard?: (run: CollabRunRecord) => React.ReactNode;
 }) {
   const { t } = useI18n();
   const [query, setQuery] = useState("");
@@ -210,7 +212,8 @@ export function TaskPanel({
         onTaskDisplayWindowChange={onTaskDisplayWindowChange}
         collabRuns={collabRuns}
         onOpenCollabHub={onOpenCollabHub}
-        activeCollabRunId={activeCollabRunId}
+        expandedCollabHubRunId={expandedCollabHubRunId}
+        renderCollabHubCard={renderCollabHubCard}
       />
     </div>
   );

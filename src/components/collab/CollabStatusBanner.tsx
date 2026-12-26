@@ -35,6 +35,7 @@ export function CollabStatusBanner({
   runOptions,
   onSelectRun,
   focusNonce = 0,
+  compact = false,
 }: {
   run: CollabRunRecord | null;
   visible: boolean;
@@ -52,6 +53,8 @@ export function CollabStatusBanner({
   onSelectRun?: (runId: string) => void;
   /** 每次显式点选左侧协同主项递增，驱动切到目标 run 渲染完成后再聚焦其输入框 */
   focusNonce?: number;
+  /** 左侧会话列表内嵌紧凑模式：去掉冗长说明与折叠详情，固定高度内对话流弹性滚动、输入框固定底部 */
+  compact?: boolean;
 }) {
   const [showPlan, setShowPlan] = useState(false);
   const [showReview, setShowReview] = useState(false);
@@ -90,7 +93,7 @@ export function CollabStatusBanner({
   useEffect(() => {
     const el = steerThreadRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [steerMsgCount, runIdKey]);
+  }, [steerMsgCount, runIdKey, followupBusy]);
 
   useEffect(() => {
     setFollowupDraft("");
@@ -177,15 +180,20 @@ export function CollabStatusBanner({
   };
 
   return (
-    <div className={onSteer ? "cl-banner cl-banner-hub" : "cl-banner"} data-testid="collab-status-banner" data-stage={run.stage}>
+    <div
+      className={`${onSteer ? "cl-banner cl-banner-hub" : "cl-banner"}${compact ? " cl-banner-compact" : ""}`}
+      data-testid="collab-status-banner"
+      data-stage={run.stage}
+      data-compact={compact ? "true" : "false"}
+    >
       <div className="cl-banner-head">
         <div className="cl-banner-title">
-          <span className="cl-hub-tag">协同总入口</span>
+          {!compact && <span className="cl-hub-tag">协同总入口</span>}
           <span className="au-pill" data-tone={run.stage === "done" ? "ok" : run.stage === "failed" ? "danger" : active || paused ? "accent" : "warn"}>
             {active ? <Loader2 size={11} className="au-spin" /> : paused ? <PauseCircle size={11} /> : null}
             {collabStageLabel(run)}
           </span>
-          {(nonBudgetPaused || manualPaused) && (
+          {!compact && (nonBudgetPaused || manualPaused) && (
             <span className="au-pill cl-tag-gap" data-tone="warn" data-testid="collab-non-budget-tag">
               {manualPaused ? "手动暂停接管" : "非预算暂停"}
             </span>
@@ -196,7 +204,7 @@ export function CollabStatusBanner({
         </button>
       </div>
 
-      {runOptions && runOptions.length > 1 && onSelectRun && (
+      {!compact && runOptions && runOptions.length > 1 && onSelectRun && (
         <div className="cl-run-switcher-row">
           <span className="au-muted cl-hint">切换协同：</span>
           <select
@@ -216,17 +224,25 @@ export function CollabStatusBanner({
           </select>
         </div>
       )}
-      <div className="cl-banner-objective" title={run.objective}>
-        {run.objective.slice(0, 72)}
-      </div>
-      <div className="au-muted" data-testid="collab-status-note">
+      {!compact && (
+        <div className="cl-banner-objective" title={run.objective}>
+          {run.objective.slice(0, 72)}
+        </div>
+      )}
+      <div
+        className={compact ? "au-muted cl-note-compact" : "au-muted"}
+        data-testid="collab-status-note"
+        title={run.error ? `错误：${run.error}` : run.budgetPauseReason ? run.budgetPauseReason : run.statusNote}
+      >
         {run.error ? `错误：${run.error}` : run.budgetPauseReason ? run.budgetPauseReason : run.statusNote}
       </div>
 
+      {!compact && (
       <div className="au-muted" data-testid="collab-budget-line">
         已用 token {run.usedTotalTokens.toLocaleString()}（预算不限 · 自动持续执行）· 已自动修复 {run.fixRoundsCompleted} 轮（最多 {run.limits.maxFixRounds} 轮）· 15 分钟无进展先自动轻推
         {manualPaused ? "（你已手动暂停编排，进程未终止）" : needsHumanConfirm ? "（需要你确认，已推送提醒）" : ""}
       </div>
+      )}
 
       {linkedTasks.length > 0 && (
         <>
@@ -236,27 +252,30 @@ export function CollabStatusBanner({
                 key={t.id}
                 type="button"
                 className="au-chip"
-                title={`打开任务会话查看实时输出：${t.prompt.slice(0, 80)}`}
+                title={`打开任务会话查看实时输出：${t.name || t.prompt.slice(0, 40)}`}
                 onClick={() => onJumpTask(run.projectId, t.id)}
               >
-                {run.parallelWorkers && t.id !== run.executorTaskId ? `子任务 ${idx}` : run.parallelWorkers ? "主执行器" : "执行器"}
-                ：{t.name || t.prompt.slice(0, 10)}（{STATUS_ZH[t.status] ?? t.status}）
+                {compact
+                  ? `${(t.name || t.prompt).slice(0, 6)}（${STATUS_ZH[t.status] ?? t.status}）`
+                  : `${run.parallelWorkers && t.id !== run.executorTaskId ? `子任务 ${idx}` : run.parallelWorkers ? "主执行器" : "执行器"}：${t.name || t.prompt.slice(0, 10)}（${STATUS_ZH[t.status] ?? t.status}）`}
                 <ExternalLink size={10} />
               </button>
             ))}
           </div>
-          <div className="au-muted cl-hint">
-            {onSteer
-              ? "平时不用你盯着也不用点按钮：想改方向直接在下面跟协同总入口说（运行中也能说）；只有卡住需要你拍板时才会主动通知你。点上方芯片可看子 Agent 终端。"
-              : "点任务芯片打开对应 Claude 终端看实时输出；确需手动结束或取消时可展开下方「手动接管」。"}
-          </div>
+          {!compact && (
+            <div className="au-muted cl-hint">
+              {onSteer
+                ? "平时不用你盯着也不用点按钮：想改方向直接在下面跟协同总入口说（运行中也能说）；只有卡住需要你拍板时才会主动通知你。点上方芯片可看子 Agent 终端。"
+                : "点任务芯片打开对应 Claude 终端看实时输出；确需手动结束或取消时可展开下方「手动接管」。"}
+            </div>
+          )}
         </>
       )}
-      {run.parallelWorkers && linkedTasks.length > 0 && (
+      {!compact && run.parallelWorkers && linkedTasks.length > 0 && (
         <div className="au-muted">并行 worktree 跑完会自动原子合入主工作区（不 commit）；只有你说「提交」才会 git commit。</div>
       )}
 
-      {run.plan && (
+      {!compact && run.plan && (
         <div className="au-details">
           <button type="button" className="au-btn au-btn-ghost" onClick={() => setShowPlan((v) => !v)}>
             {showPlan ? "收起" : "展开"} Planner 计划（{run.plan.steps.length} 步）
@@ -275,7 +294,7 @@ export function CollabStatusBanner({
         </div>
       )}
 
-      {lastReview && (
+      {!compact && lastReview && (
         <div className="au-details">
           <button type="button" className="au-btn au-btn-ghost" onClick={() => setShowReview((v) => !v)}>
             {showReview ? "收起" : "展开"} 最近审查：{lastReview.effectivePass ? "通过" : "需修改"}（{lastReview.findings.length} 条）
@@ -313,8 +332,14 @@ export function CollabStatusBanner({
 
       {questionWaitPaused && (
         <div className="cl-question-wait-box" data-testid="collab-question-wait-hint" role="status">
-          <strong>需要你拍板一下（只需回答提问，不用点继续）：</strong>
-          点上方带「待输入」的子 Agent 芯片去回答它的提问；你答完后我会自动接着跑。
+          {compact ? (
+            <span>点上方「待输入」芯片去答提问，答完自动继续。</span>
+          ) : (
+            <>
+              <strong>需要你拍板一下（只需回答提问，不用点继续）：</strong>
+              点上方带「待输入」的子 Agent 芯片去回答它的提问；你答完后我会自动接着跑。
+            </>
+          )}
         </div>
       )}
 
@@ -342,11 +367,11 @@ export function CollabStatusBanner({
             aria-expanded={showManualControls}
             onClick={() => setShowManualControls((v) => !v)}
           >
-            {showManualControls ? "收起手动接管 ▾" : "手动接管选项（一般不用点）▸"}
+            {compact ? (showManualControls ? "收起接管 ▾" : "手动接管 ▸") : showManualControls ? "收起手动接管 ▾" : "手动接管选项（一般不用点）▸"}
           </button>
         </div>
       )}
-      {showManualControls && (active || paused) && (
+      {showManualControls && (active || paused || failed) && (
         <div className="au-chips cl-manual-controls" data-testid="collab-manual-controls">
           {active && onPauseForUser && (
             <button type="button" className="au-btn" onClick={() => onPauseForUser(run.runId)} data-testid="collab-pause-user-btn">
@@ -364,7 +389,7 @@ export function CollabStatusBanner({
         </div>
       )}
 
-      {canShowFollowup && onSubmitFollowUp && (
+      {!compact && canShowFollowup && onSubmitFollowUp && (
         <div className="cl-followup-box" data-testid="collab-followup-box">
           <textarea
             className="cl-followup-input"
@@ -399,7 +424,7 @@ export function CollabStatusBanner({
           )}
         </div>
       )}
-      {showParallelFollowupHint && !onSteer && (
+      {!compact && showParallelFollowupHint && !onSteer && (
         <div className="au-muted cl-hint">并行多子任务：点上方某个子任务芯片进其终端窗口直接补充要求，避免一条指令同时改多个 worktree。</div>
       )}
 
@@ -417,6 +442,12 @@ export function CollabStatusBanner({
                   <div className="cl-steer-text">{m.text}</div>
                 </div>
               ))
+            )}
+            {followupBusy && (
+              <div className="cl-steer-msg" data-role="hub" data-testid="collab-steer-thinking">
+                <div className="cl-steer-role">协同总控</div>
+                <div className="cl-steer-text">总控正在理解并安排子 Agent…</div>
+              </div>
             )}
           </div>
           {run.stage !== "cancelled" && (
@@ -438,7 +469,7 @@ export function CollabStatusBanner({
                   data-testid="collab-steer-input"
                 />
                 <div className="cl-followup-foot">
-                  <span className="au-muted cl-hint">总控翻译成各子任务指令并安全下发，完成后照常交叉审查</span>
+                  <span className="au-muted cl-hint">{compact ? "Enter 发送 · Shift+Enter 换行" : "总控翻译成各子任务指令并安全下发，完成后照常交叉审查"}</span>
                   <button
                     type="button"
                     className="au-btn au-btn-primary"
@@ -446,7 +477,7 @@ export function CollabStatusBanner({
                     disabled={followupBusy || !followupDraft.trim()}
                     data-testid="collab-steer-send"
                   >
-                    <Send size={11} /> {followupBusy ? "总控分析中…" : "发给协同总控"}
+                    <Send size={11} /> {compact ? (followupBusy ? "分析中…" : "发送") : followupBusy ? "总控分析中…" : "发给协同总控"}
                   </button>
                 </div>
                 {followupError && (

@@ -122,10 +122,11 @@ export function ProjectPage({
   dispatcher,
   onOpenUnifiedRecord,
   onUserNavigate,
-  collabDock,
   collabRuns,
   onOpenCollabHub,
-  activeCollabRunId = null,
+  expandedCollabHubRunId = null,
+  renderCollabHubCard,
+  onCollabSteerSubmit,
 }: {
   project: Project;
   visible?: boolean;
@@ -218,11 +219,13 @@ export function ProjectPage({
   dispatcher?: ReturnType<typeof useDispatcher>;
   onOpenUnifiedRecord?: (target: UnifiedSessionOpenTarget) => void;
   onUserNavigate?: () => void;
-  collabDock?: ReactNode;
   collabRuns?: import("../types").CollabRunRecord[];
   onOpenCollabHub?: (runId: string) => void;
-  /** 右侧统一会话 dock 当前展示的协同 run（仅当右栏切到 unified 时高亮左侧对应协同主项） */
-  activeCollabRunId?: string | null;
+  /** 左侧会话列表中当前内嵌展开总入口指挥卡的协同 run（null 全收起） */
+  expandedCollabHubRunId?: string | null;
+  renderCollabHubCard?: (run: import("../types").CollabRunRecord) => ReactNode;
+  /** 右侧统一输入框发送前尝试分拣到协同总控；返回 true 表示已接管（右侧时间线直接展示问答），false 走普通统一派发 */
+  onCollabSteerSubmit?: (text: string) => Promise<boolean>;
 }) {
   // 会话标签的配色键：按任务 / 本地会话记（见 mainTabs.ts）
   const sessionColorKey = selectedTaskId
@@ -461,7 +464,8 @@ export function ProjectPage({
         onTaskDisplayWindowChange={onTaskDisplayWindowChange}
         collabRuns={collabRuns}
         onOpenCollabHub={onOpenCollabHub}
-        activeCollabRunId={rightPanel === "unified" ? activeCollabRunId : null}
+        expandedCollabHubRunId={expandedCollabHubRunId}
+        renderCollabHubCard={renderCollabHubCard}
       />
       <div style={s.mainContent}>
         {(sessionTabLabel !== null || openFiles.length > 0 || openDiff) && (
@@ -694,8 +698,8 @@ export function ProjectPage({
                   onOpenTarget={(t) => onOpenUnifiedRecord?.(t)}
                   onClosePanel={() => handleTogglePanel("unified")}
                   active={visible}
-                  collabDock={collabDock}
                   collabRuns={collabRuns}
+                  onCollabSteerSubmit={onCollabSteerSubmit}
                 />
               </ErrorBoundary>
             </div>

@@ -376,6 +376,28 @@ export function migrateCollabTaskOwnership(
   return { nextTasks, changedIds };
 }
 
+/** 右侧统一会话输入框里的显式协同前缀：「给协同说…」「对协同说…」「给总控说…」（注意不抢 `/collab`，桌面 `/collab` 保留给「新建协同」）。 */
+export function parseUnifiedCollabExplicitPrefix(text: string): string | null {
+  const raw = text ?? "";
+  // 不带「说」字时必须紧跟冒号，避免误吞「给协同项目加一个按钮」这类正常需求
+  const m = raw.match(/^\s*(?:给协同说|对协同说|给总控说)\s*[:：]?\s*([\s\S]+)$/) ?? raw.match(/^\s*(?:给协同|给总控)\s*[:：]\s*([\s\S]+)$/);
+  if (!m) return null;
+  const ins = m[1].trim();
+  return ins || null;
+}
+
+/** 显式「给协同说」未点名具体哪条协同时的目标 run：当前展开的协同卡优先，其次最近活跃未取消的协同。 */
+export function pickCollabTargetForExplicitSteer(
+  runsForProject: readonly CollabRunRecord[],
+  expandedRunId?: string | null,
+): CollabRunRecord | null {
+  if (expandedRunId) {
+    const hit = runsForProject.find((r) => r.runId === expandedRunId && r.stage !== "cancelled");
+    if (hit) return hit;
+  }
+  return pickCollabRunForRemoteSteer(runsForProject);
+}
+
 /** 远程（微信/飞书）「给协同说…」要对话的协同 run：优先最近活跃的（活跃/暂停/失败），没有活跃则取最近一条未取消记录（done 也可继续指挥）。 */
 export function pickCollabRunForRemoteSteer(runs: readonly CollabRunRecord[]): CollabRunRecord | null {
   const candidates = runs.filter((r) => r.stage !== "cancelled");

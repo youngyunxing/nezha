@@ -7,6 +7,7 @@ import { useDispatcher } from "../hooks/useDispatcher";
 import type { ViewSnapshot } from "../utils/dispatchExecutor";
 import { UnifiedSessionPanel, type UnifiedSessionOpenTarget } from "../components/unified/UnifiedSessionPanel";
 import appTsxRaw from "../../src/App.tsx?raw";
+import taskListTsxRaw from "../components/task-panel/TaskList.tsx?raw";
 import { DispatcherBanner } from "../components/dispatcher/DispatcherBanner";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
@@ -74,11 +75,9 @@ const invokeState = {
 function Harness({
   tasks,
   onOpenTarget,
-  collabDock,
 }: {
   tasks: Task[];
   onOpenTarget?: (t: UnifiedSessionOpenTarget) => void;
-  collabDock?: React.ReactNode;
 }) {
   const [view, setView] = useState<ViewSnapshot>({
     projectId: "p1",
@@ -119,7 +118,6 @@ function Harness({
         tasks={tasks}
         projects={PROJECTS}
         onOpenTarget={onOpenTarget ?? (() => {})}
-        collabDock={collabDock}
       />
       <DispatcherBanner
         banner={dispatcher.snapshot.banner}
@@ -359,30 +357,19 @@ describe("右侧统一会话面板 UnifiedSessionPanel", () => {
   });
 });
 
-describe("协同进度区内嵌布局（绝不覆盖统一会话输入框）", () => {
-  test("collabDock 与输入框在同一 us-bottom-dock 流式容器内且排在输入框之前，App 无全局悬浮卡片", () => {
-    render(
-      <Harness
-        tasks={[makeTask("t0")]}
-        collabDock={<div data-testid="test-collab-dock">协同进度卡</div>}
-      />,
-    );
-    const dock = screen.getByTestId("test-collab-dock");
-    const composer = document.querySelector(".us-composer")!;
-    expect(composer).toBeTruthy();
-    // 同一底部流式 dock 容器内（输入框的兄弟节点且排在其上方），不是浮在页面上的独立 fixed 层
-    expect(dock.parentElement?.classList.contains("us-bottom-dock")).toBe(true);
-    expect(composer.parentElement).toBe(dock.parentElement);
-    expect(Boolean(dock.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+describe("协同指挥卡移到左侧会话列表、右侧统一会话只留聊天时间线", () => {
+  test("右侧 UnifiedSessionPanel 不再渲染协同卡片 collabDock；App 把紧凑协同卡渲染进左侧 TaskList 且非全局悬浮", () => {
+    render(<Harness tasks={[makeTask("t0")]} />);
+    expect(screen.getByTestId("unified-session-panel")).toBeTruthy();
+    expect(screen.queryByTestId("collab-status-banner")).toBeNull();
+    expect(document.querySelector(".us-composer")).toBeTruthy();
 
-    // 样式红线断言：.cl-banner 规则块禁止出现 position: fixed（防未来改回悬浮遮挡输入框）
-    // 样式红线断言：App 根层不再直接渲染全局悬浮 CollabStatusBanner，只在 renderCollabDockForProject 内渲染
-    const idxFn = appTsxRaw.indexOf("function renderCollabDockForProject");
-    expect(idxFn).toBeGreaterThan(0);
-    const headBefore = appTsxRaw.slice(0, idxFn);
-    const tailAfterFn = appTsxRaw.slice(idxFn + "function renderCollabDockForProject".length);
-    // App 中只允许存在 renderCollabDockForProject 里的这一处 <CollabStatusBanner
-    expect(headBefore).not.toContain("<CollabStatusBanner");
-    expect(tailAfterFn.split("<CollabStatusBanner").length - 1).toBe(1);
+    // App 不再往右栏塞 collabDock，统一通过 renderCollabHubCard 交给左侧 TaskList 内嵌渲染
+    expect(appTsxRaw).not.toContain("collabDock");
+    expect(appTsxRaw).not.toContain("renderCollabDockForProject");
+    expect(appTsxRaw).toContain("renderCollabHubCard");
+    expect(appTsxRaw).toContain("compact");
+    expect(taskListTsxRaw).toContain('"collabHubCard"');
+    expect(taskListTsxRaw).toContain("renderCollabHubCard");
   });
 });

@@ -50,12 +50,14 @@ import { normalizeProjectAvatar } from "./projectAvatar";
 import { useTerminalManager } from "./hooks/useTerminalManager";
 import { useDispatcher } from "./hooks/useDispatcher";
 import { useCollabWorkflow } from "./hooks/useCollabWorkflow";
-import type { WorkspaceMergeReport, CommitMergeReport } from "./types";
+import type { WorkspaceMergeReport, CommitMergeReport, CollabRunRecord } from "./types";
 import {
   collabShortTitle,
-  collabStageLabel,
   listCollabRunsForProject,
   matchProjectMention,
+  parseUnifiedCollabExplicitPrefix,
+  pickCollabRunForRemoteSteer,
+  pickCollabTargetForExplicitSteer,
   resolveCollabRunForProject,
   migrateCollabTaskOwnership,
 } from "./utils/collabLogic";
@@ -2011,7 +2013,7 @@ function App() {
   /** 统一会话面板点击历史记录：切到左侧/主工作区对应会话窗口（活跃进 RunningView 终端，done 进回放，纯历史走 LocalSessionView） */
   function handleOpenUnifiedSessionTarget(target: import("./components/unified/UnifiedSessionPanel").UnifiedSessionOpenTarget) {
     userNavEpochRef.current += 1;
-    // 协同来源的统一会话记录：直接打开「这一条」协同的总入口卡片并选中它的主执行任务（不再停留在别的协同任务上）
+    // 协同来源的统一会话记录：在左侧会话列表内嵌展开「这一条」协同的总入口对话卡并选中它的主执行任务（不再停留在别的协同上）
     if (target.collabRunId) {
       const targetRun = collab.runs.find((r) => r.runId === target.collabRunId);
       const pid = targetRun?.projectId ?? target.projectId;
@@ -2023,7 +2025,7 @@ function App() {
         if (primaryTaskId) {
           updateProjectView(pid, { selectedTaskId: primaryTaskId, isNewTask: false, localSession: null });
         }
-        openCollabHubForProject(pid, target.collabRunId);
+        openCollabHubInlineAndFocus(pid, target.collabRunId);
         window.dispatchEvent(new CustomEvent("nezha:navigate-to-task", { detail: { projectId: pid, taskId: primaryTaskId } }));
         return;
       }
@@ -2303,56 +2305,149 @@ function App() {
     commitAndMerge: handleNaturalLanguageCommit,
   });
 
-  // 每个项目当前显式选中的协同总入口 run（点左侧协同主项或卡片下拉切换都会更新），驱动右侧 dock 真正切换
-  const [preferredCollabRunByProject, setPreferredCollabRunByProject] = useState<Record<string, string>>({});
+  // 左侧会话列表内嵌协同指挥卡：记录「用户显式展开/收起」状态（未操作过的项目默认展开当前最相关的一条协同指挥卡，开箱即可在左侧对话）
+  // map 的 key 存在即表示用户显式操作过（值为 null 代表用户主动收起全部卡片，区别于 undefined 未设置走默认展开）
+  const [expandedCollabHubByProject, setExpandedCollabHubByProject] = useState<Record<string, string | null>>({});
   const [collabHubFocusNonce, setCollabHubFocusNonce] = useState(0);
 
-  function openCollabHubForProject(projectId: string, runId: string) {
-    setPreferredCollabRunByProject((prev) => (prev[projectId] === runId ? prev : { ...prev, [projectId]: runId }));
-    setCollabHubFocusNonce((n) => n + 1);
-    collab.expandRun(runId);
-    window.dispatchEvent(new CustomEvent("nezha:open-unified-session"));
+  function getExpandedCollabHubRunId(projectId: string): string | null {
+    if (Object.prototype.hasOwnProperty.call(expandedCollabHubByProject, projectId)) {
+      const explicitId = expandedCollabHubByProject[projectId];
+      if (explicitId && collab.runs.some((r) => r.runId === explicitId && r.projectId === projectId && r.stage !== "cancelled")) {
+        return explicitId;
+      }
+      return null;
+    }
+    return resolveCollabRunForProject(collab.runs, projectId)?.runId ?? null;
   }
 
-  // 内嵌在对应项目统一会话面板输入框正上方的协同进度/交互区（流式布局，绝不遮挡输入框）
-  function renderCollabDockForProject(projectId: string) {
-    const r = resolveCollabRunForProject(collab.runs, projectId, preferredCollabRunByProject[projectId]);
-    if (!r) return undefined;
-    const runOptions = listCollabRunsForProject(collab.runs, projectId).slice(0, 10);
-    if (collab.collapsedIds.includes(r.runId)) {
-      return (
-        <button
-          type="button"
-          className="cl-dock-collapsed-bar"
-          data-testid="collab-dock-collapsed-bar"
-          title={`协同目标：${r.objective}\n${r.statusNote}`}
-          onClick={() => collab.expandRun(r.runId)}
-        >
-          协同（{collabStageLabel(r)}）：{collabShortTitle(r.objective, 20)} · 点击展开进度/参与
-        </button>
-      );
+  function toggleCollabHubInline(projectId: string, runId: string) {
+    const cur = getExpandedCollabHubRunId(projectId);
+    if (cur === runId) {
+      setExpandedCollabHubByProject((prev) => ({ ...prev, [projectId]: null }));
+      return;
     }
+    setExpandedCollabHubByProject((prev) => ({ ...prev, [projectId]: runId }));
+    setCollabHubFocusNonce((n) => n + 1);
+  }
+
+  function openCollabHubInlineAndFocus(projectId: string, runId: string) {
+    setExpandedCollabHubByProject((prev) => ({ ...prev, [projectId]: runId }));
+    setCollabHubFocusNonce((n) => n + 1);
+  }
+
+  // 渲染内嵌在左侧会话列表协同主项下方的总入口对话卡（对话流与回复都留在这里，不往右侧聊天框塞）
+  function renderCollabHubCardForProject(projectId: string, run: CollabRunRecord) {
     return (
       <CollabStatusBanner
-        run={r}
+        run={run}
         visible
+        compact
         tasks={tasks}
-        onClose={() => collab.collapseRun(r.runId)}
+        onClose={() => setExpandedCollabHubByProject((prev) => ({ ...prev, [projectId]: null }))}
         onJumpTask={navigateToDispatchTask}
         onCancel={collab.cancelRun}
         onResume={(id, opts) => {
           collab.resumeRun(id, opts);
-          collab.expandRun(id);
         }}
         onFinishNow={collab.finishRunNow}
         onSubmitFollowUp={collab.submitFollowUp}
         onSteer={collab.steerFromUser}
         onPauseForUser={collab.pauseForUser}
-        runOptions={runOptions}
-        onSelectRun={(targetRunId) => openCollabHubForProject(projectId, targetRunId)}
         focusNonce={collabHubFocusNonce}
       />
     );
+  }
+
+  async function recordUnifiedCollabSteerTurn(args: {
+    requestId: string;
+    prompt: string;
+    projectId: string | null | undefined;
+    run: CollabRunRecord | null;
+    replyText: string | null;
+  }) {
+    await invoke("unified_session_record_activity", {
+      activity: {
+        kind: "collab_steer_turn",
+        requestId: args.requestId,
+        prompt: args.prompt,
+        projectId: args.projectId ?? null,
+        taskLabel: args.run ? `协同：${collabShortTitle(args.run.objective, 16)}` : "协同总入口",
+        collabRunId: args.run?.runId ?? null,
+        replyText: args.replyText,
+      },
+    }).catch(() => {});
+  }
+
+  // 右侧统一输入框「在哪儿问的就在哪儿回复」：分拣到协同的内容调总控 steerFromUser，并把问答作为普通聊天卡写回右侧时间线
+  async function handleUnifiedCollabSteerFromRight(rawText: string): Promise<boolean> {
+    const text = rawText.trim();
+    if (!text) return false;
+    const pid = activeProject?.id;
+    const pool = pid ? listCollabRunsForProject(collab.runs, pid) : [];
+    const explicitIns = parseUnifiedCollabExplicitPrefix(text);
+    let targetRun: CollabRunRecord | null;
+    let instruction = text;
+
+    if (explicitIns !== null) {
+      // 显式「给协同说… / 给总控说…」：本地直达协同总控，不等分拣模型
+      instruction = explicitIns.trim();
+      targetRun = pid ? pickCollabTargetForExplicitSteer(pool, getExpandedCollabHubRunId(pid)) : null;
+      if (!targetRun) targetRun = pickCollabRunForRemoteSteer(collab.runs);
+      if (!targetRun) {
+        const reqId = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        await recordUnifiedCollabSteerTurn({
+          requestId: reqId,
+          prompt: text,
+          projectId: pid ?? null,
+          run: null,
+          replyText: "当前还没有可指挥的协同团队。可以先在左侧点一条协同主项展开对话，或发一个复杂需求新建协同。",
+        });
+        return true;
+      }
+    } else {
+      // 非显式前缀：当前项目有协同团队时，用 router 档模型（DeepSeek）轻量分拣「是否在指挥/询问已有协同」
+      if (pool.length === 0) return false;
+      const project = pid ? projectsRefForDispatch.current.find((p) => p.id === pid) : undefined;
+      try {
+        const cls = await invoke<{ route?: string; runId?: string | null }>("collab_classify_input", {
+          text,
+          projectRoot: project?.path ?? "",
+          candidates: pool.slice(0, 5).map((r) => ({
+            runId: r.runId,
+            objective: r.objective,
+            stage: r.stage,
+            statusNote: r.statusNote,
+          })),
+        });
+        if (cls?.route !== "steer" || !cls.runId) return false;
+        targetRun = pool.find((r) => r.runId === cls.runId) ?? null;
+        if (!targetRun) return false;
+      } catch {
+        return false; // 分拣失败安全回落普通统一派发，绝不把无关新需求误发给子 Agent
+      }
+    }
+
+    const run = targetRun;
+    const reqId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `cs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    await recordUnifiedCollabSteerTurn({ requestId: reqId, prompt: text, projectId: run.projectId, run, replyText: null });
+    try {
+      const res = await collab.steerFromUser(run.runId, instruction);
+      const replyText = res.ok ? (res.replyText ?? "总控已收到并处理。") : (res.error ?? "总控处理失败，请稍后再试。");
+      await recordUnifiedCollabSteerTurn({ requestId: reqId, prompt: text, projectId: run.projectId, run, replyText });
+    } catch (err) {
+      await recordUnifiedCollabSteerTurn({
+        requestId: reqId,
+        prompt: text,
+        projectId: run.projectId,
+        run,
+        replyText: `总控调用异常：${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+    return true;
   }
 
   // 头像外观(缩写 / 颜色去重)按全量 projects 解析一次,供各处 ProjectAvatar 读取。
@@ -2432,12 +2527,11 @@ function App() {
               monoFontFamily={monoFontFamily}
               onMonoFontFamilyChange={setMonoFontFamily}
               dispatcher={dispatcher}
-              collabDock={renderCollabDockForProject(project.id)}
               collabRuns={collab.runs}
-              activeCollabRunId={
-                resolveCollabRunForProject(collab.runs, project.id, preferredCollabRunByProject[project.id])?.runId ?? null
-              }
-              onOpenCollabHub={(runId) => openCollabHubForProject(project.id, runId)}
+              expandedCollabHubRunId={getExpandedCollabHubRunId(project.id)}
+              renderCollabHubCard={(run) => renderCollabHubCardForProject(project.id, run)}
+              onOpenCollabHub={(runId) => toggleCollabHubInline(project.id, runId)}
+              onCollabSteerSubmit={handleUnifiedCollabSteerFromRight}
               onOpenUnifiedRecord={handleOpenUnifiedSessionTarget}
               onUserNavigate={notifyUserNavigate}
             />

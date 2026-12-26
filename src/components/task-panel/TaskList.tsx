@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type UIEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type UIEvent } from "react";
 import type { CollabRunRecord, LocalClaudeSession, Task, TaskDisplayWindow } from "../../types";
 import { TaskListItem } from "./TaskListItem";
 import { TaskContextMenu, type TaskContextMenuState } from "./TaskContextMenu";
@@ -28,10 +28,12 @@ import s from "../../styles";
 const GROUP_ROW_HEIGHT = 27;
 const TASK_ROW_HEIGHT = 47;
 const OVERSCAN_ROWS = 8;
+export const COLLAB_HUB_CARD_ROW_HEIGHT = 340;
 
 type VirtualRow =
   | { type: "group"; key: string; label: string; height: number }
-  | { type: "collab"; key: string; run: CollabRunRecord; label: string; sub: string; height: number }
+  | { type: "collab"; key: string; run: CollabRunRecord; label: string; sub: string; expanded: boolean; height: number }
+  | { type: "collabHubCard"; key: string; run: CollabRunRecord; height: number }
   | { type: "collabGroup"; key: string; label: string; runId: string; expanded: boolean; height: number }
   | { type: "task"; key: string; task: Task; height: number }
   | { type: "local"; key: string; session: LocalClaudeSession; height: number }
@@ -77,7 +79,8 @@ export function TaskList({
   onTaskDisplayWindowChange,
   collabRuns = [],
   onOpenCollabHub,
-  activeCollabRunId = null,
+  expandedCollabHubRunId = null,
+  renderCollabHubCard,
 }: {
   tasks: Task[];
   taskDisplayWindow: TaskDisplayWindow;
@@ -104,9 +107,12 @@ export function TaskList({
   /** 底部「显示全部」用：把展示范围切到「所有任务」 */
   onTaskDisplayWindowChange: (window: TaskDisplayWindow) => void;
   collabRuns?: CollabRunRecord[];
+  /** 点协同主项：切换在左侧列表中内嵌展开/收起该协同的总入口指挥卡 */
   onOpenCollabHub?: (runId: string) => void;
-  /** 当前右侧统一会话面板里正在展示的协同 run（仅右栏 unified 打开时传入，用于唯一高亮选中态） */
-  activeCollabRunId?: string | null;
+  /** 当前在左侧会话列表内嵌展开指挥卡的协同 run（null 表示全部收起） */
+  expandedCollabHubRunId?: string | null;
+  /** 渲染内嵌在协同主项下方的总入口指挥卡（含对话流与输入框） */
+  renderCollabHubCard?: (run: CollabRunRecord) => ReactNode;
 }) {
   const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -321,14 +327,24 @@ export function TaskList({
         .filter((t) => runMemberIds(run).includes(t.id) || t.collabRunId === run.runId)
         .sort((a, b) => a.createdAt - b.createdAt);
       if (members.length === 0) continue;
+      const hubCardExpanded = expandedCollabHubRunId === run.runId;
       nextRows.push({
         type: "collab",
         key: `collab:${run.runId}`,
         run,
         label: collabShortTitle(run.objective, 18),
         sub: `${collabStageLabel(run)} · ${members.length} 个子 Agent`,
+        expanded: hubCardExpanded,
         height: 52,
       });
+      if (hubCardExpanded) {
+        nextRows.push({
+          type: "collabHubCard",
+          key: `collabHubCard:${run.runId}`,
+          run,
+          height: COLLAB_HUB_CARD_ROW_HEIGHT,
+        });
+      }
       const expanded = Boolean(expandedCollabGroups[run.runId]);
       nextRows.push({
         type: "collabGroup",
@@ -402,7 +418,7 @@ export function TaskList({
   
 
     return { rows: nextRows, windowHiddenCount };
-  }, [cutoffTs, expandedCollabGroups, filteredDeletedTasks, filteredLocalSessions, projectCollabRuns, sorted, t, todayTs, visibleTasks]);
+  }, [cutoffTs, expandedCollabGroups, expandedCollabHubRunId, filteredDeletedTasks, filteredLocalSessions, projectCollabRuns, sorted, t, todayTs, visibleTasks]);
 
   const offsets = useMemo(() => {
     const nextOffsets = [0];
@@ -425,6 +441,19 @@ export function TaskList({
       el.scrollTop = Math.max(0, top - 8);
     }
   }, [renamingTaskId, rows, offsets]);
+
+  // 在左侧展开某个协同指挥卡时，若它超出当前滚动视野则滚到可见位置
+  useEffect(() => {
+    if (!expandedCollabHubRunId) return;
+    const index = rows.findIndex((row) => row.type === "collabHubCard" && row.run.runId === expandedCollabHubRunId);
+    const el = scrollRef.current;
+    if (index === -1 || !el) return;
+    const top = offsets[index] ?? 0;
+    const bottom = offsets[index + 1] ?? top;
+    if (top < el.scrollTop || bottom > el.scrollTop + el.clientHeight) {
+      el.scrollTop = Math.max(0, top - 48);
+    }
+  }, [expandedCollabHubRunId, rows, offsets]);
 
   // ── 拖动排序 ─────────────────────────────────────────────────────────────
   // 指针位置更新很频繁，走 ref + rAF 合并，别每个 pointermove 都 setState
@@ -644,17 +673,23 @@ export function TaskList({
                   <button
                     type="button"
                     className="tl-collab-hub-btn"
-                    data-active={row.run.runId === activeCollabRunId ? "true" : "false"}
+                    data-active={row.expanded ? "true" : "false"}
+                    aria-expanded={row.expanded}
                     data-testid={`collab-hub-row-${row.run.runId}`}
-                    title={`打开协同总入口对话（右栏卡片顶部可切换其他协同）：${row.run.objective}`}
+                    title={`展开/收起协同总入口对话（直接在左侧这里回复指挥）：${row.run.objective}`}
                     onClick={() => onOpenCollabHub?.(row.run.runId)}
                   >
                     <div className="tl-collab-hub-title">
+                      {row.expanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
                       <GitBranch size={12} />
                       <span>{row.label}</span>
                     </div>
-                    <div className="tl-collab-hub-sub">{row.sub} · 点这里跟总控说</div>
+                    <div className="tl-collab-hub-sub">{row.sub} · {row.expanded ? "已在下方对话（点此收起）" : "点这里跟总控说"}</div>
                   </button>
+                ) : row.type === "collabHubCard" ? (
+                  <div className="tl-collab-hub-card-wrap" data-testid={`collab-hub-card-${row.run.runId}`}>
+                    {renderCollabHubCard?.(row.run)}
+                  </div>
                 ) : row.type === "collabGroup" ? (
                   <div className="tl-collab-group-wrap">
                     <button
