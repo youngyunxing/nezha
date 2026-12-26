@@ -181,17 +181,28 @@ cp docs/examples/tauri.signing.example.json FORK-tools/tauri.signing.json
 
 直接运行裸 `pnpm tauri build` 会产出 ad-hoc 签名包（本地试用可以），cdhash 每次变化会导致完全磁盘访问、屏幕录制等 TCC 授权反复失效；长期本机使用建议带签名配置构建。**注意：本节产出的带证书签名包只供你自己本机使用，请勿上传 GitHub Release（公开分发请用上一节的无个人签名 `scripts/build-adhoc-dmg.sh`）。**
 
-`dist/assets` 文件多，标准 `beforeBuildCommand` 清空目录可能触发批量删除保护。将前端产物构建到临时目录，并合并配置（加 `--bundles app` 只打 `.app` 更快、也避免 DMG 挂载残留）：
+`dist/assets` 文件多，标准 `beforeBuildCommand` 清空目录可能触发批量删除保护。将前端产物构建到临时目录，同时**必须重新编译 `flow-tool` sidecar 并在合并配置里传 `externalBin`**，且打包前把旧 bundle 目录 `mv` 走避免复用残留（加 `--bundles app` 只打 `.app` 更快、也避免 DMG 挂载残留）：
 
 ```bash
 pnpm exec tsc
 pnpm exec vite build --outDir /tmp/nezha-signed-dist --emptyOutDir
+TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
+cargo build --release --manifest-path src-tauri/Cargo.toml --bin flow-tool
+mkdir -p src-tauri/binaries
+cp "src-tauri/target/release/flow-tool" "src-tauri/binaries/flow-tool-$TRIPLE"
+echo '{"build":{"beforeBuildCommand":"","frontendDist":"/tmp/nezha-signed-dist"},"bundle":{"externalBin":["binaries/flow-tool"]}}' > /tmp/feiliu-extbin.json
+# 防止 bundler 复用旧 bundle 目录里残留的 flow-tool：先 mv 走旧产物目录（勿 rm -rf）
+if [ -d "src-tauri/target/release/bundle/macos/飞流.app" ]; then
+  mkdir -p /tmp/feiliu-old-bundle && mv "src-tauri/target/release/bundle/macos/飞流.app" "/tmp/feiliu-old-bundle/飞流-$(date +%s).app"
+fi
 pnpm tauri build --bundles app \
   --config FORK-tools/tauri.signing.json \
-  --config '{"build":{"beforeBuildCommand":"","frontendDist":"/tmp/nezha-signed-dist"}}'
+  --config /tmp/feiliu-extbin.json
 ```
 
-> `tauri-bundler` 输出的 `.app` 目录名随 `productName` 变化（当前为 `飞流.app`）；构建后用 `ls -d src-tauri/target/release/bundle/macos/*.app` 确认实际产物路径，并核对 `Contents/Info.plist` 中的 `CFBundleExecutable` 与 `Contents/MacOS/` 内可执行文件名一致。
+> **为什么必须带 `externalBin` 并清走旧 bundle 目录**：`tauri.conf.json` 默认没有 `externalBin`；如果只在旧 bundle 目录上跑不带 `externalBin` 的 `tauri build`，bundler 会把旧目录里残留的 `Contents/MacOS/flow-tool` 重新签名塞进新包，导致装的是旧版 `flow-tool`（而 App 启动后又会把它释放到 `~/.nezha/bin/flow-tool`）。
+>
+> `tauri-bundler` 输出的 `.app` 目录名随 `productName` 变化（当前为 `飞流.app`）；构建后用 `ls -d src-tauri/target/release/bundle/macos/*.app` 确认实际产物路径，核对 `Contents/Info.plist` 中的 `CFBundleExecutable` 与 `Contents/MacOS/` 内可执行文件名一致，并跑一次 `<bundle>/Contents/MacOS/flow-tool audit-skill --dir "$HOME/.claude/skills/flow-skill-forge"` 确认返回 `ok: true`。
 >
 > 签名配置只保存在本地忽略文件中，不要提交到公开的 `tauri.conf.json`。Tauri 不读取 `.env` 里的 `APPLE_SIGNING_IDENTITY`，显式 `--config` 才是可靠方式。更换签名证书后需重新授权一次 TCC。
 

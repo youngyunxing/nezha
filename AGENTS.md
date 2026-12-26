@@ -46,6 +46,19 @@ pnpm tauri build    # 构建生产环境桌面二进制包
 
 Rust 后端位于 `src-tauri/`，修改后需重启 `tauri dev`。
 
+### 本地带证书签名打包红线（2026-12-26 踩坑实证，必须照做）
+
+- **`flow-tool` sidecar 必须用 `externalBin` 显式打进包 + 打包前清走旧 bundle 目录**：`src-tauri/tauri.conf.json` 的 `bundle` 默认**没有** `externalBin`。若构建时不传 `externalBin`，又复用 `src-tauri/target/release/bundle/macos/飞流.app` 旧目录，tauri-bundler 会把旧目录里残留的 `Contents/MacOS/flow-tool` 重新 codesign 塞进新包——表面时间戳和 `cmp`（安装后 vs 新包）都对得上，实际装进去的是**旧源码编出来的旧 `flow-tool`**！`install_runtime_assets` 在 App 启动时还会把这个 sidecar 原子覆盖到 `~/.nezha/bin/flow-tool`。
+- **正确完整流程（每步不可省）**：
+  1. `pnpm exec vite build --outDir /tmp/nezha-signed-dist --emptyOutDir`（前端产物输出到 `/tmp` 避开 `dist` 清理保护）；
+  2. `TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"`，`cargo build --release --manifest-path src-tauri/Cargo.toml --bin flow-tool`，拷到 `src-tauri/binaries/flow-tool-$TRIPLE`（该目录已 gitignore）；
+  3. 生成 `/tmp/feiliu-extbin.json`（只含非密配置，不含 `signingIdentity`）：`{"build":{"beforeBuildCommand":"","frontendDist":"/tmp/nezha-signed-dist"},"bundle":{"externalBin":["binaries/flow-tool"]}}`；
+  4. **把旧的 `src-tauri/target/release/bundle/macos/飞流.app` 先 `mv` 到 `/tmp` 备份目录**（不用 `rm -rf`），确保 bundler 从零生成干净 `.app`；
+  5. `pnpm tauri build --bundles app --config FORK-tools/tauri.signing.json --config /tmp/feiliu-extbin.json`（`--config` 按序深度合并，签名身份与 `externalBin` 同时生效）；
+  6. 验签与安装前核验：对**全新签名包**跑 `codesign --verify --deep --strict`，直接运行新包内 `<bundle>/Contents/MacOS/flow-tool audit-skill --dir "$HOME/.claude/skills/flow-skill-forge"` 必须退出码 0 且 JSON `ok:true`（确认 sidecar 真实可用且为新版）；
+  7. 方式 A 安装到 **`/Applications/飞流.app`**（`mv` 旧 `/Applications/飞流.app` 到 `/tmp` 独立备份 → `ditto` 新包到 `/Applications/飞流.app` → `touch` + `lsregister -f`），再次 `codesign --verify --deep --strict`、`cmp` 安装后与 bundler 签名产物的 `nezha` 和 `flow-tool`、核对 `Authority`/`TeamIdentifier`/`Identifier` 哈希与安装前一致、Finder `displayed name = 飞流`。绝不强杀运行中的进程。
+- **每日 21:30 WorkBuddy 自动巡检（`飞流每日使用巡检（bug 自修 + 优化建议推微信）`）**：2026-12-26 起 prompt 已包含本节干净构建流程与「Skill 机会挖掘 → 直接做成并自测装到 `~/.claude/skills/`」专节（上限每次 1～2 个、先去重已有 100+ Skill、登记在 `~/.nezha/daily-patrol-skills.json`、必过 `flow-tool audit-skill` G0，未过审移 `/tmp` 隔离）。若改构建/品牌路径契约，同步检查该 automation prompt 是否一致。
+
 ---
 
 ## 架构设计
@@ -57,7 +70,7 @@ Rust 后端位于 `src-tauri/`，修改后需重启 `tauri dev`。
 | `App.tsx` | 根组件；持有所有状态（projects、tasks、buffers）及 Tauri 事件监听器 |
 | `types.ts` | TypeScript 接口的权威定义——修改数据结构时优先编辑此文件 |
 | `styles/index.ts` + `styles/*` | 模块化 CSS-in-JS 样式入口；按 layout / panels / task / terminal / dialogs / common 拆分（新增 CSS 文件如 `dispatcher.css` / `autonomy.css` / `collab.css` 在 `App.css` 顶部 `@import`，组件禁 inline `style={{}}`） |
-| `constants/brand.ts` | 品牌显示名常量（`APP_BRAND_NAME`/`APP_BRAND_NAME = "飞流"`、`APP_BRAND_EN = "FlowRouter"`、`APP_BRAND_ZH = "飞流"`）；项目栏顶部品牌头 `.rail-brand-header`（`ProjectDrawer.tsx` 内，收起态仅显示方向 A 图标 `/fenliu-logo.svg`） |
+| `constants/brand.ts` | 品牌显示名常量（`APP_BRAND_NAME = "飞流"`、`APP_BRAND_EN = "FlowRouter"`、`APP_BRAND_ZH = "飞流"`）；项目栏顶部品牌头 `.rail-brand-header`（`ProjectDrawer.tsx` 内，收起态仅显示方向 A 图标 `/fenliu-logo.svg`） |
 | `App.css` | 仅用于暗色/亮色主题的 CSS 自定义属性 |
 | `utils.ts` | UI 工具函数：路径缩短、localStorage 辅助方法 |
 | `projectAvatar.ts` | 项目头像外观解析：16 色预设色板 key、自动缩写 / 配色的同屏去重、用户自定义（颜色 / emoji / 缩写）归一化；`hooks/useProjectAppearance.tsx` 在 App 根部按全量 projects 解析一次供各处 `ProjectAvatar` 读取 |
