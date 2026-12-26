@@ -26,6 +26,7 @@ import {
   INPUT_REQUIRED_GRACE_MS,
   buildQuestionWaitReason,
   isQuestionWaitPauseReason,
+  parseCollabSessionControlIntent,
   type ProgressSnapshot,
   type TurnEvalState,
 } from "./collabLogic";
@@ -140,6 +141,8 @@ export class CollabRunner {
   private stallNudgeCounts = new Map<string, number>();
   private humanNotifiedKeys = new Set<string>();
   private humanWatchActive = new Set<string>();
+  /** 说话取消协同的内存二级确认（runId → 过期时间戳 ms，1 分钟内有效；发其他话或暂停/结束会自动作废） */
+  private pendingCancelConfirm = new Map<string, number>();
 
   constructor(
     private io: CollabRunnerIO,
@@ -468,6 +471,54 @@ export class CollabRunner {
     return next;
   }
 
+  private async tryHandleSessionControlIntent(
+    runId: string,
+    instruction: string,
+    cur: CollabRunRecord,
+  ): Promise<{ ok: boolean; replyText?: string } | null> {
+    const intent = parseCollabSessionControlIntent(instruction);
+    if (!intent) {
+      // 用户没确认取消而是继续发别的内容：自动作废待确认的取消，绝不留下隐患
+      this.pendingCancelConfirm.delete(runId);
+      return null;
+    }
+
+    const replyAndReturn = (replyText: string): { ok: true; replyText: string } => {
+      this.appendSteerMessage(runId, "hub", replyText);
+      return { ok: true, replyText };
+    };
+
+    if (intent === "request_cancel") {
+      this.pendingCancelConfirm.set(runId, this.clock.now() + 60_000);
+      return replyAndReturn(
+        "⚠️ 取消会请求停止所有仍在运行的子 Agent 并终止本次协同（已写出的代码和文件改动不会删除）。\n确认取消请回复「确认取消」（1 分钟内有效）；想继续调整方向，直接说新要求即可。",
+      );
+    }
+
+    if (intent === "confirm_cancel") {
+      const exp = this.pendingCancelConfirm.get(runId);
+      this.pendingCancelConfirm.delete(runId);
+      if (exp === undefined || this.clock.now() > exp) {
+        return replyAndReturn("当前没有待确认的取消操作，本次未执行取消。");
+      }
+      await this.cancelRun(runId);
+      return replyAndReturn("已取消本次协同并请求停止仍在运行的子 Agent（文件与代码改动均保留未删）。");
+    }
+
+    this.pendingCancelConfirm.delete(runId);
+    if (intent === "pause") {
+      if (!isCollabActiveStage(cur.stage)) {
+        return replyAndReturn("当前协同不在自动推进中（已暂停或已结束），无需再暂停；想继续调整直接发要求即可。");
+      }
+      this.pauseForUser(runId);
+      return replyAndReturn("已暂停自动编排（子 Agent 进程与正在输出的内容未终止）。想继续时说「继续」或点下方「继续协同」即可。");
+    }
+
+    // finish_now：保留现场结束编排并照常触发 worktree 合入主工作区（不 commit）
+    this.finishRunNow(runId);
+    return replyAndReturn("已保留现场并结束自动编排，已有计划、审查记录与代码改动都保留。想继续调整随时直接跟我说。");
+  }
+
   private appendSteerMessage(runId: string, role: "user" | "hub", text: string) {
     this.patch(runId, null, (r) => ({
       ...r,
@@ -484,6 +535,10 @@ export class CollabRunner {
       return { ok: false, error: "这条协同已取消，不能再下发总控指令；可在原会话窗口继续或新建协同。" };
     }
     this.appendSteerMessage(runId, "user", instruction);
+
+    // 直接用自然语言操控整个协同（暂停编排 / 保留现场结束 / 取消协同带一句确认）：所有入口（会话视图、右侧回复、远程给协同说）统一生效
+    const controlRes = await this.tryHandleSessionControlIntent(runId, instruction, cur);
+    if (controlRes) return controlRes;
 
     const targetIds: string[] = [];
     for (const id of [cur.executorTaskId, ...cur.workerTaskIds]) {

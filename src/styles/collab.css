@@ -454,6 +454,11 @@
 
 .cl-banner-session .cl-steer-box {
   flex-shrink: 0;
+  margin-top: auto;
+}
+
+.cl-banner-session .cl-steer-thread + .cl-steer-box {
+  margin-top: 0;
 }
 
 .cl-banner-session .cl-followup-box {

@@ -208,7 +208,7 @@ export function CollabStatusBanner({
         </button>
       </div>
 
-      {!compact && runOptions && runOptions.length > 1 && onSelectRun && (
+      {!compact && !sessionView && runOptions && runOptions.length > 1 && onSelectRun && (
         <div className="cl-run-switcher-row">
           <span className="au-muted cl-hint">切换协同：</span>
           <select
@@ -362,7 +362,7 @@ export function CollabStatusBanner({
         </div>
       )}
 
-      {(active || paused) && (
+      {(active || paused) && !sessionView && (
         <div className="cl-manual-row">
           <button
             type="button"
@@ -375,7 +375,7 @@ export function CollabStatusBanner({
           </button>
         </div>
       )}
-      {showManualControls && (active || paused || failed) && (
+      {showManualControls && !sessionView && (active || paused || failed) && (
         <div className="au-chips cl-manual-controls" data-testid="collab-manual-controls">
           {active && onPauseForUser && (
             <button type="button" className="au-btn" onClick={() => onPauseForUser(run.runId)} data-testid="collab-pause-user-btn">
@@ -434,11 +434,14 @@ export function CollabStatusBanner({
 
       {onSteer && (
         <>
+          {(sessionView || compact ? (run.steerMessages ?? []).length > 0 || followupBusy : true) && (
           <div className="cl-steer-thread" ref={steerThreadRef} data-testid="collab-steer-thread">
             {(run.steerMessages ?? []).length === 0 ? (
-              <div className="au-muted cl-steer-empty" data-testid="collab-steer-empty">
-                直接对总入口说，比如「先做图文，发布那块先停停」或「进度怎么样了」——总控会听懂并去调整对应子 Agent，改完照常审查。
-              </div>
+              !sessionView && !compact ? (
+                <div className="au-muted cl-steer-empty" data-testid="collab-steer-empty">
+                  直接对总入口说，比如「先做图文，发布那块先停停」或「进度怎么样了」——总控会听懂并去调整对应子 Agent，改完照常审查。
+                </div>
+              ) : null
             ) : (
               (run.steerMessages ?? []).slice(-30).map((m) => (
                 <div key={m.id} className="cl-steer-msg" data-role={m.role} data-testid={`collab-steer-msg-${m.role}`}>
@@ -454,6 +457,7 @@ export function CollabStatusBanner({
               </div>
             )}
           </div>
+          )}
           {run.stage !== "cancelled" && (
             <div className="cl-steer-box">
               <div className="cl-followup-box" data-testid="collab-steer-box">
@@ -462,9 +466,11 @@ export function CollabStatusBanner({
                   className="cl-followup-input"
                   rows={2}
                   placeholder={
-                    active
-                      ? "对协同总入口说：调整哪个子 Agent、改什么方向…（Enter 发送，运行中也可随时说）"
-                      : "对协同总入口说：下一步怎么调整、接着做什么…（Enter 发送）"
+                    sessionView
+                      ? "对协同总入口说…"
+                      : active
+                        ? "对协同总入口说：调整哪个子 Agent、改什么方向…（Enter 发送，运行中也可随时说）"
+                        : "对协同总入口说：下一步怎么调整、接着做什么…（Enter 发送）"
                   }
                   value={followupDraft}
                   onChange={(e) => setFollowupDraft(e.target.value)}
@@ -473,7 +479,9 @@ export function CollabStatusBanner({
                   data-testid="collab-steer-input"
                 />
                 <div className="cl-followup-foot">
-                  <span className="au-muted cl-hint">{compact ? "Enter 发送 · Shift+Enter 换行" : "总控翻译成各子任务指令并安全下发，完成后照常交叉审查"}</span>
+                  <span className="au-muted cl-hint">
+                    {sessionView || compact ? "Enter 发送 · Shift+Enter 换行" : "总控翻译成各子任务指令并安全下发，完成后照常交叉审查"}
+                  </span>
                   <button
                     type="button"
                     className="au-btn au-btn-primary"
@@ -481,7 +489,8 @@ export function CollabStatusBanner({
                     disabled={followupBusy || !followupDraft.trim()}
                     data-testid="collab-steer-send"
                   >
-                    <Send size={11} /> {compact ? (followupBusy ? "分析中…" : "发送") : followupBusy ? "总控分析中…" : "发给协同总控"}
+                    <Send size={11} />
+                    {sessionView || compact ? (followupBusy ? "分析中…" : "发送") : followupBusy ? "总控分析中…" : "发给协同总控"}
                   </button>
                 </div>
                 {followupError && (

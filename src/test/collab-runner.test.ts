@@ -416,6 +416,51 @@ describe("collabLogic 纯函数边界", () => {
     expect(notifyHumanNeeded).toHaveBeenCalledTimes(2);
   });
 
+  test("说话操控整个协同：暂停/保留现场结束直接生效，取消需一句确认，单任务纠偏不误触全局控制", async () => {
+    const { parseCollabSessionControlIntent } = await import("../utils/collabLogic");
+    // 纯解析边界：绝不把针对单个子任务的「暂停视频那块」误判成全局暂停
+    expect(parseCollabSessionControlIntent("暂停")).toBe("pause");
+    expect(parseCollabSessionControlIntent("暂停协同")).toBe("pause");
+    expect(parseCollabSessionControlIntent("就到这里结束")).toBe("finish_now");
+    expect(parseCollabSessionControlIntent("取消协同")).toBe("request_cancel");
+    expect(parseCollabSessionControlIntent("确认取消")).toBe("confirm_cancel");
+    expect(parseCollabSessionControlIntent("先暂停一下视频那个子任务")).toBeNull();
+    expect(parseCollabSessionControlIntent("把取消按钮改一下")).toBeNull();
+    expect(parseCollabSessionControlIntent("就这样吧")).toBeNull();
+
+    // 在真实 runner 上验证统一走 steerFromUser 的说话控制（所有入口共享）
+    const h = makeHarness({ completeAfterSleeps: 500 });
+    const rid = h.runner.startRun(baseStart);
+    await settle(10);
+    expect(h.runner.getRun(rid)!.stage).toBe("executing");
+
+    const p = await h.runner.steerFromUser(rid, "暂停编排");
+    expect(p.ok).toBe(true);
+    expect(p.replyText).toContain("已暂停自动编排");
+    expect(h.runner.getRun(rid)!.stage).toBe("paused_budget");
+    expect(h.runner.getRun(rid)!.budgetPauseReason).toContain("用户手动暂停");
+
+    const f = await h.runner.steerFromUser(rid, "保留现场结束编排");
+    expect(f.ok).toBe(true);
+    expect(h.runner.getRun(rid)!.stage).toBe("done");
+
+    // 直接发「确认取消」但没有待确认请求 → 不取消
+    const noReq = await h.runner.steerFromUser(rid, "确认取消");
+    expect(noReq.replyText).toContain("没有待确认");
+    expect(h.runner.getRun(rid)!.stage).toBe("done");
+
+    // 先发「取消协同」只出确认提示不立即取消；紧接着回「确认取消」才真正取消
+    const req = await h.runner.steerFromUser(rid, "取消协同");
+    expect(req.replyText).toContain("确认取消");
+    expect(h.runner.getRun(rid)!.stage).toBe("done");
+
+    const yes = await h.runner.steerFromUser(rid, "确认取消");
+    expect(yes.replyText).toContain("已取消本次协同");
+    expect(h.runner.getRun(rid)!.stage).toBe("cancelled");
+    const msgs = h.runner.getRun(rid)!.steerMessages ?? [];
+    expect(msgs.some((m) => m.role === "hub" && m.text.includes("已取消本次协同"))).toBe(true);
+  });
+
   test("stripCollabFlags 剥离 /collab 与 --workflow 且保留正文与换行", () => {
     const r = stripCollabFlags("/collab 重构并发模块 --workflow\n保持 API 兼容");
     expect(r.hasFlag).toBe(true);

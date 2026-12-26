@@ -2351,8 +2351,6 @@ function App() {
         onSubmitFollowUp={collab.submitFollowUp}
         onSteer={collab.steerFromUser}
         onPauseForUser={collab.pauseForUser}
-        runOptions={listCollabRunsForProject(collab.runs, projectId).slice(0, 10)}
-        onSelectRun={(targetRunId) => openCollabSessionInMain(projectId, targetRunId)}
         focusNonce={collabHubFocusNonce}
       />
     );

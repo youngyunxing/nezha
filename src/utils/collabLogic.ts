@@ -204,6 +204,28 @@ export function buildQuestionWaitReason(names: readonly string[]): string {
   return `子 Agent 在等你回答提问（${list}）：点上方带「待输入」的芯片去窗口回答它的提问，你答完后协同会自动接着跑，不需要点任何继续按钮。`;
 }
 
+export type CollabSessionControlIntent = "pause" | "finish_now" | "request_cancel" | "confirm_cancel";
+
+/**
+ * 纯函数：识别「直接在协同总入口里用说话操控整个协同」的明确短指令（全句锚定，绝不误吞「把视频那块先停停」这种单任务纠偏）。
+ * 返回 null 表示普通对话，走原总控意图裁决流程。
+ */
+export function parseCollabSessionControlIntent(text: string): CollabSessionControlIntent | null {
+  const s = (text ?? "").trim();
+  if (!s || s.length > 30) return null;
+  if (/^(?:确认取消|确认取消协同|确定取消|确定取消协同)[。!！\s]*$/.test(s)) return "confirm_cancel";
+  if (/^(?:取消协同|取消这次协同|取消本次协同|取消整个协同|终止协同|终止这次协同|终止整个协同)[。!！\s]*$/.test(s)) {
+    return "request_cancel";
+  }
+  if (/^(?:结束编排|结束协同|结束本次协同|结束这次协同|就到这里结束|到这里结束|到这里收尾|现在收尾吧|保留现场结束编排)[。!！\s]*$/.test(s)) {
+    return "finish_now";
+  }
+  if (/^(?:暂停协同|暂停自动编排|暂停编排|暂停编排接管|暂停一下编排|暂停一下协同|暂停|暂停吧)[。!！\s]*$/.test(s)) {
+    return "pause";
+  }
+  return null;
+}
+
 /** 判断一条 paused_budget 的 budgetPauseReason 是否属于「回答完提问即可自动继续」的类型。 */
 export function isQuestionWaitPauseReason(reason: string | null | undefined): boolean {
   return (reason ?? "").startsWith("需要确认：子 Agent 在等你回答提问");

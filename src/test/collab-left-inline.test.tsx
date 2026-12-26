@@ -146,9 +146,15 @@ describe("协同入口在主区域「会话」里展示与交互，左侧列表�
       expect(screen.getByTestId("collab-steer-thread").textContent).toContain("已优先安排图文子 Agent");
       expect(screen.queryByTestId("collab-budget-line")).toBeNull();
       expect(screen.queryByTestId("collab-followup-input")).toBeNull();
+      // 会话视图不显示「切换协同」下拉与「手动接管」三按钮入口
+      expect(screen.queryByTestId("collab-run-switcher")).toBeNull();
+      expect(screen.queryByTestId("collab-manual-toggle")).toBeNull();
+      expect(screen.queryByRole("button", { name: "保留现场结束编排" })).toBeNull();
+      const inputEl = screen.getByTestId("collab-steer-input") as HTMLTextAreaElement;
+      expect(inputEl.placeholder).toBe("对协同总入口说…");
       expect(document.querySelectorAll('[data-testid="collab-steer-input"]').length).toBe(1);
       // 点击协同主项打开会话视图后聚焦会话输入框
-      expect(document.activeElement).toBe(screen.getByTestId("collab-steer-input"));
+      expect(document.activeElement).toBe(inputEl);
 
       const input = screen.getByTestId("collab-steer-input") as HTMLTextAreaElement;
       fireEvent.change(input, { target: { value: "图文先打磨封面" } });
@@ -164,6 +170,27 @@ describe("协同入口在主区域「会话」里展示与交互，左侧列表�
     } finally {
       window.removeEventListener("nezha:open-unified-session", onOpenTargetSpy);
     }
+  });
+
+  test("sessionView 无历史对话时不渲染多余的大空框和「先做图文」教学占位，只留简洁输入框", () => {
+    const emptyRun = mkRun({ runId: "run_empty", stage: "done", statusNote: "已完成", steerMessages: [] });
+    render(
+      <CollabStatusBanner
+        run={emptyRun}
+        visible
+        sessionView
+        tasks={[]}
+        onClose={vi.fn()}
+        onJumpTask={vi.fn()}
+        onCancel={vi.fn()}
+        onResume={vi.fn()}
+        onFinishNow={vi.fn()}
+        onSteer={vi.fn(async () => ({ ok: true }))}
+      />,
+    );
+    expect(screen.queryByTestId("collab-steer-thread")).toBeNull();
+    expect(screen.queryByTestId("collab-steer-empty")).toBeNull();
+    expect((screen.getByTestId("collab-steer-input") as HTMLTextAreaElement).placeholder).toBe("对协同总入口说…");
   });
 
   test("右侧显式协同前缀解析不抢桌面 /collab 新建协同指令；显式目标优先取当前打开的协同会话", () => {
