@@ -38,7 +38,7 @@ function formatTime(ts?: number | null): string {
 }
 
 /**
- * 远程入口面板：微信和飞书都原生直连 Flow Router 统一入口（只对接 remote_hub 一个地方）。
+ * 远程入口面板：微信和飞书都原生直连 FlowRouter 统一入口（只对接 remote_hub 一个地方）。
  * 已配置时只展示实时连接状态（无开关、无输入框）；仅在对应通道未配置时显示首次配置表单。
  */
 export function RemoteBridgePanel() {

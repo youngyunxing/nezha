@@ -51,7 +51,15 @@ with open(sys.argv[1], "w") as f:
     json.dump(cfg, f)
 PYJSON
 
+APP_NAME="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["productName"])')"
+APP_PATH="src-tauri/target/$TARGET/release/bundle/macos/${APP_NAME}.app"
+
 echo "==> [3/6] Build .app bundle without signing config (ad-hoc fallback)"
+# 防旧 bundle 目录残留：先把同一 target 下旧 .app 目录 mv 到 /tmp 备份，确保 bundler 从零组装，绝不夹带旧文件
+if [ -d "$APP_PATH" ]; then
+  mkdir -p /tmp/nezha-adhoc-prev-bundles
+  mv "$APP_PATH" "/tmp/nezha-adhoc-prev-bundles/${TARGET}-$(date +%s)-$$.app"
+fi
 # Tauri CLI may run its own cargo build; invoke tauri from local node_modules without modifying signing identity
 TAURI_LOG="$WORK_DIR/tauri-build.log"
 if ! node "$REPO_ROOT/node_modules/@tauri-apps/cli/tauri.js" build --target "$TARGET" --config "$CONFIG_PATH" --bundles app > "$TAURI_LOG" 2>&1; then
@@ -60,8 +68,6 @@ if ! node "$REPO_ROOT/node_modules/@tauri-apps/cli/tauri.js" build --target "$TA
   exit 1
 fi
 
-APP_NAME="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["productName"])')"
-APP_PATH="src-tauri/target/$TARGET/release/bundle/macos/${APP_NAME}.app"
 if [ ! -d "$APP_PATH" ]; then
   echo "ERROR: expected app bundle not found at $APP_PATH" >&2
   exit 1
@@ -71,6 +77,28 @@ MAIN_EXE="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1
 if [ "$MAIN_EXE" != "nezha" ]; then
   echo "ERROR: CFBundleExecutable is '$MAIN_EXE', expected 'nezha' (sidecar must never replace main binary)" >&2
   exit 1
+fi
+
+echo "==> [3.5/6] Verify main executable arch and flow-tool sidecar presence/arch"
+EXPECTED_ARCH="arm64"
+if [ "$TARGET" = "x86_64-apple-darwin" ]; then EXPECTED_ARCH="x86_64"; fi
+MAIN_ARCHS="$(lipo -archs "$APP_PATH/Contents/MacOS/nezha")"
+if [ "$MAIN_ARCHS" != "$EXPECTED_ARCH" ]; then
+  echo "ERROR: main binary arch '$MAIN_ARCHS' != expected '$EXPECTED_ARCH'" >&2
+  exit 1
+fi
+if [ "$WITH_SIDECAR" = "--with-sidecar" ]; then
+  SIDECAR_EXE="$APP_PATH/Contents/MacOS/flow-tool"
+  if [ ! -x "$SIDECAR_EXE" ]; then
+    echo "ERROR: expected sidecar missing or not executable at $SIDECAR_EXE (refuse to ship release without flow-tool)" >&2
+    exit 1
+  fi
+  SIDE_ARCHS="$(lipo -archs "$SIDECAR_EXE")"
+  if [ "$SIDE_ARCHS" != "$EXPECTED_ARCH" ]; then
+    echo "ERROR: sidecar arch '$SIDE_ARCHS' != expected '$EXPECTED_ARCH'" >&2
+    exit 1
+  fi
+  echo "Verified main and flow-tool sidecar architectures both $EXPECTED_ARCH"
 fi
 
 echo "==> [4/6] Force pure ad-hoc signature (-) on every Mach-O inside .app (strip any cert identity)"

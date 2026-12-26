@@ -158,7 +158,12 @@ pnpm tauri dev        # 完整桌面开发模式
 
 - 版本号同步修改四处：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`。
 - 显示名（`productName`）为 `"飞流"`（Dock/菜单栏显示中文「飞流」，英文品牌名为无空格 `FlowRouter`）；bundle identifier（`com.hanshutx.nezha`）与数据目录 `~/.nezha` 不改。
-- 发版流程：版本号同步后推送 annotated tag `v<version>`（例如 `v1.2.4`）→ `.github/workflows/release-desktop.yml` 可校验版本一致性并构建 macOS ARM64 / Intel DMG 发布到 GitHub Release（CI 仅产出无证书身份的 ad-hoc 包，**切勿把证书文件或含个人证书签名的配置提交进仓库**）。
+- 发版流程（2026-12-26 改造后）：
+  1. **同步四处版本号**并跑全量测试（前端 `tsc` / `pnpm lint` / `pnpm test` 与 Rust `RUSTFLAGS="-D warnings" cargo test --all-targets`）；
+  2. **本地审计脚本构建双架构公开包**（推荐快路径，包名统一 `FlowRouter_<版本>_aarch64.dmg` 与 `FlowRouter_<版本>_x64.dmg`，带 `--with-sidecar` 保证 `flow-tool` 随包分发）；
+  3. 创建并推送 annotated tag `v<version>`，用 `gh release create v<version> --title "飞流（FlowRouter）<版本> — …" --notes-file <说明.md> <两个dmg路径>` 发布（标题统一 `飞流（FlowRouter）`、英文品牌无空格）；
+  4. 发布后执行 `gh release download v<version>` **把远端真实附件拉回来复核** SHA-256 与 ad-hoc 签名。
+  - 仓库的 `.github/workflows/release-desktop.yml` 已改为**仅 `workflow_dispatch` 手动触发**（推 tag 不会自动触发 CI，避免 CI 与本地上传竞态覆盖远端 Release 资产），需要走 CI 时用 `gh workflow run release-desktop.yml -f tag=v<version>`；CI 同样调用 `scripts/build-adhoc-dmg.sh` 并校验四处版本（含 `Cargo.lock`）一致。**切勿把证书文件或 `FORK-tools/tauri.signing.json` 等含个人证书签名的配置提交进仓库**。
 - **公开 Release 严禁带个人签名信息（红线）**：用本机 `Apple Development` 个人证书签名的安装包包含开发者实名和 Team ID，**只能留在本机自用**（保持完全磁盘访问等 TCC 授权稳定），**绝不传 GitHub**。公开发布包一律为无个人身份的 `ad-hoc` 应用签名 + **未签名的 DMG 镜像**，推荐直接用仓库脚本产出并自检：
   ```bash
   FORBIDDEN_SIGNER_BYTES="你的姓名,你的TeamID" \

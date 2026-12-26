@@ -149,7 +149,7 @@
 }
 
 
-/* ── 品牌头（Flow Router / 分流）：展开态显示图标+主名副标，收起态 48px 宽仅居中图标 ── */
+/* ── 品牌头（FlowRouter / 分流）：展开态显示图标+主名副标，收起态 48px 宽仅居中图标 ── */
 .rail-brand-header {
   display: flex;
   align-items: center;
