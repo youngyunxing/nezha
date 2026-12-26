@@ -297,9 +297,18 @@ interface Task {
 - **Review 闭环与竞态护栏**：`waitForTasksTurn` 跟踪 `steerEpoch` 与 `turnStartedAt`——发现 epoch 变化或有未排空 `pendingSteers` 时重置完成判定基线并继续等，**绝不因干预排队未送完或新指令刚下发就提前切 `reviewing`**；所有干预轮次跑完后照常进入 Reviewer。若用户在 `reviewing`/`fixing` 阶段发起干预，则换新 `ctrl` 重启 `executing`（`hasAnyLaunched` 保护不重复拉起已有子任务）并 `mergeTriggeredRuns.delete` 使新改动可再次合入。
 - **微信/飞书协同总入口**：`remote_hub` 第 2 步命令区识别显式前缀（纯函数 `parse_collab_steer_input`：`给协同说…` / `/collab …` / `/c …`，`/clear` 与普通句子不误匹配），emit `remote-hub:collab-steer` `{requestId, instruction, channel, chatKey}`；`useCollabWorkflow` 监听后调 `dispatchRemoteCollabSteer`（`pickCollabRunForRemoteSteer` 优先最近活跃未取消 run，无活跃回落最近 done，全取消/无 run 回执提示），结果经 `remote_hub_collab_steer_reply` Tauri command（限长、非空校验、走 `send_remote_text` 校验 channel）发回原聊天。普通无前缀消息仍走原统一会话路由，不被协同抢占。
 
+### 全自动最高总纲（2026-12-26 用户拍板的最高设计准则，凌驾于一切局部实现细节）
+
+- **用户原话**：「我主要负责说需求，后面都是自动的；只有需要我审批的时候，告诉我就行了。最终的目标就是后面全是自动，什么都是自动，自动迭代自动完成。」
+- **适用边界**：所有执行、协同、自动修复、合并、异常恢复、远程入口都服从这条总纲——**执行层的超时/异常中断/终端休眠/非人为失败属于系统自己该消化的，必须自动重试与自愈，绝不打断用户或静默停机；只有真正需要本人审批（权限/审批确认）、本人做选择题或拍板方向时才停下，且停下必须主动推送告知（微信/飞书），禁止静默 `failed` 让人事后才发现**。
+- **自动迭代直到验收通过（禁止轮次到顶交差）**：`decideAfterReview` **只看 `effectivePass`**——只要 Reviewer 未通过就返回 `fixing` 持续迭代，**严禁再因 `fixRoundsCompleted >= maxFixRounds` 标 `done` 写「已达最大修复轮次请人工看 findings」**（`maxFixRounds` 仅作兼容字段保留在 JSON/类型中，`CollabConfirmDialog` UI 已隐藏该选项；`resolveResumeStage` 对 `fixing` 断点不再按 `maxFixRounds` 卡上限）。UI 预算行只写「已自动迭代修复 N 轮（验收通过前不停止）」，禁止出现「最多 N 轮」暗示会停。
+- **原地打转防死循环升级（唯一因质量问题找人的合理时机）**：`reviewFindingsFingerprint`（`severity|file|issue 前 60 字去空白` 排序拼接）连续 **3 次非通过审查指纹完全相同**（即已自动修 2 轮 findings 纹丝不动）时，说明模型方法原地打转，进 `pauseForHumanConfirm("reviewing", "…连续 3 次审查完全未改善…")` 推送微信/飞书找人给新思路或点「确认后继续尝试」。只要问题在减少/变化就继续自动迭代不找人。
+- **执行器瞬态 `failed` 先自愈最多 5 次**：`executing` 收到 `outcome.kind === "failed"` 时先检查 `input_required`（有则走提问/审批 `buildQuestionWaitReason` 通知），再看 `interrupted`（延迟 5s 重试唤醒），其余 `failed` 用 `autoFailCounts`（键 `${runId}:executing-failed`）每 15s 自动用 `buildAutoContinuePrompt` 唤醒非运行中目标最多 **5 次**，然后 `stepRun` 继续观察；单轮正常完成进入 `reviewing` 时 `delete` 该计数（跑稳一轮重置预算）；第 6 次仍失败才 `pauseForHumanConfirm` 推送。`resumeRun` 手动恢复时清空该 run 的所有 `autoFailCounts` 与 `humanNotifiedKeys`，重新给满自愈预算与通知能力。
+- **禁止静默 `failRun`**：`failRun` 内部统一转为 `pauseForHumanConfirm`（`需要确认：` 前缀 + `notifyHumanNeeded` 推送 + 「确认后继续尝试」恢复按钮）并额外 `patch` 保留 `error: reason` 供卡片显示详情；保留 `ctrl` staleness 检查，过期旧循环的迟到异常绝不覆盖新运行状态。
+
 ### 协同全自动执行与预算不限红线（2026-12-26 用户拍板）
 
-- **预算不限（红线，禁止加回预算暂停）**：`policy::check_budget_window` 与前端 `checkBudgetWindowJs` **恒返回 `None`/`null`**（时间、`maxTotalTokens`、按 $5/1M 折算的 `maxEstimatedCostUsd` 全部不再触发暂停）；UI 与 Banner **禁止出现「追加预算并继续」按钮或「Token/预算耗尽」确认卡**。自动修复轮次上限 `max_fix_rounds` / `maxFixRounds` 放宽到 `0–50`（默认 10，旧记录恢复时 `Math.max(cur, 10)`），严禁再夹回 2。
+- **预算不限（红线，禁止加回预算暂停）**：`policy::check_budget_window` 与前端 `checkBudgetWindowJs` **恒返回 `None`/`null`**（时间、`maxTotalTokens`、按 $5/1M 折算的 `maxEstimatedCostUsd` 全部不再触发暂停）；UI 与 Banner **禁止出现「追加预算并继续」按钮或「Token/预算耗尽」确认卡**。`max_fix_rounds` / `maxFixRounds` 仅作兼容配置字段保留（默认 10，`resumeRun` 归一 `Math.max(cur, 10)`），**不再作为自动迭代停机上限**（验收通过前持续修复，见上方「全自动最高总纲」）。
 - **自动一直做，不等人点「继续协同/继续推进」**：
   - Planner / Reviewer 单次失败或超时 → 同一 `ctrl` 内 `sleep(15_000)` 自动退避重试（最多 5 次；保留 `isCurrent` 检查用户取消/暂停即停），Reviewer **绝不因失败自动放行**、不塞假 review；成功后清零 `autoFailCounts`。
   - 15 分钟零实质进展看门狗（`STALL_NO_PROGRESS_MS`）不立即 `pauseRun`：先检查是否 `input_required`（是则直接走需人确认例外），否则进入自愈（`stallNudgeCounts` 以固定 `runId` 计数，非 running/pending/input_required 目标发 `buildAutoContinuePrompt` 轻推，running 的只重新观察不重复开进程；每次进入 `reviewing` 清零计数），最多自愈 2 次、累计约 45 分钟仍零变化才停。

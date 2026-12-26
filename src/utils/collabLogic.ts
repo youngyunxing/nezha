@@ -510,7 +510,7 @@ export function resolveResumeStage(run: CollabRunRecord): CollabActiveStage {
   const ps = run.pausedFromStage;
   if (ps === "planning" && !run.plan) return "planning";
   if (ps === "fixing") {
-    return run.reviews.length > 0 && run.fixRoundsCompleted < run.limits.maxFixRounds ? "fixing" : "reviewing";
+    return run.reviews.length > 0 ? "fixing" : "reviewing";
   }
   if (ps === "reviewing") {
     return run.executorTaskId || run.workerTaskIds.length > 0 ? "reviewing" : run.plan ? "executing" : "planning";
@@ -614,7 +614,7 @@ export function buildReviewerInvokeInput(
   };
 }
 
-/** 纯函数：Reviewer 完成后的阶段去向（只由 effectivePass 与剩余修复轮次决定，预算由外层再查一次）。 */
+/** 纯函数：Reviewer 完成后的阶段去向——预算与修复轮次均不设停机上限，未通过一律继续自动迭代修复直到 effectivePass（原地打转由 Runner 防卡壳检测升级给人）。 */
 export function decideAfterReview(
   run: Pick<CollabRunRecord, "reviews" | "fixRoundsCompleted"> & { limits: CollabRunLimits },
   review: CollabReview,
@@ -629,15 +629,17 @@ export function decideAfterReview(
           : "";
     return { stage: "done", note: `Reviewer 审查通过${crossNote}（第 ${run.reviews.length} 次审查）` };
   }
-  if (run.fixRoundsCompleted >= run.limits.maxFixRounds) {
-    return {
-      stage: "done",
-      note: `已达最大修复轮次（${run.limits.maxFixRounds} 轮），Reviewer 仍有 ${review.findings.length} 条建议未闭环，请查看 findings 人工决定是否继续`,
-    };
-  }
   const mediumHigh = review.findings.filter((f) => f.severity === "high" || f.severity === "medium").length;
   return {
     stage: "fixing",
-    note: `Reviewer 提出 ${mediumHigh} 条需处理意见（共 ${review.findings.length} 条 findings），准备下发 Executor 第 ${run.fixRoundsCompleted + 1} 轮修复`,
+    note: `Reviewer 提出 ${mediumHigh} 条需处理意见（共 ${review.findings.length} 条 findings），自动继续第 ${run.fixRoundsCompleted + 1} 轮迭代修复（验收通过前不停止）`,
   };
+}
+
+/** 纯函数：findings 稳定指纹（用于检测连续多轮自动修复后问题完全原地未变的「卡壳打转」情况）。 */
+export function reviewFindingsFingerprint(review: Pick<CollabReview, "findings">): string {
+  return review.findings
+    .map((f) => `${f.severity}|${f.file ?? ""}|${(f.issue ?? "").replace(/\s+/g, "").slice(0, 60)}`)
+    .sort()
+    .join(";");
 }

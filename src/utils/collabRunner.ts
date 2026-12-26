@@ -27,6 +27,7 @@ import {
   buildQuestionWaitReason,
   isQuestionWaitPauseReason,
   parseCollabSessionControlIntent,
+  reviewFindingsFingerprint,
   type ProgressSnapshot,
   type TurnEvalState,
 } from "./collabLogic";
@@ -334,9 +335,12 @@ export class CollabRunner {
     if (isCollabActiveStage(cur.stage) && this.ctrlMap.has(runId)) return true;
     if (cur.stage !== "paused_budget" && cur.stage !== "failed" && cur.stage !== "done") return false;
 
-    // 每次从暂停/失败恢复都重置该 run 的「需人工确认已推送」去重键：本次人工处理完再出新问题时仍能再次收到微信/飞书提醒
+    // 每次从暂停/失败恢复都重置该 run 的「需人工确认已推送」去重键与自愈计数：本次人工处理完再出新问题时仍能再次收到微信/飞书提醒，并重新获得完整自动恢复预算
     for (const k of Array.from(this.humanNotifiedKeys)) {
       if (k.startsWith(`${runId}:`)) this.humanNotifiedKeys.delete(k);
+    }
+    for (const k of Array.from(this.autoFailCounts.keys())) {
+      if (k.startsWith(`${runId}:`)) this.autoFailCounts.delete(k);
     }
 
     const now = this.clock.now();
@@ -845,14 +849,12 @@ export class CollabRunner {
   }
 
   private failRun(runId: string, ctrl: symbol, reason: string) {
-    const updated = this.patch(runId, ctrl, (cur) => ({
-      ...cur,
-      stage: "failed",
-      error: reason,
-      statusNote: reason,
-      budgetPauseReason: null,
-    }));
-    if (updated) this.ctrlMap.delete(runId);
+    // 全自动总纲红线：任何编排异常停机都绝不「静默标 failed 等人偶然发现」——统一转「需要确认」暂停并主动推送微信/飞书，error 详情同时保留
+    const curBefore = this.getRun(runId);
+    if (!curBefore) return;
+    const fromStage = curBefore.stage === "failed" || curBefore.stage === "paused_budget" ? "executing" : curBefore.stage;
+    this.pauseForHumanConfirm(runId, ctrl, fromStage, `自动流程遇到异常已停下：${reason.slice(0, 160)}（可在下方直接给指示，或点「确认后继续尝试」从断点恢复）`);
+    this.patch(runId, ctrl, (cur) => ({ ...cur, error: reason }));
   }
 
   private async refreshTokens(runId: string, ctrl: symbol): Promise<number> {
@@ -990,16 +992,57 @@ export class CollabRunner {
           return;
         }
         if (outcome.kind === "failed") {
-          // 目标中断导致 failed（如未拉起成功的 interrupted）：若是 interrupted 状态交给下一轮自动唤醒，其他真失败才落 failed
-          const stillInterrupted = this.callbacks
-            .getTasks()
-            .some((t) => targetIds.includes(t.id) && t.status === "interrupted");
+          // 先检查是否有子 Agent 在等权限/提问（真正需人审批）；有 interrupted 则下一轮唤醒；普通 failed（API 报错/异常退出）先自动恢复最多 5 次，绝不静默 failRun
+          const tFailed = this.callbacks.getTasks().filter((t) => targetIds.includes(t.id));
+          const waitingInputNow = tFailed.filter((t) => t.status === "input_required");
+          if (waitingInputNow.length > 0) {
+            this.pauseForHumanConfirm(
+              runId,
+              ctrl,
+              "executing",
+              buildQuestionWaitReason(waitingInputNow.map((t) => t.name || t.prompt.slice(0, 12))),
+            );
+            return;
+          }
+          const stillInterrupted = tFailed.some((t) => t.status === "interrupted");
           if (stillInterrupted) {
             await this.clock.sleep(5_000);
             if (!this.isCurrent(runId, ctrl)) return;
             return this.stepRun(runId, ctrl);
           }
-          this.failRun(runId, ctrl, outcome.reason);
+          const fkey = `${runId}:executing-failed`;
+          const attempts = (this.autoFailCounts.get(fkey) ?? 0) + 1;
+          this.autoFailCounts.set(fkey, attempts);
+          if (attempts <= 5) {
+            this.patch(runId, ctrl, (r) => ({
+              ...r,
+              statusNote: `执行器异常中断（${outcome.reason.slice(0, 60)}），15 秒后自动恢复续跑（第 ${attempts}/5 次自愈，无需你操作）…`,
+            }));
+            await this.clock.sleep(15_000);
+            if (!this.isCurrent(runId, ctrl)) return;
+            const sender = this.callbacks.sendFollowUpToExecutor ?? this.callbacks.resumeTaskWithPrompt;
+            for (const t of this.callbacks.getTasks()) {
+              if (!this.isCurrent(runId, ctrl)) return;
+              if (!targetIds.includes(t.id)) continue;
+              if (t.status === "running" || t.status === "pending" || t.status === "input_required") continue;
+              try {
+                await sender(t, buildAutoContinuePrompt(fresh.objective));
+              } catch {
+                // 单次唤醒异常不抛出中断自愈，下一轮 stepRun 继续观察/重试
+              }
+            }
+            if (!this.isCurrent(runId, ctrl)) return;
+            const nowR = this.clock.now();
+            this.patch(runId, ctrl, (r) => ({ ...r, executorStartedAt: nowR, stageStartedAt: nowR, error: null }));
+            return this.stepRun(runId, ctrl);
+          }
+          this.autoFailCounts.delete(fkey);
+          this.pauseForHumanConfirm(
+            runId,
+            ctrl,
+            "executing",
+            `执行器连续 5 次异常中断自动恢复后仍失败（最近原因：${outcome.reason.slice(0, 120)}），请查看子 Agent 终端或模型源后点「确认后继续尝试」`,
+          );
           return;
         }
         if (outcome.kind === "stalled") {
@@ -1039,8 +1082,9 @@ export class CollabRunner {
           return this.stepRun(runId, ctrl);
         }
 
-        // 3. 完成后切到审查
+        // 3. 本轮正常完成切到审查（本轮跑稳了：清零执行器异常恢复计数，下次再出问题重新给满 5 次自愈机会）
         this.stallNudgeCounts.delete(runId);
+        this.autoFailCounts.delete(`${runId}:executing-failed`);
         this.patch(runId, ctrl, (cur) => ({
           ...cur,
           stage: "reviewing",
@@ -1163,19 +1207,33 @@ export class CollabRunner {
           { reviews: curSnapshot.reviews, fixRoundsCompleted: curSnapshot.fixRoundsCompleted, limits: curSnapshot.limits },
           normalized,
         );
-        // 注意 decideAfterReview 的 note 用未追加前的轮次数还是追加后：统一在 patch 里按新数组长度重写 note
         if (decision.stage === "done") {
           this.patch(runId, ctrl, (cur) => ({
             ...withReview(cur),
             stage: "done",
             stageStartedAt: this.clock.now(),
-            statusNote:
-              normalized.effectivePass
-                ? `Reviewer 审查通过${normalized.crossModelApplied === true ? "（交叉模型独立审查）" : normalized.crossModelApplied === false ? "（Reviewer 与 Executor 同模型，已注明）" : ""}（第 ${cur.reviews.length + 1} 次审查）`
-                : `已达最大修复轮次（${cur.limits.maxFixRounds} 轮），Reviewer 仍有 ${normalized.findings.length} 条建议未闭环，请审阅 findings`,
+            statusNote: `Reviewer 审查通过${normalized.crossModelApplied === true ? "（交叉模型独立审查）" : normalized.crossModelApplied === false ? "（Reviewer 与 Executor 同模型，已注明）" : ""}（第 ${cur.reviews.length + 1} 次审查，累计自动修复 ${cur.fixRoundsCompleted} 轮）`,
           }));
           this.ctrlMap.delete(runId);
           this.triggerAutoMerge(runId);
+          return;
+        }
+
+        // 自动迭代自动完成：未通过审查绝不因轮次到顶而标 done！
+        // 但防「原地打转死循环」：若连续 3 次审查 findings 指纹完全相同（说明已连修 2 轮问题纹丝未变、模型卡住），
+        // 这属于需要人给新思路的决策点 → 停下并主动推送微信/飞书（用户给句新思路或点按钮即可继续自动迭代）。
+        const fp = reviewFindingsFingerprint(normalized);
+        const lastTwo = curSnapshot.reviews.slice(-2);
+        const spinningSameFindings =
+          !normalized.effectivePass && lastTwo.length === 2 && lastTwo.every((prev) => !prev.effectivePass && reviewFindingsFingerprint(prev) === fp);
+        if (spinningSameFindings) {
+          this.patch(runId, ctrl, (cur) => ({ ...withReview(cur) }));
+          this.pauseForHumanConfirm(
+            runId,
+            ctrl,
+            "reviewing",
+            `已自动迭代修复 ${curSnapshot.fixRoundsCompleted} 轮，但 Reviewer 指出的 ${normalized.findings.length} 条问题连续 3 次审查完全未改善（疑似原地打转）。需要你看一眼 findings 或给一句新方向（直接在下方说思路即可自动接着跑，或点「确认后继续尝试」）`,
+          );
           return;
         }
 

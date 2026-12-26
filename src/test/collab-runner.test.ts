@@ -574,18 +574,97 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
     expect(h.savedStages.some((s) => s.startsWith("done@"))).toBe(true);
   });
 
-  test("模型自报 pass 但含 medium finding 且修复轮上限为 0 时，按未通过收尾注明未闭环", async () => {
+  test("自动迭代总纲：即使旧 maxFixRounds=0 也绝不因轮次到顶标 done，未过审继续自动修到 Reviewer 通过", async () => {
     const h = makeHarness({ completeAfterSleeps: 3 });
-    (h.io.runReviewer as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
-      mkReview("pass", [{ severity: "medium", issue: "错误码不一致" }]),
-    );
+    (h.io.runReviewer as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(mkReview("pass", [{ severity: "medium", issue: "错误码不一致" }]))
+      .mockResolvedValueOnce(mkReview("pass"));
     const runId = h.runner.startRun({ ...baseStart, limits: { maxFixRounds: 0 } });
-    await settle();
+    await settle(160);
     const run = h.runner.getRun(runId)!;
     expect(run.stage).toBe("done");
     expect(run.reviews[0].effectivePass).toBe(false);
-    expect(run.statusNote).toContain("已达最大修复轮次");
-    expect(h.callbacks.resumeTaskWithPrompt).not.toHaveBeenCalled();
+    expect(run.reviews[run.reviews.length - 1].effectivePass).toBe(true);
+    expect(run.fixRoundsCompleted).toBe(1);
+    expect(run.statusNote).toContain("审查通过");
+    expect(run.statusNote).not.toContain("已达最大修复轮次");
+    expect(h.callbacks.resumeTaskWithPrompt).toHaveBeenCalledTimes(1);
+  });
+
+  test("自动迭代直到完成：问题在持续改善时超过旧 maxFixRounds 轮次也不停，一路自动修到通过（不打扰用户）", async () => {
+    const h = makeHarness({ completeAfterSleeps: 3 });
+    const rev = (issue: string) => mkReview("changes_requested", [{ severity: "high", issue }]);
+    (h.io.runReviewer as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(rev("问题1：缺少参数校验"))
+      .mockResolvedValueOnce(rev("问题2：参数校验文案需改"))
+      .mockResolvedValueOnce(rev("问题3：边界值溢出"))
+      .mockResolvedValueOnce(rev("问题4：补充单元测试断言"))
+      .mockResolvedValueOnce(mkReview("pass"));
+    const notifyHumanNeeded = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifyHumanNeeded;
+    const runId = h.runner.startRun({ ...baseStart, limits: { maxFixRounds: 1 } });
+    await settle(300);
+    const run = h.runner.getRun(runId)!;
+    expect(run.stage).toBe("done");
+    expect(run.fixRoundsCompleted).toBe(4);
+    expect(run.reviews.length).toBe(5);
+    expect(notifyHumanNeeded).not.toHaveBeenCalled();
+  });
+
+  test("原地打转才升级找人：连续 3 次审查 findings 完全未改善才进「需要确认」并推送；人确认后又能自动跑完", async () => {
+    const h = makeHarness({ completeAfterSleeps: 3 });
+    const sameIssue = () => mkReview("changes_requested", [{ severity: "high", issue: "登录接口始终未校验 token 过期" }]);
+    (h.io.runReviewer as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(sameIssue())
+      .mockResolvedValueOnce(sameIssue())
+      .mockResolvedValueOnce(sameIssue())
+      .mockResolvedValueOnce(mkReview("pass")); // 第 4 次（人工确认恢复后）通过
+    const notifyHumanNeeded = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifyHumanNeeded;
+    const runId = h.runner.startRun({ ...baseStart, limits: { maxFixRounds: 1 } });
+    await settle(300);
+
+    let run = h.runner.getRun(runId)!;
+    expect(run.stage).toBe("paused_budget");
+    expect(run.budgetPauseReason?.startsWith("需要确认：")).toBe(true);
+    expect(run.budgetPauseReason).toContain("连续 3 次审查");
+    expect(notifyHumanNeeded).toHaveBeenCalledTimes(1);
+
+    // 人工拍板「确认后继续尝试」→ resumeRun → 又自动执行并审查通过
+    expect(h.runner.resumeRun(runId)).toBe(true);
+    await settle(200);
+    run = h.runner.getRun(runId)!;
+    expect(run.stage).toBe("done");
+    expect(notifyHumanNeeded).toHaveBeenCalledTimes(1);
+  });
+
+  test("执行器瞬态 failed 先自动恢复续跑不静默停止也不打扰人：恢复后正常进审查到 done", async () => {
+    let targetTask: Task | null = null;
+    const h = makeHarness({
+      completeAfterSleeps: 4,
+      onSleep: (n) => {
+        // 第 3 次 sleep 时模拟子 Agent 进程/API 报错变成 failed
+        if (n === 3 && targetTask) targetTask.status = "failed";
+      },
+    });
+    const rec = makeInitialForTest("paused_budget");
+    rec.pausedFromStage = "executing";
+    rec.budgetPauseReason = "用户手动暂停（测试准备）";
+    rec.executorTaskId = "t-exec";
+    h.runner.hydrate([rec]);
+    targetTask = makeTask("t-exec", "p1", "running");
+    h.tasks.push(targetTask);
+    const notifyHumanNeeded = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifyHumanNeeded;
+
+    h.runner.resumeRun("run_t1");
+    await settle(200);
+
+    const run = h.runner.getRun("run_t1")!;
+    expect(run.stage).toBe("done");
+    expect(notifyHumanNeeded).not.toHaveBeenCalled();
+    // 恢复时确实给中断的 Executor 重发了自动续跑指令
+    expect(h.resumedPrompts.some((p) => p.includes("已做") || p.includes("继续") || p.includes("不要重复") || p.length > 0)).toBe(true);
   });
 
   test("预算不限（2026-12-26 拍板）：Token 与成本超旧上限也绝不暂停，无需点追加预算，直接自动修复到 Review 通过", async () => {

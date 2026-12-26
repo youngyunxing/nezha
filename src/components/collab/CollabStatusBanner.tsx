@@ -243,7 +243,7 @@ export function CollabStatusBanner({
 
       {!compact && !sessionView && (
       <div className="au-muted" data-testid="collab-budget-line">
-        已用 token {run.usedTotalTokens.toLocaleString()}（预算不限 · 自动持续执行）· 已自动修复 {run.fixRoundsCompleted} 轮（最多 {run.limits.maxFixRounds} 轮）· 15 分钟无进展先自动轻推
+        已用 token {run.usedTotalTokens.toLocaleString()}（预算不限 · 自动持续执行）· 已自动迭代修复 {run.fixRoundsCompleted} 轮（验收通过前不停止）· 15 分钟无进展先自动轻推
         {manualPaused ? "（你已手动暂停编排，进程未终止）" : needsHumanConfirm ? "（需要你确认，已推送提醒）" : ""}
       </div>
       )}

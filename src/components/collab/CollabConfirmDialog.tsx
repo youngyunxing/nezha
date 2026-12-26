@@ -48,6 +48,7 @@ export function CollabConfirmDialog({
   const [evaluating, setEvaluating] = useState(false);
 
   const [maxSubtasks, setMaxSubtasks] = useState("4");
+  // 修复轮次不再设停机上限（审查通过前自动持续迭代），UI 已隐藏该选项，仅保留兼容字段随 config 传递
   const [maxFixRounds, setMaxFixRounds] = useState("10");
   const [maxDurationMinutes, setMaxDurationMinutes] = useState("0");
   const [maxTotalTokens, setMaxTotalTokens] = useState("1500000");
@@ -216,17 +217,7 @@ export function CollabConfirmDialog({
           </div>
 
           <div className="au-card" data-testid="collab-budget-fields">
-            <div className="au-card-title">自动执行（预算不限，自动一直做，不需要点「继续」）</div>
-            <div className="au-set-row">
-              <span className="au-set-name">最多自动修复轮次（默认 10，可自动修到 Review 通过）</span>
-              <div className="au-chips">
-                {["5", "10", "20", "50"].map((n) => (
-                  <button key={n} type="button" className="au-chip" aria-pressed={maxFixRounds === n} onClick={() => setMaxFixRounds(n)}>
-                    {n}
-                  </button>
-                ))}
-              </div>
-            </div>
+            <div className="au-card-title">自动执行（预算不限，审查通过前自动迭代一直做，不需要点「继续」）</div>
             <div className="au-meta-row">
               <label className="au-muted">
                 子任务上限
