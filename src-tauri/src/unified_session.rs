@@ -47,6 +47,8 @@ pub struct UnifiedSessionRecord {
     pub finished_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collab_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_record_id: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -66,6 +68,8 @@ pub struct UnifiedActivityInput {
     pub reply_text: Option<String>,
     #[serde(default)]
     pub collab_run_id: Option<String>,
+    #[serde(default)]
+    pub reply_to_record_id: Option<String>,
 }
 
 pub(crate) struct TurnReplyInput {
@@ -189,7 +193,7 @@ pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &Unifie
                 created_at: now,
                 updated_at: now,
                 finished_at: None,
-                collab_run_id: a.collab_run_id.clone(),
+                collab_run_id: a.collab_run_id.clone(), reply_to_record_id: a.reply_to_record_id.clone(),
             });
             true
         }
@@ -223,6 +227,9 @@ pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &Unifie
                 if !user_text.is_empty() {
                     r.user_text = user_text;
                 }
+                if a.reply_to_record_id.is_some() {
+                    r.reply_to_record_id = a.reply_to_record_id.clone();
+                }
                 // 早期无 taskName 时落的占位标题（如旧版「会话 179066...」或「新会话」）在拿到真实标签后回填
                 if let Some(lbl) = label_opt {
                     if r.task_title == "新会话" || r.task_title.starts_with("会话 ") {
@@ -247,7 +254,7 @@ pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &Unifie
                     created_at: now,
                     updated_at: now,
                     finished_at: None,
-                    collab_run_id: a.collab_run_id.clone(),
+                    collab_run_id: a.collab_run_id.clone(), reply_to_record_id: a.reply_to_record_id.clone(),
                 });
                 return true;
             }
@@ -274,7 +281,7 @@ pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &Unifie
                 created_at: now,
                 updated_at: now,
                 finished_at: Some(now),
-                collab_run_id: a.collab_run_id.clone(),
+                collab_run_id: a.collab_run_id.clone(), reply_to_record_id: a.reply_to_record_id.clone(),
             });
             true
         }
@@ -298,6 +305,9 @@ pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &Unifie
                     if let Some(cr) = a.collab_run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         r.collab_run_id = Some(cr.to_string());
                     }
+                    if a.reply_to_record_id.is_some() {
+                        r.reply_to_record_id = a.reply_to_record_id.clone();
+                    }
                     return true;
                 }
             }
@@ -319,8 +329,25 @@ pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &Unifie
                 created_at: now,
                 updated_at: now,
                 finished_at: if has_reply { Some(now) } else { None },
-                collab_run_id: a.collab_run_id.clone(),
+                collab_run_id: a.collab_run_id.clone(), reply_to_record_id: a.reply_to_record_id.clone(),
             });
+            true
+        }
+        "close_reply_record" => {
+            // 定向追问因目标卡在 input_required / 唤醒失败未能发出：立即把 pending 卡关成「已完成」并写明原因，防永远转圈
+            let Some(rid) = req_id.as_deref() else { return false; };
+            let Some(idx) = list.iter().position(|r| r.request_id.as_deref() == Some(rid)) else { return false; };
+            let msg = a
+                .reply_text
+                .as_deref()
+                .map(clean_reply_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "本条追问未能送达，请打开原会话后重试。".into());
+            let r = &mut list[idx];
+            r.status = "completed".into();
+            r.reply_text = Some(msg);
+            r.finished_at = Some(now);
+            r.updated_at = now;
             true
         }
         _ => false,
@@ -637,7 +664,7 @@ mod tests {
             project_id: Some("p1".into()),
             task_label: Some("测试会话".into()),
             reply_text: None,
-            collab_run_id: None,
+            collab_run_id: None, reply_to_record_id: None,
         }
     }
 
@@ -669,19 +696,19 @@ mod tests {
                 user_text: "嗯，加一个二级超跌吧，以中证全指为准".into(),
                 reply_text: Some("已完成的真实回复".into()), session_id: None, session_path: None,
                 status: "completed".into(), source: "unified".into(),
-                created_at: 100, updated_at: 200, finished_at: Some(200), collab_run_id: None,
+                created_at: 100, updated_at: 200, finished_at: Some(200), collab_run_id: None, reply_to_record_id: None,
             },
             UnifiedSessionRecord {
                 id: "us_real_title".into(), request_id: None, task_id: None, project_id: None,
                 task_title: "会话 超时怎么修".into(), user_text: "u".into(), reply_text: None,
                 session_id: None, session_path: None, status: "waiting_reply".into(), source: "unified".into(),
-                created_at: 90, updated_at: 90, finished_at: None, collab_run_id: None,
+                created_at: 90, updated_at: 90, finished_at: None, collab_run_id: None, reply_to_record_id: None,
             },
             UnifiedSessionRecord {
                 id: "us_no_task".into(), request_id: None, task_id: Some("t-gone".into()), project_id: None,
                 task_title: "会话 12345".into(), user_text: "已删除任务的原话需求".into(), reply_text: None,
                 session_id: None, session_path: None, status: "completed".into(), source: "unified".into(),
-                created_at: 80, updated_at: 80, finished_at: Some(80), collab_run_id: None,
+                created_at: 80, updated_at: 80, finished_at: Some(80), collab_run_id: None, reply_to_record_id: None,
             },
         ];
         let resolver = |r: &UnifiedSessionRecord| match r.id.as_str() {
@@ -786,7 +813,7 @@ mod tests {
             id: "us_old_t".into(), request_id: None, task_id: Some("t9".into()), project_id: Some("p2".into()),
             task_title: "旧终端".into(), user_text: "以前直接在终端聊的".into(), reply_text: Some("旧回复".into()),
             session_id: None, session_path: None, status: "completed".into(), source: "terminal".into(),
-            created_at: 100, updated_at: 200, finished_at: Some(200), collab_run_id: None,
+            created_at: 100, updated_at: 200, finished_at: Some(200), collab_run_id: None, reply_to_record_id: None,
         };
         list.push(legacy.clone());
         legacy.id = "us_old_u".into();
@@ -814,6 +841,7 @@ mod tests {
             task_label: Some("协同：小市值策略在QMT运行".into()),
             reply_text: None,
             collab_run_id: Some("run_video_1".into()),
+            reply_to_record_id: None,
         };
         assert!(apply_activity_in(&mut list, &base, 1_000));
         assert_eq!(list.len(), 1);
@@ -845,6 +873,50 @@ mod tests {
         assert_eq!(r.finished_at, Some(2_000));
         assert_eq!(r.reply_text.as_deref(), Some("已通知图文子 Agent 完成收尾后先不发视频。"));
         assert_eq!(r.task_id, None);
+    }
+
+    #[test]
+    fn targeted_followup_keeps_reply_to_record_id_through_queue_deliver_reply_and_closes_on_block() {
+        let mut list: Vec<UnifiedSessionRecord> = Vec::new();
+        let queued = UnifiedActivityInput {
+            reply_to_record_id: Some("us_parent_card".into()),
+            ..act("queued", "req-fu-1", "t-exec", "阈值改成 5% 行不行")
+        };
+        assert!(apply_activity_in(&mut list, &queued, 1_000));
+        // 模拟 DispatchExecutor 后续发出 delivered / waiting_reply（不带 replyToRecordId）也不丢引用关联
+        assert!(apply_activity_in(&mut list, &act("delivered", "req-fu-1", "t-exec", "阈值改成 5% 行不行"), 1_200));
+        assert_eq!(by_rid(&list, "req-fu-1").reply_to_record_id.as_deref(), Some("us_parent_card"));
+        assert_eq!(by_rid(&list, "req-fu-1").status, "waiting_reply");
+
+        // PTY Stop 正常回填回复，且保留 reply_to_record_id 便于卡片显示「↩ 回复：…」
+        assert!(record_turn_reply_in(
+            &mut list,
+            &TurnReplyInput {
+                task_id: "t-exec".into(),
+                project_id: Some("p1".into()),
+                session_id: None,
+                session_path: None,
+                orig_user: "阈值改成 5% 行不行".into(),
+                reply_text: "可以，改成 5% 后已经跑通测试。".into(),
+            },
+            5_000,
+        ));
+        let done = by_rid(&list, "req-fu-1");
+        assert_eq!(done.status, "completed");
+        assert_eq!(done.reply_to_record_id.as_deref(), Some("us_parent_card"));
+        assert_eq!(done.reply_text.as_deref(), Some("可以，改成 5% 后已经跑通测试。"));
+
+        // 若追问因权限弹窗未发出：close_reply_record 立即落原因，不永久转圈
+        assert!(apply_activity_in(&mut list, &act("queued", "req-fu-2", "t-exec", "再追加一条"), 6_000));
+        assert!(apply_activity_in(
+            &mut list,
+            &UnifiedActivityInput { reply_text: Some("未发送：目标会话正在等你确认权限，处理后再发即可。".into()), ..act("close_reply_record", "req-fu-2", "t-exec", "再追加一条") },
+            6_100,
+        ));
+        let closed = by_rid(&list, "req-fu-2");
+        assert_eq!(closed.status, "completed");
+        assert!(closed.reply_text.as_deref().unwrap().contains("未发送"));
+        assert_eq!(closed.finished_at, Some(6_100));
     }
 
     #[test]
