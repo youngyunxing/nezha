@@ -147,8 +147,14 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
     let unlisten: (() => void) | null = null;
     try {
       const p = listen<{ instruction?: string; channel?: string; chatKey?: string }>("remote-hub:collab-steer", (ev) => {
-        void dispatchRemoteCollabSteer(runner, ev.payload ?? {}, async (ch, ck, text) => {
-          await invoke("remote_hub_collab_steer_reply", { channel: ch, chatKey: ck, text });
+        void dispatchRemoteCollabSteer(runner, ev.payload ?? {}, async (ch, ck, text, opts) => {
+          await invoke("remote_hub_collab_steer_reply", {
+            channel: ch,
+            chatKey: ck,
+            text,
+            runId: opts?.runId ?? null,
+            instruction: opts?.instruction ?? null,
+          });
         }).catch(() => {});
       });
       void Promise.resolve(p)

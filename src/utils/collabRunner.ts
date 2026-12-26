@@ -1379,8 +1379,13 @@ function projectPathOf(task: Task, projects: Project[]): string {
 /** 纯 TS 远程协同总入口消息处理：挑目标协同 run → 走 steerFromUser → 把回执发回原聊天（channel/chatKey 原样带回）。 */
 export async function dispatchRemoteCollabSteer(
   runner: CollabRunner,
-  payload: { instruction?: string; channel?: string; chatKey?: string },
-  sendReply: (channel: string, chatKey: string, text: string) => Promise<void>,
+  payload: { instruction?: string; channel?: string; chatKey?: string; targetRunId?: string },
+  sendReply: (
+    channel: string,
+    chatKey: string,
+    text: string,
+    opts?: { runId?: string; instruction?: string },
+  ) => Promise<void>,
 ): Promise<void> {
   const channel = String(payload.channel ?? "").trim();
   const chatKey = String(payload.chatKey ?? "").trim();
@@ -1390,7 +1395,10 @@ export async function dispatchRemoteCollabSteer(
     await sendReply(channel, chatKey, "请带上要对协同总入口说的话，例如：「给协同说 先别做视频，只做图文」。");
     return;
   }
-  const run = pickCollabRunForRemoteSteer(runner.getSnapshot());
+  const runs = runner.getSnapshot();
+  // 后端分拣/上下文已明确指定 targetRunId 时优先用它（如「小红书那个」追到视频协同而非默认活跃的另一条）；失效再回退最近活跃 run
+  const wantedId = String(payload.targetRunId ?? "").trim();
+  const run = (wantedId ? runs.find((r) => r.runId === wantedId && r.stage !== "cancelled") : undefined) ?? pickCollabRunForRemoteSteer(runs);
   if (!run) {
     await sendReply(
       channel,
@@ -1402,5 +1410,5 @@ export async function dispatchRemoteCollabSteer(
   const res = await runner.steerFromUser(run.runId, instruction);
   const shortObj = run.objective.trim().slice(0, 18);
   const body = res.ok ? (res.replyText ?? "已处理。") : (res.error ?? "处理失败，请稍后再试。");
-  await sendReply(channel, chatKey, `协同「${shortObj}」总控回复：\n${body}`);
+  await sendReply(channel, chatKey, `协同「${shortObj}」总控回复：\n${body}`, { runId: run.runId, instruction });
 }

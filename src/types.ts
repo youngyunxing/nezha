@@ -280,6 +280,14 @@ export interface DispatchRequest {
   prompt: string;
   /** 入口所在项目上下文提示（可选） */
   projectIdHint?: string;
+  channel?: string;
+  /** 本聊天上一条交互上下文（远程按聊天隔离传入，供路由模型判断追问关联还是新话题） */
+  followupContext?: {
+    lastPrompt?: string;
+    lastTaskId?: string | null;
+    lastTaskTitle?: string;
+    elapsedMs?: number;
+  };
 }
 
 export interface RouteCandidate {

@@ -60,6 +60,24 @@ describe("远程微信/飞书「给协同说…」派发到协同总入口", () 
     expect(sendReply.mock.calls[0][2]).toContain("已下发：图文卡片");
   });
 
+  test("后端分拣指定 targetRunId 时优先发给该协同而非默认活跃协同，回执携带 runId 供下一条追问延续", async () => {
+    const activeMl = run("r_ml", "executing", 900, "机器学习模型部署");
+    const videoR = run("r_video", "done", 100, "小红书收益视频");
+    const runner = {
+      getSnapshot: () => [activeMl, videoR],
+      steerFromUser: vi.fn(async () => ({ ok: true, replyText: "已调整封面" })),
+    } as unknown as CollabRunner;
+    const sendReply = vi.fn(async (_ch: string, _ck: string, _text: string, _opts?: { runId?: string; instruction?: string }) => {});
+
+    await dispatchRemoteCollabSteer(
+      runner,
+      { instruction: "封面换白底", channel: "feishu", chatKey: "oc_1", targetRunId: "r_video" },
+      sendReply,
+    );
+    expect(runner.steerFromUser).toHaveBeenCalledWith("r_video", "封面换白底");
+    expect(sendReply.mock.calls[0][3]).toEqual({ runId: "r_video", instruction: "封面换白底" });
+  });
+
   test("无协同 run 时明确回执提示而不误走普通路由；失败原因如实带回；空指令给用法提示", async () => {
     const runner = {
       getSnapshot: () => [],
