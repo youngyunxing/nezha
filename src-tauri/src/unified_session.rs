@@ -45,6 +45,8 @@ pub struct UnifiedSessionRecord {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab_run_id: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -60,6 +62,10 @@ pub struct UnifiedActivityInput {
     pub project_id: Option<String>,
     #[serde(default)]
     pub task_label: Option<String>,
+    #[serde(default)]
+    pub reply_text: Option<String>,
+    #[serde(default)]
+    pub collab_run_id: Option<String>,
 }
 
 pub(crate) struct TurnReplyInput {
@@ -183,6 +189,7 @@ pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &Unifie
                 created_at: now,
                 updated_at: now,
                 finished_at: None,
+                collab_run_id: a.collab_run_id.clone(),
             });
             true
         }
@@ -240,6 +247,7 @@ pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &Unifie
                     created_at: now,
                     updated_at: now,
                     finished_at: None,
+                    collab_run_id: a.collab_run_id.clone(),
                 });
                 return true;
             }
@@ -266,6 +274,52 @@ pub(crate) fn apply_activity_in(list: &mut Vec<UnifiedSessionRecord>, a: &Unifie
                 created_at: now,
                 updated_at: now,
                 finished_at: Some(now),
+                collab_run_id: a.collab_run_id.clone(),
+            });
+            true
+        }
+        "collab_steer_turn" => {
+            // 右侧统一输入框被分拣到协同总控的一轮对话：先落「正在回复」，总控回复后按同一 requestId 原地回填
+            let reply_clean = a.reply_text.as_deref().map(clean_reply_text).filter(|s| !s.is_empty());
+            let has_reply = reply_clean.is_some();
+            let next_status = if has_reply { "completed" } else { "waiting_reply" }.to_string();
+            if let Some(rid) = req_id.as_deref() {
+                if let Some(idx) = list.iter().position(|r| r.request_id.as_deref() == Some(rid)) {
+                    let r = &mut list[idx];
+                    r.status = next_status;
+                    r.updated_at = now;
+                    if has_reply {
+                        r.finished_at = Some(now);
+                        r.reply_text = reply_clean;
+                    }
+                    if let Some(lbl) = label_opt {
+                        r.task_title = truncate_chars(lbl, 40).0;
+                    }
+                    if let Some(cr) = a.collab_run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        r.collab_run_id = Some(cr.to_string());
+                    }
+                    return true;
+                }
+            }
+            if user_text.is_empty() {
+                return false;
+            }
+            list.push(UnifiedSessionRecord {
+                id: format!("us_{}", &hash16_hex(&format!("st:{req_id:?}:{now}:{}", user_text.len()))[..12]),
+                request_id: req_id,
+                task_id: None,
+                project_id: a.project_id.clone(),
+                task_title: title,
+                user_text,
+                reply_text: reply_clean,
+                session_id: None,
+                session_path: None,
+                status: next_status,
+                source: "unified".into(),
+                created_at: now,
+                updated_at: now,
+                finished_at: if has_reply { Some(now) } else { None },
+                collab_run_id: a.collab_run_id.clone(),
             });
             true
         }
@@ -582,6 +636,8 @@ mod tests {
             task_id: if task.is_empty() { None } else { Some(task.into()) },
             project_id: Some("p1".into()),
             task_label: Some("测试会话".into()),
+            reply_text: None,
+            collab_run_id: None,
         }
     }
 
@@ -613,19 +669,19 @@ mod tests {
                 user_text: "嗯，加一个二级超跌吧，以中证全指为准".into(),
                 reply_text: Some("已完成的真实回复".into()), session_id: None, session_path: None,
                 status: "completed".into(), source: "unified".into(),
-                created_at: 100, updated_at: 200, finished_at: Some(200),
+                created_at: 100, updated_at: 200, finished_at: Some(200), collab_run_id: None,
             },
             UnifiedSessionRecord {
                 id: "us_real_title".into(), request_id: None, task_id: None, project_id: None,
                 task_title: "会话 超时怎么修".into(), user_text: "u".into(), reply_text: None,
                 session_id: None, session_path: None, status: "waiting_reply".into(), source: "unified".into(),
-                created_at: 90, updated_at: 90, finished_at: None,
+                created_at: 90, updated_at: 90, finished_at: None, collab_run_id: None,
             },
             UnifiedSessionRecord {
                 id: "us_no_task".into(), request_id: None, task_id: Some("t-gone".into()), project_id: None,
                 task_title: "会话 12345".into(), user_text: "已删除任务的原话需求".into(), reply_text: None,
                 session_id: None, session_path: None, status: "completed".into(), source: "unified".into(),
-                created_at: 80, updated_at: 80, finished_at: Some(80),
+                created_at: 80, updated_at: 80, finished_at: Some(80), collab_run_id: None,
             },
         ];
         let resolver = |r: &UnifiedSessionRecord| match r.id.as_str() {
@@ -730,7 +786,7 @@ mod tests {
             id: "us_old_t".into(), request_id: None, task_id: Some("t9".into()), project_id: Some("p2".into()),
             task_title: "旧终端".into(), user_text: "以前直接在终端聊的".into(), reply_text: Some("旧回复".into()),
             session_id: None, session_path: None, status: "completed".into(), source: "terminal".into(),
-            created_at: 100, updated_at: 200, finished_at: Some(200),
+            created_at: 100, updated_at: 200, finished_at: Some(200), collab_run_id: None,
         };
         list.push(legacy.clone());
         legacy.id = "us_old_u".into();
@@ -744,6 +800,51 @@ mod tests {
         assert_eq!(list[0].id, "us_old_u");
         assert!(record_turn_reply_in(&mut list, &t, 10_000), "统一入口发出的记录仍正常 FIFO 回填回复");
         assert_eq!(list[0].status, "completed");
+    }
+
+    #[test]
+    fn collab_steer_turn_upserts_pending_then_reply_and_is_not_stolen_by_pty_turns() {
+        let mut list: Vec<UnifiedSessionRecord> = Vec::new();
+        let base = UnifiedActivityInput {
+            kind: "collab_steer_turn".into(),
+            request_id: Some("req-steer-1".into()),
+            prompt: "小红书那个先别发视频".into(),
+            task_id: None,
+            project_id: Some("p1".into()),
+            task_label: Some("协同：小市值策略在QMT运行".into()),
+            reply_text: None,
+            collab_run_id: Some("run_video_1".into()),
+        };
+        assert!(apply_activity_in(&mut list, &base, 1_000));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].status, "waiting_reply");
+        assert_eq!(list[0].collab_run_id.as_deref(), Some("run_video_1"));
+        assert!(list[0].reply_text.is_none());
+
+        // 其他后台 PTY 会话的 Stop 回填绝不会抢走这条无 taskId 的协同记录
+        assert!(!record_turn_reply_in(
+            &mut list,
+            &TurnReplyInput {
+                task_id: "some-other-task".into(),
+                project_id: Some("p1".into()),
+                session_id: None,
+                session_path: None,
+                orig_user: "小红书那个先别发视频".into(),
+                reply_text: "无关会话回复".into(),
+            },
+            1_500,
+        ));
+        assert_eq!(list[0].status, "waiting_reply");
+
+        // 同一 requestId 回填总控回复 → 原地变 completed，不新增第二条
+        let done = UnifiedActivityInput { reply_text: Some("已通知图文子 Agent 完成收尾后先不发视频。".into()), ..base };
+        assert!(apply_activity_in(&mut list, &done, 2_000));
+        assert_eq!(list.len(), 1);
+        let r = by_rid(&list, "req-steer-1");
+        assert_eq!(r.status, "completed");
+        assert_eq!(r.finished_at, Some(2_000));
+        assert_eq!(r.reply_text.as_deref(), Some("已通知图文子 Agent 完成收尾后先不发视频。"));
+        assert_eq!(r.task_id, None);
     }
 
     #[test]

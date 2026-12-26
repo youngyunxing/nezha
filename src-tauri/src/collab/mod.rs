@@ -1098,6 +1098,139 @@ pub async fn collab_steer_decide(run_id: String, input: CollabSteerInput) -> Res
     parse_and_sanitize_steer(out.structured.as_ref(), &out.text, &input.allowed_task_ids)
 }
 
+#[derive(Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabClassifyCandidate {
+    pub run_id: String,
+    pub objective: String,
+    pub stage: String,
+    #[serde(default)]
+    pub status_note: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabClassifyDecision {
+    pub route: String,
+    pub run_id: Option<String>,
+}
+
+fn classify_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "route": { "type": "string", "enum": ["steer", "normal"] },
+            "runId": { "type": "string" }
+        },
+        "required": ["route", "runId"]
+    })
+}
+
+fn build_classify_prompt(text: &str, candidates: &[CollabClassifyCandidate]) -> String {
+    let mut c_lines = String::new();
+    for c in candidates.iter().take(5) {
+        c_lines.push_str(&format!(
+            "- runId={} | 目标={} | 当前阶段={} | 最新状态={}\n",
+            clean_line(&c.run_id, 80),
+            clean_block(&c.objective, 240),
+            clean_line(&c.stage, 30),
+            clean_block(&c.status_note, 120),
+        ));
+    }
+    format!(
+        "你是统一聊天输入框的「协同分拣员」。用户在一个通用对话框里输入了一句话。请判断这句话是否是在**对下面某条已经存在的协同团队（多子 Agent 协同任务/协同总控）说话或问它**。\n\
+         输出 JSON：route（只能是 \"steer\" 或 \"normal\"）、runId（route=steer 时填目标协同 runId，否则填空字符串 \"\"）。\n\
+         判定规则：\n\
+         1. route=\"steer\"：用户在询问已有协同/子 Agent 的进度、状态、卡在哪，或者指挥/调整/暂停/追加/修改已有协同或其子 Agent（例如「小红书那个协同进度怎样」「先别发视频了」「让模型那个先停下」「把图文卡片先发了」「总控现在谁在跑」「机器学习的先别动线上」）。若提到小红书/视频/QMT 等指向视频协同，提到机器学习/双模型/模型上线等指向模型协同，按内容匹配最相关的 runId；有多个相似 runId 时优先选正在运行（executing/reviewing/fixing）的。\n\
+         2. route=\"normal\"：\n\
+            - 一个全新的独立编程/文件/知识/查询需求（例如「帮我写一个排序函数」「修一下这个报错」「查一下今天汇率」「给项目新增一个 QMT 导出脚本」），即使它和协同项目领域有关，只要是在提新活而不是指挥已有协同，就归 normal。\n\
+            - 明确要求「新开一个协同 / 新建一个协同 / 新做一个多 Agent 协同」，归 normal（交给统一入口新建协同流程）。\n\
+            - 普通闲聊、打招呼，归 normal。\n\
+         3. runId 只能严格照抄下方候选列表中的 runId，绝不编造。\n\n\
+         【候选协同列表】\n{c_lines}\n【用户输入的话】\n{input}\n",
+        c_lines = c_lines,
+        input = clean_block(text, 2000),
+    )
+}
+
+pub(crate) fn parse_and_sanitize_classify(
+    structured: Option<&Value>,
+    text: &str,
+    allowed_run_ids: &[String],
+) -> Result<CollabClassifyDecision, String> {
+    let v = parse_loose_object(structured, text).ok_or_else(|| "协同分拣未输出合法 JSON".to_string())?;
+    let route_raw = v.get("route").and_then(Value::as_str).unwrap_or("normal").trim();
+    let rid_raw = v.get("runId").and_then(Value::as_str).unwrap_or("").trim();
+    if route_raw == "steer" && !allowed_run_ids.is_empty() {
+        let matched = allowed_run_ids.iter().find(|id| id.as_str() == rid_raw).cloned().or_else(|| {
+            if allowed_run_ids.len() == 1 { Some(allowed_run_ids[0].clone()) } else { None }
+        });
+        if let Some(rid) = matched {
+            return Ok(CollabClassifyDecision { route: "steer".into(), run_id: Some(rid) });
+        }
+    }
+    // fail-safe：任何不明确/幻觉 runId 一律回落 normal（交给原统一入口，绝不把无关消息误发给子 Agent）
+    Ok(CollabClassifyDecision { route: "normal".into(), run_id: None })
+}
+
+/// 右侧统一会话输入框轻量分拣：判断用户的话是否要转给某条已有协同总控（使用 router 档模型，20s 超时；异常安全回落 normal）。
+#[tauri::command]
+pub async fn collab_classify_input(
+    text: String,
+    project_root: String,
+    candidates: Vec<CollabClassifyCandidate>,
+) -> Result<CollabClassifyDecision, String> {
+    let clean_input = text.trim();
+    if clean_input.is_empty() || clean_input.chars().count() > 4000 {
+        return Err("分拣输入为空或过长".to_string());
+    }
+    let clean_cands: Vec<CollabClassifyCandidate> = candidates
+        .into_iter()
+        .filter(|c| store::valid_run_id(&c.run_id) && !c.objective.trim().is_empty())
+        .take(5)
+        .collect();
+    if clean_cands.is_empty() {
+        return Ok(CollabClassifyDecision { route: "normal".into(), run_id: None });
+    }
+    let allowed_run_ids: Vec<String> = clean_cands.iter().map(|c| c.run_id.clone()).collect();
+
+    let model_arg = tokio::task::spawn_blocking(|| {
+        let f = crate::model_provider::load_models_internal();
+        if let Some(p) = resolve_profile_for_role(&f.policy, "router", &f.profiles, None) {
+            model_cli_arg(&p)
+        } else {
+            None
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let cwd = Path::new(&project_root)
+        .canonicalize()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| crate::platform::home_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "/tmp".into()));
+
+    let out = run_headless_assist(HeadlessAssistOpts {
+        agent: "claude".to_string(),
+        project_path: cwd,
+        prompt: build_classify_prompt(clean_input, &clean_cands),
+        model: model_arg,
+        timeout: Duration::from_secs(20),
+        json_schema: Some(classify_schema()),
+        output_json: true,
+        max_budget_usd: Some(0.2),
+    })
+    .await;
+
+    match out {
+        Ok(o) if !o.is_error => {
+            Ok(parse_and_sanitize_classify(o.structured.as_ref(), &o.text, &allowed_run_ids)
+                .unwrap_or(CollabClassifyDecision { route: "normal".into(), run_id: None }))
+        }
+        _ => Ok(CollabClassifyDecision { route: "normal".into(), run_id: None }),
+    }
+}
+
 #[tauri::command]
 pub async fn collab_run_reviewer(
     run_id: String,
@@ -1771,5 +1904,29 @@ mod steer_tests {
         let empty = json!({ "replyToUser": "  ", "actions": [] });
         let d2 = parse_and_sanitize_steer(Some(&empty), "", &[]).unwrap();
         assert!(!d2.reply_to_user.is_empty());
+    }
+
+    #[test]
+    fn classify_parser_enforces_run_whitelist_and_fails_safe_to_normal() {
+        let allowed = vec!["run_video".to_string(), "run_ml".to_string()];
+        let ok = parse_and_sanitize_classify(None, "好的\n```json\n{\"route\":\"steer\",\"runId\":\"run_video\"}\n```", &allowed).unwrap();
+        assert_eq!(ok, CollabClassifyDecision { route: "steer".into(), run_id: Some("run_video".into()) });
+
+        // 幻觉 runId 在多候选时绝不盲选，回落 normal
+        let bad_id = json!({ "route": "steer", "runId": "run_fake" });
+        let d_bad = parse_and_sanitize_classify(Some(&bad_id), "", &allowed).unwrap();
+        assert_eq!(d_bad.route, "normal");
+        assert_eq!(d_bad.run_id, None);
+
+        // 幻觉 runId 但只有一个候选时安全落到唯一候选
+        let d_single = parse_and_sanitize_classify(Some(&bad_id), "", &["run_only".into()]).unwrap();
+        assert_eq!(d_single.route, "steer");
+        assert_eq!(d_single.run_id.as_deref(), Some("run_only"));
+
+        // 显式 normal 原样返回 normal
+        let normal = json!({ "route": "normal", "runId": "run_video" });
+        let d_norm = parse_and_sanitize_classify(Some(&normal), "", &allowed).unwrap();
+        assert_eq!(d_norm.route, "normal");
+        assert_eq!(d_norm.run_id, None);
     }
 }
