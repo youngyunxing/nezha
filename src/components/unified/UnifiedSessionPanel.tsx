@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowUpRight, Check, Copy, Loader2, MessageSquare, Send, X } from "lucide-react";
-import type { Project, Task, UnifiedSessionRecord } from "../../types";
+import type { CollabRunRecord, Project, Task, UnifiedSessionRecord } from "../../types";
 import { shouldSubmitUnifiedSessionKey } from "../../shortcuts";
+import { collabShortTitle, collabStageLabel, matchCollabRunForUnifiedRecord } from "../../utils/collabLogic";
 import type { useDispatcher } from "../../hooks/useDispatcher";
 import { DispatcherCandidates } from "../dispatcher/DispatcherCandidates";
 import { writeClipboardText } from "../file-explorer/clipboard";
@@ -15,6 +16,7 @@ type DispatcherApi = ReturnType<typeof useDispatcher>;
 export interface UnifiedSessionOpenTarget {
   projectId?: string | null;
   taskId?: string | null;
+  collabRunId?: string | null;
   sessionId?: string | null;
   sessionPath?: string | null;
   userText: string;
@@ -26,6 +28,9 @@ interface TimelineRow {
   queueId?: string;
   queueSeq: number;
   taskId?: string | null;
+  collabRunId?: string | null;
+  collabStageText?: string | null;
+  collabStageOk?: boolean;
   projectId?: string | null;
   sessionId?: string | null;
   sessionPath?: string | null;
@@ -57,6 +62,7 @@ export function UnifiedSessionPanel({
   onClosePanel,
   active = true,
   collabDock,
+  collabRuns = [],
 }: {
   dispatcher: DispatcherApi;
   tasks: Task[];
@@ -66,6 +72,7 @@ export function UnifiedSessionPanel({
   active?: boolean;
   /** 内嵌在输入框正上方的协同进度/交互插槽（流式布局，绝不覆盖输入框） */
   collabDock?: ReactNode;
+  collabRuns?: CollabRunRecord[];
 }) {
   const {
     draft,
@@ -186,26 +193,41 @@ export function UnifiedSessionPanel({
       if (r.requestId && queueReqIds.has(r.requestId)) continue;
       const t = r.taskId ? tasks.find((x) => x.id === r.taskId) : undefined;
       const pName = projects.find((p) => p.id === r.projectId)?.name;
-      const baseTitle = t?.name || r.taskTitle || "会话";
+      const isCollabRow = r.status === "collab";
+      const boundRun = isCollabRow ? matchCollabRunForUnifiedRecord(r, collabRuns) : null;
+      const baseTitle = isCollabRow
+        ? boundRun
+          ? collabShortTitle(boundRun.objective, 22)
+          : r.taskTitle && r.taskTitle !== "多模型协同"
+            ? r.taskTitle
+            : collabShortTitle(r.userText, 22)
+        : t?.name || r.taskTitle || "会话";
+      const liveCollabReply =
+        isCollabRow && boundRun
+          ? `这次协同当前状态：${collabStageLabel(boundRun)}${boundRun.statusNote ? ` · ${boundRun.statusNote}` : ""}。点此条直接打开这次协同的总入口（右下协同卡与主区对应任务一起切过去）。`
+          : r.replyText;
       out.push({
         key: `r:${r.id}`,
         queueSeq: -1,
         taskId: r.taskId ?? t?.id,
-        projectId: r.projectId ?? t?.projectId,
+        projectId: boundRun?.projectId ?? r.projectId ?? t?.projectId,
         sessionId: r.sessionId ?? t?.claudeSessionId,
         sessionPath: r.sessionPath ?? t?.claudeSessionPath,
         title: pName ? `${pName} · ${baseTitle}` : baseTitle,
         userText: r.userText,
-        replyText: r.replyText,
+        replyText: liveCollabReply,
         status: r.status,
         createdAt: r.createdAt,
+        collabRunId: boundRun?.runId ?? r.collabRunId ?? undefined,
+        collabStageText: boundRun ? collabStageLabel(boundRun) : null,
+        collabStageOk: boundRun ? boundRun.stage === "done" : undefined,
       });
     }
 
     // 正序（旧的在上、最新在底部输入框上方）；同毫秒的排队项按 FIFO 序号保持先排在前
     out.sort((a, b) => a.createdAt - b.createdAt || a.queueSeq - b.queueSeq || a.key.localeCompare(b.key));
     return out;
-  }, [records, snapshot.queue, tasks, projects]);
+  }, [records, snapshot.queue, tasks, projects, collabRuns]);
 
   const tailRow = rows.length > 0 ? rows[rows.length - 1] : undefined;
   const tailSig = tailRow
@@ -278,9 +300,17 @@ export function UnifiedSessionPanel({
                   : row.status === "completed"
                     ? "已完成"
                     : row.status === "collab"
-                      ? "多模型协同"
+                      ? row.collabStageText ?? "多模型协同"
                       : "已派发";
-            const tone = isQueued ? "warn" : isWaiting ? "info" : row.status === "completed" ? "ok" : "muted";
+            const tone = isQueued
+              ? "warn"
+              : isWaiting
+                ? "info"
+                : row.status === "completed" || row.collabStageOk
+                  ? "ok"
+                  : row.collabStageText
+                    ? "info"
+                    : "muted";
             const needExpand = Boolean(row.replyText && row.replyText.length > 420);
             const shownReply = row.replyText && !expanded[row.key] ? row.replyText.slice(0, 420) : row.replyText;
             const testKey = row.key.replace(":", "-");
@@ -299,6 +329,7 @@ export function UnifiedSessionPanel({
                   onOpenTarget({
                     projectId: row.projectId,
                     taskId: row.taskId,
+                    collabRunId: row.collabRunId,
                     sessionId: row.sessionId,
                     sessionPath: row.sessionPath,
                     userText: row.userText,
@@ -312,6 +343,7 @@ export function UnifiedSessionPanel({
                     onOpenTarget({
                       projectId: row.projectId,
                       taskId: row.taskId,
+                      collabRunId: row.collabRunId,
                       sessionId: row.sessionId,
                       sessionPath: row.sessionPath,
                       userText: row.userText,

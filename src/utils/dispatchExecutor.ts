@@ -21,6 +21,7 @@ import {
   resolveModelIdForDispatch,
 } from "./dispatchExec";
 import { decideWorkflowMode, hasExplicitModelCommand, parseModelIntent } from "./nlIntent";
+import { collabShortTitle } from "./collabLogic";
 
 export interface ViewSnapshot {
   projectId: string | null;
@@ -448,7 +449,13 @@ export class DispatchExecutor {
             .then(Boolean, () => false);
           if (accepted) {
             this.reportRemote(ctx.remote, { status: "immediate", kind: "collab", message: "已自动进入多模型协同（Planner → 执行 → 交叉 Reviewer），结果与进度可在右侧统一会话记录和底部协同卡查看。" });
-            this.emitActivity({ kind: "auto_collab", requestId: d.requestId, prompt: clean, projectId: collabPid, taskLabel: "多模型协同" });
+            this.emitActivity({
+              kind: "auto_collab",
+              requestId: d.requestId,
+              prompt: clean,
+              projectId: collabPid,
+              taskLabel: `协同：${collabShortTitle(clean, 16)}`,
+            });
             this.patchChannel(ctx, {
               phase: "idle",
               decision: null,

@@ -52,6 +52,7 @@ import { useDispatcher } from "./hooks/useDispatcher";
 import { useCollabWorkflow } from "./hooks/useCollabWorkflow";
 import type { WorkspaceMergeReport, CommitMergeReport } from "./types";
 import {
+  collabShortTitle,
   collabStageLabel,
   listCollabRunsForProject,
   matchProjectMention,
@@ -2010,6 +2011,23 @@ function App() {
   /** 统一会话面板点击历史记录：切到左侧/主工作区对应会话窗口（活跃进 RunningView 终端，done 进回放，纯历史走 LocalSessionView） */
   function handleOpenUnifiedSessionTarget(target: import("./components/unified/UnifiedSessionPanel").UnifiedSessionOpenTarget) {
     userNavEpochRef.current += 1;
+    // 协同来源的统一会话记录：直接打开「这一条」协同的总入口卡片并选中它的主执行任务（不再停留在别的协同任务上）
+    if (target.collabRunId) {
+      const targetRun = collab.runs.find((r) => r.runId === target.collabRunId);
+      const pid = targetRun?.projectId ?? target.projectId;
+      const targetProject = pid ? projectsRefForDispatch.current.find((p) => p.id === pid) : undefined;
+      if (pid && targetProject) {
+        setActiveProject(targetProject);
+        mountProject(pid);
+        const primaryTaskId = targetRun?.executorTaskId ?? targetRun?.workerTaskIds?.[0] ?? null;
+        if (primaryTaskId) {
+          updateProjectView(pid, { selectedTaskId: primaryTaskId, isNewTask: false, localSession: null });
+        }
+        openCollabHubForProject(pid, target.collabRunId);
+        window.dispatchEvent(new CustomEvent("nezha:navigate-to-task", { detail: { projectId: pid, taskId: primaryTaskId } }));
+        return;
+      }
+    }
     const project = projectsRefForDispatch.current.find((p) => p.id === target.projectId);
     const task = target.taskId ? tasks.find((t) => t.id === target.taskId && !t.deleted) : undefined;
     if (task) {
@@ -2310,7 +2328,7 @@ function App() {
           title={`协同目标：${r.objective}\n${r.statusNote}`}
           onClick={() => collab.expandRun(r.runId)}
         >
-          协同（{collabStageLabel(r)}）：{r.objective.slice(0, 28)} · 点击展开进度/参与
+          协同（{collabStageLabel(r)}）：{collabShortTitle(r.objective, 20)} · 点击展开进度/参与
         </button>
       );
     }

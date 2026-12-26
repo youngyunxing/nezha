@@ -21,7 +21,7 @@ import { taskSessionId, taskSessionPath } from "../../types";
 import { sortTasks, taskRank, TASK_RANK_ACTIVE } from "./taskSort";
 import { LocalSessionRow } from "./LocalSessionRow";
 import { useI18n } from "../../i18n";
-import { collabStageLabel } from "../../utils/collabLogic";
+import { collabShortTitle, collabStageLabel } from "../../utils/collabLogic";
 import { ChevronDown, ChevronRight, GitBranch } from "lucide-react";
 import s from "../../styles";
 
@@ -325,7 +325,7 @@ export function TaskList({
         type: "collab",
         key: `collab:${run.runId}`,
         run,
-        label: run.objective.trim().slice(0, 20) || "协同任务",
+        label: collabShortTitle(run.objective, 18),
         sub: `${collabStageLabel(run)} · ${members.length} 个子 Agent`,
         height: 52,
       });
@@ -333,7 +333,7 @@ export function TaskList({
       nextRows.push({
         type: "collabGroup",
         key: `collabGroup:${run.runId}`,
-        label: `协同子任务 (${members.length})`,
+        label: `${collabShortTitle(run.objective, 12)} · 子任务 (${members.length})`,
         runId: run.runId,
         expanded,
         height: GROUP_ROW_HEIGHT,

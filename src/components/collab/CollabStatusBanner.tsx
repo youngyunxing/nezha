@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "re
 import { ExternalLink, Loader2, PauseCircle, Send, X } from "lucide-react";
 import type { CollabRunRecord, Task } from "../../types";
 import {
+  collabShortTitle,
   isBudgetPauseReason,
   isCollabActiveStage,
   isQuestionWaitPauseReason,
@@ -209,7 +210,7 @@ export function CollabStatusBanner({
           >
             {runOptions.map((opt) => (
               <option key={opt.runId} value={opt.runId}>
-                {opt.objective.slice(0, 24)}（{collabStageLabel(opt)}）
+                {collabShortTitle(opt.objective, 20)}（{collabStageLabel(opt)}）
               </option>
             ))}
           </select>

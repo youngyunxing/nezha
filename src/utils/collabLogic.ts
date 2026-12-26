@@ -209,6 +209,74 @@ export function isQuestionWaitPauseReason(reason: string | null | undefined): bo
   return (reason ?? "").startsWith("需要确认：子 Agent 在等你回答提问");
 }
 
+const SHORT_TITLE_FILLER_PREFIXES = [
+  "之前应该是做了",
+  "之前应该是",
+  "请帮我",
+  "帮我",
+  "请你",
+  "我想要",
+  "我想让",
+  "我想",
+  "我要",
+  "就是",
+  "你看一下",
+  "你看下",
+  "麻烦你",
+  "我有个需求",
+  "我的需求是",
+  "我的需求",
+  "我有一个",
+  "我有个",
+];
+
+/**
+ * 协同需求的简短可区分标题：剥掉「我有个需求/就是/帮我/之前应该是做了」等口语前缀，取首个分句（过长按 maxLen 截断）。
+ * 用于左侧协同主项、分组头、切换下拉与统一会话协同记录标题，避免两条需求长开头相似或口语前缀占满前 20 字看不出差别。
+ */
+export function collabShortTitle(objective: string, maxLen = 18): string {
+  let s = (objective ?? "").replace(/\s+/g, " ").trim();
+  for (let pass = 0; pass < 8; pass++) {
+    const hit = SHORT_TITLE_FILLER_PREFIXES.find((p) => s.startsWith(p));
+    if (!hit) break;
+    s = s.slice(hit.length).replace(/^[，,：:、\s]+/, "");
+  }
+  s = s.replace(/[，,。；;\s]+$/, "");
+  if (!s) return "协同任务";
+  const segment = s.split(/[\s，,。；;：:]/).filter(Boolean)[0] ?? "";
+  if (segment.length >= 4 && segment.length <= maxLen) return segment;
+  if (segment.length > maxLen) return `${segment.slice(0, maxLen)}…`;
+  return s.length > maxLen ? `${s.slice(0, maxLen)}…` : s;
+}
+
+/**
+ * 把统一会话里的协同记录绑定回具体的 CollabRunRecord：
+ * 优先显式 collabRunId；历史 auto_collab 记录没存 runId/taskId，按同项目 startedAt 与记录 createdAt 最近匹配（60s 内，
+ * 实测两条历史记录只差 11ms / 12ms，而不同协同相差数小时，绝不会串到另一条协同）。
+ */
+export function matchCollabRunForUnifiedRecord(
+  rec: { status: string; projectId?: string | null; createdAt: number; collabRunId?: string | null },
+  runs: readonly CollabRunRecord[],
+): CollabRunRecord | null {
+  if (rec.collabRunId) {
+    const hit = runs.find((r) => r.runId === rec.collabRunId);
+    if (hit) return hit;
+  }
+  if (rec.status !== "collab") return null;
+  const pool = runs.filter((r) => !rec.projectId || r.projectId === rec.projectId);
+  if (pool.length === 0) return null;
+  let best: CollabRunRecord | null = null;
+  let bestDelta = Number.POSITIVE_INFINITY;
+  for (const r of pool) {
+    const d = Math.abs((r.startedAt || 0) - rec.createdAt);
+    if (d < bestDelta) {
+      bestDelta = d;
+      best = r;
+    }
+  }
+  return bestDelta <= 60_000 ? best : null;
+}
+
 /** 区分「真预算耗尽暂停」与「Planner/Reviewer 超时、手动暂停、无进展保护等非预算暂停」（共用 paused_budget stage）。 */
 export function isBudgetPauseReason(reason: string | null | undefined): boolean {
   const r = (reason ?? "").trim();

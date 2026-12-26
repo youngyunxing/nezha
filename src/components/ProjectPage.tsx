@@ -695,6 +695,7 @@ export function ProjectPage({
                   onClosePanel={() => handleTogglePanel("unified")}
                   active={visible}
                   collabDock={collabDock}
+                  collabRuns={collabRuns}
                 />
               </ErrorBoundary>
             </div>
