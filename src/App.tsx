@@ -2359,12 +2359,15 @@ function App() {
     );
   }
 
+  const steerPendingWriteChainsRef = useRef(new Map<string, Promise<unknown>>());
+
   async function recordUnifiedCollabSteerTurn(args: {
     requestId: string;
     prompt: string;
     projectId: string | null | undefined;
     run: CollabRunRecord | null;
     replyText: string | null;
+    replyToRecordId?: string | null;
   }) {
     await invoke("unified_session_record_activity", {
       activity: {
@@ -2375,8 +2378,69 @@ function App() {
         taskLabel: args.run ? `协同：${collabShortTitle(args.run.objective, 16)}` : "协同总入口",
         collabRunId: args.run?.runId ?? null,
         replyText: args.replyText,
+        replyToRecordId: args.replyToRecordId ?? null,
       },
     }).catch(() => {});
+  }
+
+  // 对指定某条协同总控追问（右侧「回复继续处理」锁定协同卡时调用）：回复写到右侧时间线卡片，不往左侧弹窗跳
+  async function sendUnifiedCollabSteerToRun(
+    runId: string,
+    instruction: string,
+    opts?: { replyToRecordId?: string; displayPrompt?: string },
+  ): Promise<{ ok: boolean; error?: string }> {
+    const run = collab.runs.find((r) => r.runId === runId && r.stage !== "cancelled");
+    const cleanIns = instruction.trim();
+    if (!run) return { ok: false, error: "该协同不存在或已取消，无法继续追问。" };
+    if (!cleanIns) return { ok: false, error: "请先输入要追问的内容。" };
+    const shownPrompt = (opts?.displayPrompt ?? cleanIns).trim() || cleanIns;
+    const reqId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `cs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    // 串行写「创建 pending 卡」这一步，保证连发多条追问在时间线上的先后顺序严格等于发送顺序（各自独立 requestId）
+    const prevWrite = steerPendingWriteChainsRef.current.get(run.runId) ?? Promise.resolve();
+    const writeJob = prevWrite
+      .catch(() => undefined)
+      .then(() =>
+        recordUnifiedCollabSteerTurn({
+          requestId: reqId,
+          prompt: shownPrompt,
+          projectId: run.projectId,
+          run,
+          replyText: null,
+          replyToRecordId: opts?.replyToRecordId ?? null,
+        }),
+      );
+    steerPendingWriteChainsRef.current.set(run.runId, writeJob.catch(() => undefined));
+    await writeJob;
+
+    try {
+      // steerFromUser 内部自带同 run 串行链 steerChains，连发多条追问按顺序逐条裁决下发
+      const res = await collab.steerFromUser(run.runId, cleanIns);
+      const replyText = res.ok ? (res.replyText ?? "总控已收到并处理。") : (res.error ?? "总控处理失败，请稍后再试。");
+      await recordUnifiedCollabSteerTurn({
+        requestId: reqId,
+        prompt: shownPrompt,
+        projectId: run.projectId,
+        run,
+        replyText,
+        replyToRecordId: opts?.replyToRecordId ?? null,
+      });
+      return { ok: res.ok, error: res.ok ? undefined : replyText };
+    } catch (err) {
+      const msg = `总控调用异常：${err instanceof Error ? err.message : String(err)}`;
+      await recordUnifiedCollabSteerTurn({
+        requestId: reqId,
+        prompt: shownPrompt,
+        projectId: run.projectId,
+        run,
+        replyText: msg,
+        replyToRecordId: opts?.replyToRecordId ?? null,
+      });
+      return { ok: false, error: msg };
+    }
   }
 
   // 右侧统一输入框「在哪儿问的就在哪儿回复」：分拣到协同的内容调总控 steerFromUser，并把问答作为普通聊天卡写回右侧时间线
@@ -2429,24 +2493,7 @@ function App() {
     }
 
     const run = targetRun;
-    const reqId =
-      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-        ? crypto.randomUUID()
-        : `cs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    await recordUnifiedCollabSteerTurn({ requestId: reqId, prompt: text, projectId: run.projectId, run, replyText: null });
-    try {
-      const res = await collab.steerFromUser(run.runId, instruction);
-      const replyText = res.ok ? (res.replyText ?? "总控已收到并处理。") : (res.error ?? "总控处理失败，请稍后再试。");
-      await recordUnifiedCollabSteerTurn({ requestId: reqId, prompt: text, projectId: run.projectId, run, replyText });
-    } catch (err) {
-      await recordUnifiedCollabSteerTurn({
-        requestId: reqId,
-        prompt: text,
-        projectId: run.projectId,
-        run,
-        replyText: `总控调用异常：${err instanceof Error ? err.message : String(err)}`,
-      });
-    }
+    await sendUnifiedCollabSteerToRun(run.runId, instruction, { displayPrompt: text });
     return true;
   }
 
@@ -2532,6 +2579,7 @@ function App() {
               renderCollabHubCard={(run) => renderCollabHubCardForProject(project.id, run)}
               onOpenCollabHub={(runId) => toggleCollabHubInline(project.id, runId)}
               onCollabSteerSubmit={handleUnifiedCollabSteerFromRight}
+              onCollabSteerToRun={sendUnifiedCollabSteerToRun}
               onOpenUnifiedRecord={handleOpenUnifiedSessionTarget}
               onUserNavigate={notifyUserNavigate}
             />

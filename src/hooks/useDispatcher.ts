@@ -49,6 +49,8 @@ export interface UseDispatcherResult {
   /** 恒为 true（自动跳转默认开且无开关） */
   autoJump: boolean;
   submit: (text?: string) => Promise<void>;
+  /** 定向追问某条已有任务会话（统一会话「回复继续处理」锁定模式）：不重猜路由、不跳屏、支持忙碌排队与休眠唤醒 */
+  submitTargetedFollowUp: (taskId: string, text: string, opts?: { replyToRecordId?: string }) => Promise<{ ok: boolean; error?: string; recorded?: boolean }>;
   confirm: (opts: Parameters<DispatchExecutor["confirmAction"]>[0]) => Promise<void>;
   feedback: (correction: Parameters<DispatchExecutor["sendFeedback"]>[0]) => Promise<void>;
   cancelQueued: (id: string) => void;
@@ -286,6 +288,25 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     [executor],
   );
 
+  const submitTargetedFollowUp = useCallback(
+    async (taskId: string, text: string, opts?: { replyToRecordId?: string }) => {
+      const content = text.trim();
+      if (!content) return { ok: false, error: "请先输入要追问的内容。" };
+      // 与普通统一入口一致：「提交」走自动 commit 收尾，不当普通消息发给 Claude
+      if (parseCommitIntent(content)) {
+        if (!argsRef.current.commitAndMerge) return { ok: false, error: "当前环境未开启自动提交。" };
+        try {
+          await argsRef.current.commitAndMerge(content);
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, error: `自动提交失败：${String(err)}` };
+        }
+      }
+      return executor.followUpOnTask(taskId, content, opts);
+    },
+    [executor],
+  );
+
   return {
     open,
     setOpen,
@@ -296,6 +317,7 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     recentLoading,
     autoJump,
     submit,
+    submitTargetedFollowUp,
     confirm,
     feedback,
     cancelQueued,

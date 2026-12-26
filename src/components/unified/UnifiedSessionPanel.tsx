@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowUpRight, Check, Copy, Loader2, MessageSquare, Send, X } from "lucide-react";
+import { ArrowUpRight, Check, Copy, Loader2, MessageSquare, Reply, Send, X } from "lucide-react";
 import type { CollabRunRecord, Project, Task, UnifiedSessionRecord } from "../../types";
 import { shouldSubmitUnifiedSessionKey } from "../../shortcuts";
 import { collabShortTitle, collabStageLabel, matchCollabRunForUnifiedRecord } from "../../utils/collabLogic";
@@ -25,6 +25,8 @@ export interface UnifiedSessionOpenTarget {
 
 interface TimelineRow {
   key: string;
+  recordId?: string;
+  replyToExcerpt?: string | null;
   queueId?: string;
   queueSeq: number;
   taskId?: string | null;
@@ -64,6 +66,7 @@ export function UnifiedSessionPanel({
   active = true,
   collabRuns = [],
   onCollabSteerSubmit,
+  onCollabSteerToRun,
 }: {
   dispatcher: DispatcherApi;
   tasks: Task[];
@@ -74,6 +77,8 @@ export function UnifiedSessionPanel({
   collabRuns?: CollabRunRecord[];
   /** 右侧统一输入框发送前分拣协同意图；返回 true 表示已转给协同总控并把问答展示在右侧时间线 */
   onCollabSteerSubmit?: (text: string) => Promise<boolean>;
+  /** 卡片「回复继续处理」锁定协同后：直接对指定协同 runId 追问并把回复写回右侧时间线 */
+  onCollabSteerToRun?: (runId: string, text: string, opts?: { replyToRecordId?: string }) => Promise<{ ok: boolean; error?: string }>;
 }) {
   const {
     draft,
@@ -94,6 +99,15 @@ export function UnifiedSessionPanel({
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [collabSteerBusy, setCollabSteerBusy] = useState(false);
+  const [replyTarget, setReplyTarget] = useState<{
+    kind: "task" | "collab";
+    targetId: string;
+    label: string;
+    quote: string;
+    sourceRowKey: string;
+    sourceRecordId?: string;
+  } | null>(null);
+  const [replyNotice, setReplyNotice] = useState<string | null>(null);
 
   const initialFocusEnabledRef = useRef(active);
 
@@ -163,6 +177,7 @@ export function UnifiedSessionPanel({
     }
     const queueSeqById = new Map<string, number>();
     snapshot.queue.forEach((q, idx) => queueSeqById.set(q.id, idx));
+    const byRecordId = new Map<string, UnifiedSessionRecord>(records.map((r) => [r.id, r]));
     const queueReqIds = new Set(snapshot.queue.map((q) => q.requestId));
     const out: TimelineRow[] = [];
 
@@ -210,6 +225,8 @@ export function UnifiedSessionPanel({
           : r.replyText;
       out.push({
         key: `r:${r.id}`,
+        recordId: r.id,
+        replyToExcerpt: r.replyToRecordId ? byRecordId.get(r.replyToRecordId)?.userText.slice(0, 32) ?? null : null,
         queueSeq: -1,
         taskId: r.taskId ?? t?.id,
         projectId: boundRun?.projectId ?? r.projectId ?? t?.projectId,
@@ -252,7 +269,45 @@ export function UnifiedSessionPanel({
 
   const handleSend = () => {
     const text = draft.trim();
-    if (!text || routing || collabSteerBusy) return;
+    if (!text) return;
+
+    // 显式「回复继续处理」锁定模式：连续追问一直发给锁定的任务/协同（不重新猜路由、不退出绑定，直到用户点 × 退出）
+    if (replyTarget) {
+      setDraft("");
+      setReplyNotice(null);
+      stickToBottomRef.current = true;
+      if (replyTarget.kind === "task") {
+        void dispatcher
+          .submitTargetedFollowUp(replyTarget.targetId, text, { replyToRecordId: replyTarget.sourceRecordId })
+          .then((res) => {
+            if (!res.ok && !res.recorded) {
+              // 未写卡就失败（如目标正在等权限）：草稿还给用户并明确提示
+              setDraft((prev) => (prev.trim() ? prev : text));
+              setReplyNotice(res.error ?? "追问未能发出，请稍后重试。");
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            taRef.current?.focus();
+          });
+        return;
+      }
+      if (onCollabSteerToRun) {
+        void onCollabSteerToRun(replyTarget.targetId, text, { replyToRecordId: replyTarget.sourceRecordId })
+          .then((res) => {
+            if (!res.ok) setReplyNotice(res.error ?? "协同总控暂未处理成功，详情见上方记录卡。");
+          })
+          .catch(() => {})
+          .finally(() => {
+            taRef.current?.focus();
+          });
+        return;
+      }
+      setDraft(text);
+      return;
+    }
+
+    if (routing || collabSteerBusy) return;
     stickToBottomRef.current = true;
     // 先在右侧分拣「是否在对已有协同说话」：是则转给协同总控并把问答写进右侧时间线（在哪儿问就在哪儿回复）
     if (onCollabSteerSubmit) {
@@ -317,7 +372,9 @@ export function UnifiedSessionPanel({
                 ? "协同回复中…"
                 : "协同总控回复"
               : isQueued
-                ? `排队第 ${row.queuePos ?? 1} 位`
+                ? row.queuePos
+                  ? `排队第 ${row.queuePos} 位`
+                  : "排队待发"
                 : isWaiting
                   ? liveTask?.status === "input_required"
                     ? "等权限/提问确认"
@@ -413,6 +470,12 @@ export function UnifiedSessionPanel({
                   <ArrowUpRight size={12} className="us-open-ico" />
                 </div>
 
+                {row.replyToExcerpt && (
+                  <div className="us-reply-to-line" data-testid={`us-reply-to-${testKey}`}>
+                    ↩ 回复：{row.replyToExcerpt}{row.replyToExcerpt.length >= 32 ? "…" : ""}
+                  </div>
+                )}
+
                 <div className="us-quote" data-testid={`us-quote-${testKey}`}>
                   <span className="us-quote-label">引用你的原话</span>
                   <div className="us-quote-text">{row.userText}</div>
@@ -457,6 +520,35 @@ export function UnifiedSessionPanel({
                       }}
                     >
                       取消排队
+                    </button>
+                  </div>
+                )}
+
+                {(row.collabRunId || (row.taskId && !isQueued)) && (
+                  <div className="us-card-reply-row">
+                    <button
+                      type="button"
+                      className="us-reply-btn"
+                      data-active={replyTarget?.sourceRowKey === row.key ? "true" : "false"}
+                      data-testid={`us-reply-btn-${testKey}`}
+                      title="锁定这条会话/协同连续追问（回复显示在时间线里，不重新猜路由）"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const targetKind = row.collabRunId && (row.status === "collab" || row.isCollabReply || !row.taskId) ? "collab" : "task";
+                        setReplyTarget({
+                          kind: targetKind,
+                          targetId: (targetKind === "collab" ? row.collabRunId : row.taskId) as string,
+                          label: row.title,
+                          quote: row.userText,
+                          sourceRowKey: row.key,
+                          sourceRecordId: row.recordId,
+                        });
+                        setReplyNotice(null);
+                        taRef.current?.focus();
+                      }}
+                    >
+                      <Reply size={11} /> {replyTarget?.sourceRowKey === row.key ? "继续回复此条中" : "回复继续处理"}
                     </button>
                   </div>
                 )}
@@ -510,12 +602,46 @@ export function UnifiedSessionPanel({
         )}
 
         <div className="us-composer">
+          {replyTarget && (
+            <div className="us-reply-target-bar" data-testid="us-reply-target-bar">
+              <div className="us-reply-target-info">
+                <div className="us-reply-target-head">
+                  <span className="us-reply-target-tag">{replyTarget.kind === "collab" ? "回复协同总控" : "回复继续处理"}</span>
+                  <span className="us-reply-target-name" title={replyTarget.label}>{replyTarget.label}</span>
+                </div>
+                <div className="us-reply-target-quote" title={replyTarget.quote}>「{replyTarget.quote.slice(0, 36)}{replyTarget.quote.length > 36 ? "…" : ""}」 · 连续追问都会发给它</div>
+              </div>
+              <button
+                type="button"
+                className="us-icon-btn"
+                data-testid="us-cancel-reply-target"
+                aria-label="退出回复模式"
+                title="退出回复模式（恢复智能路由）"
+                onClick={() => {
+                  setReplyTarget(null);
+                  setReplyNotice(null);
+                  taRef.current?.focus();
+                }}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+          {replyNotice && (
+            <div className="us-note" data-tone="warn" data-testid="us-reply-notice" role="status">
+              {replyNotice}
+            </div>
+          )}
           <textarea
             ref={taRef}
             className="us-textarea"
             aria-label="统一会话需求输入"
             rows={3}
-            placeholder="直接说需求（问协同可写「给协同说…」或直接提协同进展；也可说「用 Kimi」、「提交」）…"
+            placeholder={
+              replyTarget
+                ? `继续对「${replyTarget.label}」追问或追加需求…（连续发送都会给它，Enter 发送）`
+                : "直接说需求（问协同可写「给协同说…」或直接提协同进展；也可说「用 Kimi」、「提交」）…"
+            }
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
@@ -527,11 +653,16 @@ export function UnifiedSessionPanel({
           />
           <div className="us-composer-footer">
             <span className="us-composer-foot-left">
-              <span className="us-hint">Enter 发送 · Shift+Enter 换行 · 自动跳转</span>
+              <span className="us-hint">{replyTarget ? "回复模式锁定中 · 连发不打断 · 点上方 × 退出" : "Enter 发送 · Shift+Enter 换行 · 自动跳转"}</span>
             </span>
-            <button type="button" className="us-send-btn" disabled={!draft.trim() || routing || collabSteerBusy} onClick={handleSend}>
-              {routing || collabSteerBusy ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}
-              {collabSteerBusy ? "总控处理中…" : routing ? "判断中…" : "发送"}
+            <button
+              type="button"
+              className="us-send-btn"
+              disabled={!draft.trim() || (!replyTarget && (routing || collabSteerBusy))}
+              onClick={handleSend}
+            >
+              {!replyTarget && (routing || collabSteerBusy) ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}
+              {replyTarget ? "发送" : collabSteerBusy ? "总控处理中…" : routing ? "判断中…" : "发送"}
             </button>
           </div>
         </div>

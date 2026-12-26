@@ -101,6 +101,10 @@ type RouteCtx = {
   userConfirmed: boolean;
   channel: string;
   remote?: RemoteExecContext;
+  /** 静默定向续聊（统一会话记录「回复继续处理」）：不跳屏、不弹跳转浮条/确认卡、不弹 toast，结果写回时间线记录 */
+  quiet?: boolean;
+  /** 每次调用独立的错误输出容器（避免并发追问共享状态互相覆盖） */
+  errorOut?: { error?: string };
 };
 
 export interface DispatcherDeps {
@@ -128,12 +132,14 @@ export interface DispatcherDeps {
   reportRemoteResult?: (report: RemoteExecReport) => void;
   /** 统一会话记录活动（排队 / 已发送 / 等待回复 / 自动协同），旁路写后端持久化时间线 */
   onDispatchActivity?: (ev: {
-    kind: "queued" | "delivered" | "waiting_reply" | "auto_collab";
+    kind: "queued" | "delivered" | "waiting_reply" | "auto_collab" | "close_reply_record";
     requestId: string;
     prompt: string;
     taskId?: string;
     projectId?: string;
     taskLabel?: string;
+    replyText?: string | null;
+    replyToRecordId?: string;
   }) => void;
 }
 
@@ -166,6 +172,8 @@ export class DispatchExecutor {
   private listeners = new Set<() => void>();
   private submitSeq = 0;
   private itemSeq = 0;
+  /** requestId → 用户点击「回复继续处理」时被回复的那张时间线记录 id（供卡片展示「↩ 回复：…」引用脉络） */
+  private replyToByRequestId = new Map<string, string>();
   private taskChains = new Map<string, Promise<unknown>>();
   private draining = new Set<string>();
   private latches = new Map<string, number>();
@@ -315,6 +323,89 @@ export class DispatchExecutor {
     });
   }
 
+  /**
+   * 统一会话「回复继续处理」：用户锁定某条任务记录连续追问时定向发给该 taskId（绝不重新猜路由、不新建任务、不弹路由确认）。
+   * 复用按 taskId 串行链 + 活 PTY 粘贴 / 忙碌 FIFO 排队 / 休眠 resume 唤醒 + unified-session 记录活动（Stop 后自动回填回复）；
+   * quiet 模式不跳屏、不打断右侧输入框连续打字。
+   */
+  async followUpOnTask(
+    taskId: string,
+    prompt: string,
+    opts?: { replyToRecordId?: string },
+  ): Promise<{ ok: boolean; error?: string; recorded?: boolean }> {
+    const clean = prompt.trim();
+    if (!clean || !taskId) return { ok: false, recorded: false, error: "追问内容为空。" };
+    const task = this.deps.getTasks().find((t) => t.id === taskId && !t.deleted);
+    if (!task) return { ok: false, recorded: false, error: "该记录对应的会话已删除或不存在，无法直接追问。" };
+
+    const kind = classifyTargetForContinue(task);
+    if (kind === "input_required" || kind === "need_reconnect" || kind === "unavailable") {
+      const reason =
+        kind === "input_required"
+          ? "未发送：该会话正在等你确认权限或回答提问，请先点这条卡片去处理完再发追问。"
+          : kind === "need_reconnect"
+            ? "未发送：该会话终端断开但进程仍在运行，请先在桌面「重连」后再发。"
+            : "未发送：该会话当前状态已失效，无法接收输入。";
+      return { ok: false, recorded: false, error: reason };
+    }
+
+    this.itemSeq += 1;
+    const requestId = `fu_${this.timing.now().toString(36)}_${this.itemSeq.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    if (opts?.replyToRecordId) {
+      this.replyToByRequestId.set(requestId, opts.replyToRecordId);
+      if (this.replyToByRequestId.size > 300) {
+        const oldest = this.replyToByRequestId.keys().next().value;
+        if (oldest) this.replyToByRequestId.delete(oldest);
+      }
+    }
+
+    // 预写记录（立即在右侧时间线显示追问卡片）：之后 queued/delivered/waiting_reply 按同一 requestId 原地流转
+    this.emitActivity({
+      kind: "queued",
+      requestId,
+      prompt: clean,
+      taskId: task.id,
+      projectId: task.projectId,
+      taskLabel: task.name || this.taskLabel(task.id),
+      replyToRecordId: opts?.replyToRecordId,
+    });
+
+    const d: RouteDecision = {
+      requestId,
+      action: kind === "resume" ? "resume_inactive" : "continue_active",
+      taskId: task.id,
+      projectId: task.projectId,
+      confidence: 1,
+      reason: "用户在统一会话点击「回复继续处理」定向追问",
+      candidates: [],
+      autoExecute: true,
+      cleanPrompt: clean,
+    };
+    const errorOut: { error?: string } = {};
+    const ctx: RouteCtx = {
+      startEpoch: this.deps.getUserNavEpoch(),
+      prevView: this.deps.getCurrentView(),
+      userConfirmed: true,
+      channel: "desktop",
+      quiet: true,
+      errorOut,
+    };
+    await this.runOnTaskChain(task.id, () => this.execTarget(task.id, d, clean, ctx, undefined));
+    if (errorOut.error) {
+      this.emitActivity({
+        kind: "close_reply_record",
+        requestId,
+        prompt: clean,
+        taskId: task.id,
+        projectId: task.projectId,
+        taskLabel: task.name || this.taskLabel(task.id),
+        replyText: errorOut.error,
+      });
+      return { ok: false, error: errorOut.error, recorded: true };
+    }
+    return { ok: true, recorded: true };
+  }
+
   async confirmAction(opts: {
     mode: "target" | "new" | "fork";
     targetTaskId?: string;
@@ -396,18 +487,21 @@ export class DispatchExecutor {
 
   private emitActivity(ev: Parameters<NonNullable<DispatcherDeps["onDispatchActivity"]>>[0]) {
     try {
-      this.deps.onDispatchActivity?.(ev);
+      const extraRid = ev.requestId ? this.replyToByRequestId.get(ev.requestId) : undefined;
+      this.deps.onDispatchActivity?.(extraRid && !ev.replyToRecordId ? { ...ev, replyToRecordId: extraRid } : ev);
     } catch {
       // 统一会话记录是旁路记录，失败绝不影响派发执行
     }
   }
 
-  private patchChannel(ctx: { channel: string }, value: Partial<DispatchSnapshot>) {
-    if (ctx.channel === "desktop") this.patch(value);
+  private patchChannel(ctx: { channel: string; quiet?: boolean }, value: Partial<DispatchSnapshot>) {
+    if (ctx.channel !== "desktop") return;
+    if (ctx.quiet && (value.phase === "confirm" || value.phase === "done")) return;
+    this.patch(value);
   }
 
-  private notifyChannel(ctx: { channel: string }, message: string, tone: "success" | "warning" | "error" | "info") {
-    if (ctx.channel === "desktop") this.deps.notify(message, tone);
+  private notifyChannel(ctx: { channel: string; quiet?: boolean }, message: string, tone: "success" | "warning" | "error" | "info") {
+    if (ctx.channel === "desktop" && !ctx.quiet) this.deps.notify(message, tone);
   }
 
   private async runRoute(
@@ -586,6 +680,7 @@ export class DispatchExecutor {
         ok = false;
       }
       if (!ok) {
+        if (ctx.errorOut) ctx.errorOut.error = "未发送：唤醒该会话失败（窗口隐藏或终端未就绪），请打开该会话后重发。";
         this.reportRemote(ctx.remote, { status: "immediate", kind: "failed", targetTaskId: tid, projectId: fresh.projectId, message: "唤醒旧会话失败，请在桌面打开该会话手动点「恢复」后重试。" });
         await this.safeRecord({ requestId: d.requestId, action: "resume_inactive", result: "failed", targetTaskId: tid, targetProjectId: fresh.projectId, durationMs: this.timing.now() - startedAt, error: "恢复会话失败" });
         this.patchChannel(ctx, { phase: "error", lastMessage: "唤醒会话失败，请打开该会话后手动点「恢复」。", lastTone: "error" });
@@ -601,6 +696,7 @@ export class DispatchExecutor {
     if (kind === "send") {
       const r = await this.deliverPasteNow(fresh!, clean, ctx.channel);
       if (r.result !== "sent") {
+        if (ctx.errorOut) ctx.errorOut.error = "未发送：写入前该会话弹出权限/提问菜单，为避免误选未写入终端，请处理后再发。";
         this.reportRemote(ctx.remote, { status: "immediate", kind: "input_required", targetTaskId: tid, projectId: fresh!.projectId, message: `目标会话「${this.taskLabel(tid)}」正在等待权限确认或回答，为避免误选菜单本条暂未写入。` });
         await this.safeRecord({ requestId: d.requestId, action: "continue_active", result: r.result, targetTaskId: tid, targetProjectId: fresh!.projectId, durationMs: this.timing.now() - startedAt });
         this.patchChannel(ctx, {
@@ -632,6 +728,12 @@ export class DispatchExecutor {
     }
 
     if (kind === "input_required" || kind === "need_reconnect") {
+      if (ctx.errorOut) {
+        ctx.errorOut.error =
+          kind === "input_required"
+            ? "未发送：目标会话正在等你确认权限或回答问题，处理后再发即可。"
+            : "未发送：目标会话终端断开但进程仍在运行，请先重连后再发。";
+      }
       this.reportRemote(ctx.remote, {
         status: "immediate",
         kind: kind === "input_required" ? "input_required" : "need_reconnect",
@@ -654,6 +756,7 @@ export class DispatchExecutor {
       return;
     }
 
+    if (ctx.errorOut) ctx.errorOut.error = "未发送：目标会话不存在或已取消。";
     this.reportRemote(ctx.remote, { status: "immediate", kind: "failed", targetTaskId: tid, message: "目标会话不存在或已取消，未能发送，请换会话或重发需求。" });
     await this.safeRecord({ requestId: d.requestId, action: "continue_active", result: "failed", targetTaskId: tid, error: "目标会话不存在或已取消" });
     this.patchChannel(ctx, { phase: "confirm", decision: { ...d, action: "clarify", autoExecute: false, blockReason: "target_missing" }, lastMessage: "目标会话不存在或已取消。", lastTone: "warning" });
@@ -683,7 +786,9 @@ export class DispatchExecutor {
     ctx: RouteCtx;
   }) {
     const { ctx, projectId, taskId } = opts;
-    const gate = ctx.userConfirmed
+    const gate = ctx.quiet
+      ? { jump: false, blockedReason: undefined }
+      : ctx.userConfirmed
       ? { jump: ctx.channel === "desktop", blockedReason: ctx.channel === "desktop" ? undefined : "auto_jump_disabled" as const }
       : evaluateAutoJump({
           enabled: this.deps.isAutoJumpEnabled(),
@@ -700,8 +805,14 @@ export class DispatchExecutor {
       targetProjectId: projectId,
       durationMs: opts.durationMs,
       navigated: gate.jump,
-      ...(gate.jump ? {} : { blockedReason: gate.blockedReason ?? "auto_jump_disabled" }),
+      ...(gate.jump || ctx.quiet ? {} : { blockedReason: gate.blockedReason ?? "auto_jump_disabled" }),
     });
+    if (ctx.quiet) {
+      if (ctx.channel === "desktop") {
+        this.patch({ phase: "idle", decision: null, lastMessage: `已交给「${this.taskLabel(taskId)}」继续处理`, lastTone: "info" });
+      }
+      return;
+    }
     if (ctx.channel !== "desktop") {
       // 非桌面通道（如飞书）：不跳屏、不 restoreView、不弹 goTo banner、不改桌面弹窗状态
       return;

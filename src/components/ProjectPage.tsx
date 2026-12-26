@@ -127,6 +127,7 @@ export function ProjectPage({
   expandedCollabHubRunId = null,
   renderCollabHubCard,
   onCollabSteerSubmit,
+  onCollabSteerToRun,
 }: {
   project: Project;
   visible?: boolean;
@@ -226,6 +227,8 @@ export function ProjectPage({
   renderCollabHubCard?: (run: import("../types").CollabRunRecord) => ReactNode;
   /** 右侧统一输入框发送前尝试分拣到协同总控；返回 true 表示已接管（右侧时间线直接展示问答），false 走普通统一派发 */
   onCollabSteerSubmit?: (text: string) => Promise<boolean>;
+  /** 右侧时间线卡片「回复继续处理」锁定协同后：直接对指定协同 runId 追问并把回复写回右侧时间线 */
+  onCollabSteerToRun?: (runId: string, text: string, opts?: { replyToRecordId?: string }) => Promise<{ ok: boolean; error?: string }>;
 }) {
   // 会话标签的配色键：按任务 / 本地会话记（见 mainTabs.ts）
   const sessionColorKey = selectedTaskId
@@ -700,6 +703,7 @@ export function ProjectPage({
                   active={visible}
                   collabRuns={collabRuns}
                   onCollabSteerSubmit={onCollabSteerSubmit}
+                  onCollabSteerToRun={onCollabSteerToRun}
                 />
               </ErrorBoundary>
             </div>

@@ -350,6 +350,7 @@ export interface UnifiedSessionRecord {
   updatedAt: number;
   finishedAt?: number | null;
   collabRunId?: string | null;
+  replyToRecordId?: string | null;
 }
 
 /** `wechat::WeChatStatusView` 微信通道状态视图（不含 token） */
