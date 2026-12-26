@@ -641,10 +641,17 @@ export function TaskList({
                     aria-current={row.run.runId === activeCollabSessionRunId ? "true" : undefined}
                     aria-expanded={row.expanded}
                     data-testid={`collab-hub-row-${row.run.runId}`}
-                    title={`点击展开/收拢该协同的子卡片（同时在主区域「会话」打开总入口）：${row.run.objective}`}
+                    title={`切换到该协同并展开其子卡片；若已是当前协同再点则折叠/展开子卡片：${row.run.objective}`}
                     onClick={() => {
-                      setExpandedCollabGroups((prev) => ({ ...prev, [row.run.runId]: !prev[row.run.runId] }));
-                      onOpenCollabHub?.(row.run.runId);
+                      const runId = row.run.runId;
+                      // 切到「不是当前正在看的协同」时默认展开子卡片（即使它原本处于展开态也不折叠）；
+                      // 只有重复点击同一个当前协同主项才按 展开↔收拢 翻转（2026-12-26 用户拍板）。
+                      const isCurrentActiveHub = runId === activeCollabSessionRunId;
+                      setExpandedCollabGroups((prev) => ({
+                        ...prev,
+                        [runId]: isCurrentActiveHub ? !prev[runId] : true,
+                      }));
+                      onOpenCollabHub?.(runId);
                     }}
                   >
                     <div className="tl-collab-hub-title">

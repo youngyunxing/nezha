@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { CollabRunRecord, Project, Task } from "../types";
 import { I18nProvider } from "../i18n";
@@ -124,6 +124,80 @@ describe("协同入口在主区域「会话」里展示与交互，左侧列表�
 
     fireEvent.click(screen.getByTestId("collab-hub-row-run_b"));
     expect(onOpenCollabHub).toHaveBeenCalledWith("run_b");
+  });
+
+  test("协同主项切换规则：切到非当前协同默认展开子卡片；重复点同一当前协同才折叠/展开翻转", () => {
+    function Harness() {
+      const [activeId, setActiveId] = useState<string | null>(null);
+      return (
+        <TaskList
+          tasks={[mkTask("w1"), mkTask("w2")]}
+          taskDisplayWindow="all"
+          query=""
+          selectedId={null}
+          isNewTask={false}
+          localSessions={[]}
+          selectedLocalSessionId={null}
+          onSelectLocalSession={vi.fn()}
+          onResumeLocalSession={vi.fn()}
+          onSelectTask={vi.fn()}
+          onDeleteTask={vi.fn()}
+          onRestoreTask={vi.fn()}
+          onResumeTask={vi.fn()}
+          onToggleTaskStar={vi.fn()}
+          onRenameTask={vi.fn()}
+          onReorderTasks={vi.fn()}
+          renamingTaskId={null}
+          onRenamingTaskIdChange={vi.fn()}
+          onTaskDisplayWindowChange={vi.fn()}
+          collabRuns={[runA, runB]}
+          activeCollabSessionRunId={activeId}
+          onOpenCollabHub={(id) => setActiveId(id)}
+        />
+      );
+    }
+    render(
+      <I18nProvider>
+        <Harness />
+      </I18nProvider>,
+    );
+    const btnA = () => screen.getByTestId("collab-hub-row-run_a");
+    const btnB = () => screen.getByTestId("collab-hub-row-run_b");
+
+    // 初始无协同激活，A 默认收拢；点 A（当前不是 A）→ 展开 A 子卡片并把主区切到 A
+    expect(btnA().getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(btnA());
+    expect(btnA().getAttribute("aria-expanded")).toBe("true");
+    expect(btnA().getAttribute("data-active")).toBe("true");
+    expect(screen.getByText("子任务w1")).toBeTruthy();
+
+    // 再点同一个当前 A → 收拢；再点一次 → 展开（同项翻转）
+    fireEvent.click(btnA());
+    expect(btnA().getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("子任务w1")).toBeNull();
+    fireEvent.click(btnA());
+    expect(btnA().getAttribute("aria-expanded")).toBe("true");
+
+    // 从 A 切到 B（当前不是 B）→ B 默认展开子卡片并激活 B
+    fireEvent.click(btnB());
+    expect(btnB().getAttribute("aria-expanded")).toBe("true");
+    expect(btnB().getAttribute("data-active")).toBe("true");
+    expect(screen.getByText("子任务w2")).toBeTruthy();
+
+    // A 原本已是展开状态，切回 A（当前不是 A）→ 不能翻转成收拢，必须保持展开
+    fireEvent.click(btnA());
+    expect(btnA().getAttribute("aria-expanded")).toBe("true");
+    expect(btnA().getAttribute("data-active")).toBe("true");
+    expect(screen.getByText("子任务w1")).toBeTruthy();
+
+    // 再次点同一个当前 A → 收拢 A（此时 B 仍处于展开态）
+    fireEvent.click(btnA());
+    expect(btnA().getAttribute("aria-expanded")).toBe("false");
+
+    // 从 A 切到已展开的 B（当前不是 B）→ B 仍保持展开不翻转成收拢
+    fireEvent.click(btnB());
+    expect(btnB().getAttribute("aria-expanded")).toBe("true");
+    expect(btnB().getAttribute("data-active")).toBe("true");
   });
 
   test("sessionView 全尺寸协同会话卡：一套输入框、对话就地展示与回复、不含冗长折叠详情", async () => {

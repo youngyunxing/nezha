@@ -66,12 +66,13 @@ describe("左侧列表：协同主项即手风琴开关（无单独分组行，�
     const onOpenCollabHub = vi.fn();
     const onSelectTask = vi.fn();
 
-    const view = (query: string) => (
+    const view = (query: string, activeRunId: string | null = null) => (
       <I18nProvider>
         <TaskList
           tasks={tasks}
           taskDisplayWindow="all"
           query={query}
+          activeCollabSessionRunId={activeRunId}
           selectedId={null}
           isNewTask={false}
           localSessions={[]}
@@ -105,8 +106,9 @@ describe("左侧列表：协同主项即手风琴开关（无单独分组行，�
     expect(text()).not.toContain("网页发布适配");
     expect(text()).toContain("日常策略讨论");
 
-    // 点协同主项一次 → 子卡片自动展开 + 打开总入口（不触发选某个子任务）
+    // 点协同主项一次（原本不是当前协同）→ 子卡片展开 + 主区切到该协同会话（activeCollabSessionRunId 随之变为 run_1）
     fireEvent.click(hubBtn());
+    rerender(view("", "run_1"));
     expect(hubBtn().getAttribute("aria-expanded")).toBe("true");
     expect(onOpenCollabHub).toHaveBeenCalledWith("run_1");
     expect(onSelectTask).not.toHaveBeenCalled();
@@ -114,14 +116,14 @@ describe("左侧列表：协同主项即手风琴开关（无单独分组行，�
     expect(text()).toContain("图文卡片渲染");
     expect(text()).toContain("网页发布适配");
 
-    // 再点同一条主项 → 子卡片自动收拢折叠
+    // 再点同一个当前协同主项 → 按现有逻辑收拢折叠
     fireEvent.click(hubBtn());
     expect(hubBtn().getAttribute("aria-expanded")).toBe("false");
     expect(text()).not.toContain("QMT截图采集");
     expect(text()).not.toContain("网页发布适配");
 
     // 搜索时即使子卡片收拢也能搜到协同子任务
-    rerender(view("发布适配"));
+    rerender(view("发布适配", "run_1"));
     expect(text()).toContain("网页发布适配");
   });
 });
